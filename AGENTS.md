@@ -5,9 +5,10 @@
 - **`wal`** (root `github.com/greatliontech/wal`): Consumer-agnostic shared multi-stream segment-based write-ahead log (`Store`, `Open`, `Options`, `Entry`, `Cell`, `Class`), sparse-sampled provider-range index + FIFO ring tail cache (`index.go`, `cache.go`), preallocated/recycled segment chain + wave/pipelined flush barriers (`segment.go`), sealed-segment integrity scrub (`scrub.go`), optional store-level C2SP `XAES-256-GCM` encryption-at-rest (`xaes.go`), and closed-set filesystem seam (`FS`, `File`, `OSFS`, `ConfinedFS`, `NoSyncFS` in `fs.go`).
 - Runtime dependencies: Go standard library, `github.com/greatliontech/xaes`, `golang.org/x/sys/unix`, and `github.com/zeebo/xxh3` (`pgregory.net/rapid` in tests).
 
-## 2. Contracts
+## 2. Contracts & Issue Queues
 
 - **Authoritative spec:** `docs/specs/wal.md` (bound in `.stipulator/bindings/wal.textproto`).
+- **Tracked deferrals:** `docs/issues/README.md`.
 
 ## 3. Toolchains, Exhaustive Testing, & Verification Commands
 
