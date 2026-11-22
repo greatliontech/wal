@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -16,6 +17,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/zeebo/xxh3"
+	"golang.org/x/sys/unix"
+	"pgregory.net/rapid"
 )
 
 // REQ-wal-error-reading & REQ-wal-poison-latch: a poisoned store fails
@@ -2796,5 +2801,452 @@ func TestShrinkingRewindUnblocksReclamationAndReclaimBlockers(t *testing.T) {
 	}
 	if last, _ := st2.Last(1); last != 2 {
 		t.Fatalf("reopened Last(1) = %d, want 2", last)
+	}
+}
+
+// REQ-wal-chain & REQ-wal-frame: scatter-gather frame construction
+// (buildAppendIovs + sealVectoredFrame over xxh3.Hasher) produces bit-exact
+// wire bytes and chained XXH3 digests matching contiguous appendPayload +
+// sealFrame across all seed transitions, cell states, entry counts, and XXH3
+// block-size regimes.
+func TestPropVectoredFrameAndHasherBitExactParity(t *testing.T) {
+	var sharedHasher xxh3.Hasher
+	rapid.Check(t, func(rt *rapid.T) {
+		seed := rapid.SampledFrom([]uint64{
+			0,
+			1,
+			^uint64(0),
+			rapid.Uint64().Draw(rt, "randSeed"),
+		}).Draw(rt, "seed")
+		stream := rapid.Uint64Range(1, 1000).Draw(rt, "stream")
+		hasCell := rapid.Bool().Draw(rt, "hasCell")
+		var cell *Cell
+		var rev uint64
+		if hasCell {
+			c := Cell{Words: [5]uint64{
+				rapid.Uint64().Draw(rt, "w0"),
+				rapid.Uint64().Draw(rt, "w1"),
+				rapid.Uint64().Draw(rt, "w2"),
+				rapid.Uint64().Draw(rt, "w3"),
+				rapid.Uint64().Draw(rt, "w4"),
+			}}
+			cell = &c
+			rev = rapid.Uint64Range(1, 1<<32).Draw(rt, "rev")
+		}
+		nEnts := rapid.IntRange(0, 48).Draw(rt, "nEnts")
+		firstIdx := rapid.Uint64Range(1, 10000).Draw(rt, "firstIdx")
+		ents := make([]Entry, nEnts)
+		for i := 0; i < nEnts; i++ {
+			plen := rapid.SampledFrom([]int{
+				0, 1, 7, 16, 17, 63, 64, 128, 129, 239, 240, 241,
+				512, 1023, 1024, 1025, 1087, 1088, 1089, 2048, 4097,
+			}).Draw(rt, fmt.Sprintf("plen-%d", i))
+			var pl []byte
+			if plen > 0 {
+				pl = make([]byte, plen)
+				fillByte := byte(rapid.Uint8().Draw(rt, fmt.Sprintf("fill-%d", i)))
+				for k := range pl {
+					pl[k] = fillByte ^ byte(k*31+i)
+				}
+			}
+			ents[i] = Entry{
+				Index:   firstIdx + uint64(i),
+				Epoch:   rapid.Uint64Range(1, 100).Draw(rt, fmt.Sprintf("ep-%d", i)),
+				Tag:     rapid.Uint8().Draw(rt, fmt.Sprintf("tag-%d", i)),
+				Payload: pl,
+			}
+		}
+
+		wireLen, ok := appendWireLen(ents, cell != nil, false)
+		if !ok {
+			rt.Fatalf("appendWireLen failed unexpectedly")
+		}
+		wantBuf := appendPayload(make([]byte, recHdrLen, wireLen), stream, ents, cell, rev)
+		wantBuf, wantD := sealFrame(wantBuf, 0, seed)
+
+		hdrBuf := make([]byte, 0, appendHeaderOnlyLen(len(ents), cell != nil))
+		iovs := buildAppendIovs(hdrBuf, nil, stream, ents, cell, rev)
+		for k, b := range iovs {
+			if len(b) == 0 {
+				rt.Fatalf("iovs[%d] is empty", k)
+			}
+		}
+		gotD := sealVectoredFrame(&sharedHasher, iovs, int(wireLen)-recHdrLen, seed)
+		if gotD != wantD {
+			rt.Fatalf("digest mismatch: got %#x, want %#x (seed=%#x nEnts=%d)", gotD, wantD, seed, nEnts)
+		}
+		gotBuf := bytes.Join(iovs, nil)
+		if !bytes.Equal(gotBuf, wantBuf) {
+			rt.Fatalf("framed wire mismatch: len got=%d want=%d", len(gotBuf), len(wantBuf))
+		}
+	})
+}
+
+func TestWritevAtSteppedChunkingShortWritesEINTRAndErrors(t *testing.T) {
+	// 1. Empty / all-zero-len slices issue zero calls.
+	calls := 0
+	n, err := writevAtStepped(func([][]byte, int64) (int, error) {
+		calls++
+		return 0, nil
+	}, [][]byte{nil, {}}, 128, 4)
+	if err != nil || n != 0 || calls != 0 {
+		t.Fatalf("empty bufs = (%d, %v, calls=%d), want (0, nil, 0)", n, err, calls)
+	}
+
+	// 2. Chunking across maxIov (both <=8 stack splitScratch and >8 heap splitScratch),
+	// interleaved empty slices, 1-byte and mid-iovec short writes, and EINTR retries
+	// without mutating caller slice headers.
+	for _, maxIov := range []int{3, 12} {
+		orig := make([][]byte, 29)
+		var want []byte
+		for i := range orig {
+			if i%5 == 2 {
+				orig[i] = nil
+				continue
+			}
+			b := bytes.Repeat([]byte{byte(0x20 + i)}, 13+i*3)
+			orig[i] = b
+			want = append(want, b...)
+		}
+		savedPtrs := make([]*byte, len(orig))
+		savedLens := make([]int, len(orig))
+		for i := range orig {
+			savedLens[i] = len(orig[i])
+			if len(orig[i]) > 0 {
+				savedPtrs[i] = &orig[i][0]
+			}
+		}
+
+		const baseOff = 64
+		disk := make([]byte, baseOff+len(want)+64)
+		step := 0
+		gotN, err := writevAtStepped(func(chunk [][]byte, off int64) (int, error) {
+			if len(chunk) > maxIov {
+				t.Fatalf("chunk len %d exceeds maxIov %d", len(chunk), maxIov)
+			}
+			step++
+			if step%4 == 1 {
+				return 0, unix.EINTR
+			}
+			var flat []byte
+			for _, c := range chunk {
+				flat = append(flat, c...)
+			}
+			// Deterministic short writes splitting across slice boundaries:
+			limit := len(flat)
+			switch step % 3 {
+			case 0:
+				limit = min(limit, 1)
+			case 1:
+				limit = min(limit, max(1, len(flat)/2))
+			}
+			copy(disk[off:], flat[:limit])
+			if step%5 == 0 {
+				return limit, unix.EINTR
+			}
+			return limit, nil
+		}, orig, baseOff, maxIov)
+		if err != nil || gotN != len(want) {
+			t.Fatalf("maxIov=%d writevAtStepped = (%d, %v), want (%d, nil)", maxIov, gotN, err, len(want))
+		}
+		if !bytes.Equal(disk[baseOff:baseOff+len(want)], want) {
+			t.Fatalf("maxIov=%d disk bytes mismatch", maxIov)
+		}
+		for i := range orig {
+			if len(orig[i]) != savedLens[i] {
+				t.Fatalf("caller slice %d len mutated: %d != %d", i, len(orig[i]), savedLens[i])
+			}
+			if len(orig[i]) > 0 && &orig[i][0] != savedPtrs[i] {
+				t.Fatalf("caller slice %d base pointer mutated", i)
+			}
+		}
+	}
+
+	// 3. Zero-byte progress without error -> io.ErrShortWrite.
+	if _, err := writevAtStepped(func([][]byte, int64) (int, error) {
+		return 0, nil
+	}, [][]byte{[]byte("abc")}, 0, 4); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("(0, nil) err = %v, want io.ErrShortWrite", err)
+	}
+
+	// 4. Over-reported byte count (> remaining) -> io.ErrShortWrite.
+	if _, err := writevAtStepped(func([][]byte, int64) (int, error) {
+		return 10, nil
+	}, [][]byte{[]byte("abc")}, 0, 4); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("over-report err = %v, want io.ErrShortWrite", err)
+	}
+
+	// 5. Partial write followed by hard error returns partial count + error.
+	sentinel := errors.New("enospc")
+	calls = 0
+	gotN, err := writevAtStepped(func([][]byte, int64) (int, error) {
+		calls++
+		if calls == 1 {
+			return 2, nil
+		}
+		return 1, sentinel
+	}, [][]byte{[]byte("abcdef")}, 0, 4)
+	if !errors.Is(err, sentinel) || gotN != 3 {
+		t.Fatalf("partial+err = (%d, %v), want (3, sentinel)", gotN, err)
+	}
+}
+
+type steppedVectoredFS struct {
+	FS
+	writevCalls   atomic.Int64
+	writeAtCalls  atomic.Int64
+	maxIov        int
+	shortStep     int
+	failOnWritev  atomic.Int64
+	dropVecOnOpen atomic.Bool
+}
+
+type steppedVectoredFile struct {
+	File
+	parent *steppedVectoredFS
+}
+
+func (f *steppedVectoredFile) WriteAt(p []byte, off int64) (int, error) {
+	f.parent.writeAtCalls.Add(1)
+	return f.File.WriteAt(p, off)
+}
+
+func (f *steppedVectoredFile) writevAt(bufs [][]byte, off int64) (int, error) {
+	callIdx := f.parent.writevCalls.Add(1)
+	if failAt := f.parent.failOnWritev.Load(); failAt > 0 && callIdx >= failAt {
+		return 0, errors.New("injected writevAt fault")
+	}
+	return writevAtStepped(func(chunk [][]byte, coff int64) (int, error) {
+		var flat []byte
+		for _, c := range chunk {
+			flat = append(flat, c...)
+		}
+		if f.parent.shortStep > 0 && len(flat) > f.parent.shortStep {
+			flat = flat[:f.parent.shortStep]
+		}
+		return f.File.WriteAt(flat, coff)
+	}, bufs, off, f.parent.maxIov)
+}
+
+type plainWrapperFile struct {
+	File
+	parent *steppedVectoredFS
+}
+
+func (f *plainWrapperFile) WriteAt(p []byte, off int64) (int, error) {
+	f.parent.writeAtCalls.Add(1)
+	return f.File.WriteAt(p, off)
+}
+
+func (s *steppedVectoredFS) wrap(f File, err error) (File, error) {
+	if err != nil {
+		return nil, err
+	}
+	if s.dropVecOnOpen.Load() {
+		return &plainWrapperFile{File: f, parent: s}, nil
+	}
+	return &steppedVectoredFile{File: f, parent: s}, nil
+}
+
+func (s *steppedVectoredFS) Create(name string) (File, error) {
+	return s.wrap(s.FS.Create(name))
+}
+
+func (s *steppedVectoredFS) OpenWrite(name string) (File, error) {
+	return s.wrap(s.FS.OpenWrite(name))
+}
+
+// REQ-wal-append, REQ-wal-encryption, & REQ-wal-poison-latch:
+// oversized unencrypted appends issue scatter-gather writevAt across pooled
+// and unpooled iovec shapes (including short writes, maxIov splits, and
+// mid-call rotation fallback onto a non-vectored File), oversized
+// encrypted/non-vectored appends and metadata records frame outside s.mu via
+// bounded size-bucketed pools, and writevAt errors latch poison.
+func TestOversizedAppendVectoredAndPooledStoreLifecycle(t *testing.T) {
+	t.Run("vectored-short-writes-and-pools", func(t *testing.T) {
+		vfs := &steppedVectoredFS{
+			FS:        testFS(),
+			maxIov:    4,
+			shortStep: 40<<10 + 13,
+		}
+		dir := testStoreDir(t)
+		opts := Options{
+			SegmentSize: 32 << 20,
+			CacheBytes:  -1,
+			FS:          NoSyncFS(vfs), // exercises NoSyncFS -> steppedVectoredFile unwrapping!
+		}
+		st, err := Open(dir, opts)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+
+		// 1. Single-entry 256 KiB batch (pooled vectoredScratch path).
+		p1 := bytes.Repeat([]byte{0xa1}, 256<<10)
+		if err := st.Append(1, []Entry{ent(1, 1, p1)}, cellOf(1, 9, 1), Durable); err != nil {
+			t.Fatalf("append 256KiB: %v", err)
+		}
+		if vfs.writevCalls.Load() != 1 {
+			t.Fatalf("expected 1 writevAt call after 256KiB append, got %d", vfs.writevCalls.Load())
+		}
+
+		// 2. Multi-entry batch with mixed empty + non-empty payloads (>4 entries -> vectoredScratchPool).
+		var batch2 []Entry
+		for i := uint64(2); i <= 21; i++ {
+			var pl []byte
+			if i%3 != 0 {
+				pl = bytes.Repeat([]byte{byte(i)}, 16<<10)
+			}
+			batch2 = append(batch2, ent(i, 1, pl))
+		}
+		if err := st.Append(1, batch2, nil, Durable); err != nil {
+			t.Fatalf("append multi-entry: %v", err)
+		}
+		if vfs.writevCalls.Load() != 2 {
+			t.Fatalf("expected 2 writevAt calls, got %d", vfs.writevCalls.Load())
+		}
+
+		// 3. Unpooled vectored header path (> maxPooledVectoredEnts = 2048 entries).
+		batch3 := make([]Entry, 2100)
+		for i := range batch3 {
+			idx := uint64(22 + i)
+			batch3[i] = ent(idx, 2, []byte{byte(idx), byte(idx >> 8), 0x5a, 0xa5, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc})
+		}
+		if err := st.Append(1, batch3, nil, Durable); err != nil {
+			t.Fatalf("append 2100-entry vectored batch: %v", err)
+		}
+		if vfs.writevCalls.Load() != 3 {
+			t.Fatalf("expected 3 writevAt calls, got %d", vfs.writevCalls.Load())
+		}
+
+		// Verify cold Entries, ScanLive, and Scrub before and after reopen.
+		got1, err := st.Entries(1, 1, 2122, math.MaxInt64)
+		if err != nil || len(got1) != 2121 || !bytes.Equal(got1[0].Payload, p1) {
+			t.Fatalf("Entries(1) = (len=%d, err=%v)", len(got1), err)
+		}
+		scanCount := 0
+		if err := st.ScanLive(func(_ uint64, ents []Entry) error {
+			scanCount += len(ents)
+			return nil
+		}); err != nil || scanCount != 2121 {
+			t.Fatalf("ScanLive = (count=%d, err=%v)", scanCount, err)
+		}
+		if rep, err := st.Scrub(); err != nil || len(rep.Findings) != 0 {
+			t.Fatalf("Scrub = (%+v, %v)", rep, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+
+		st2, err := Open(dir, opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		if last, err := st2.Last(1); err != nil || last != 2121 {
+			_ = st2.Close()
+			t.Fatalf("reopened Last = (%d, %v), want 2121", last, err)
+		}
+
+		// 4. Mid-call rotation fallback: writeAppend enters with vectoredHint=true,
+		// then precheckAndRotateLocked rotates onto a non-vectored File
+		// (dropVecOnOpen=true) and flattens iovs into getOversizedFrameBuf.
+		if err := st2.Append(1, []Entry{ent(2122, 2, bytes.Repeat([]byte{0xcc}, 31<<20))}, nil, Durable); err != nil {
+			_ = st2.Close()
+			t.Fatalf("fill near maxSize: %v", err)
+		}
+		vfs.dropVecOnOpen.Store(true)
+		vecBeforeFallback := vfs.writevCalls.Load()
+		pFallback := bytes.Repeat([]byte{0xdd}, 1<<20)
+		if err := st2.Append(1, []Entry{ent(2123, 2, pFallback)}, nil, Durable); err != nil {
+			_ = st2.Close()
+			t.Fatalf("append across non-vectored rotation: %v", err)
+		}
+		if vfs.writevCalls.Load() != vecBeforeFallback {
+			_ = st2.Close()
+			t.Fatalf("expected non-vectored fallback to use WriteAt, writevCalls=%d->%d", vecBeforeFallback, vfs.writevCalls.Load())
+		}
+		gotFb, err := st2.Entries(1, 2123, 2124, math.MaxInt64)
+		if err != nil || len(gotFb) != 1 || !bytes.Equal(gotFb[0].Payload, pFallback) {
+			_ = st2.Close()
+			t.Fatalf("fallback Entries(2123) = (len=%d, err=%v)", len(gotFb), err)
+		}
+
+		// Rotate back onto a vectored File and inject writevAt fault -> must poison (REQ-wal-poison-latch).
+		vfs.dropVecOnOpen.Store(false)
+		if err := st2.Append(1, []Entry{ent(2124, 2, bytes.Repeat([]byte{0xef}, 31<<20+512<<10))}, nil, Durable); err != nil {
+			_ = st2.Close()
+			t.Fatalf("rotate back to vectored segment: %v", err)
+		}
+		vfs.failOnWritev.Store(vfs.writevCalls.Load() + 1)
+		werr := st2.Append(1, []Entry{ent(2125, 2, bytes.Repeat([]byte{0xee}, 128<<10))}, nil, Durable)
+		if werr == nil || !st2.Poisoned() {
+			_ = st2.Close()
+			t.Fatalf("expected writevAt error to poison store, got err=%v poisoned=%v", werr, st2.Poisoned())
+		}
+		_ = st2.Close()
+	})
+
+	// 5. Encrypted and non-vectored oversized framing across pool buckets (64 KiB+1 .. >16 MiB unpooled)
+	// plus oversized SetFloor / Install metadata (> 64 KiB).
+	for _, encKey := range []*[32]byte{nil, testEncKey(0x88)} {
+		mode := "non-vectored-plain"
+		if encKey != nil {
+			mode = "encrypted"
+		}
+		t.Run(mode, func(t *testing.T) {
+			vfs := &steppedVectoredFS{FS: testFS()}
+			vfs.dropVecOnOpen.Store(true)
+			dir := testStoreDir(t)
+			opts := Options{
+				SegmentSize:   32 << 20,
+				CacheBytes:    -1,
+				EncryptionKey: encKey,
+				FS:            vfs,
+			}
+			st, err := Open(dir, opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			sizes := []int{
+				64<<10 + 17, // bucket 0 (128 KiB)
+				256 << 10,   // bucket 1 (256 KiB)
+				2 << 20,     // bucket 4 (2 MiB)
+				17 << 20,    // > 16 MiB unpooled path!
+			}
+			for i, sz := range sizes {
+				idx := uint64(i + 1)
+				pl := bytes.Repeat([]byte{byte(0x30 + i)}, sz)
+				if err := st.Append(1, []Entry{ent(idx, 1, pl)}, nil, Durable); err != nil {
+					t.Fatalf("append size %d: %v", sz, err)
+				}
+			}
+			bigMeta := bytes.Repeat([]byte{0x77}, 96<<10)
+			if err := st.SetFloor(1, 2, bigMeta); err != nil {
+				t.Fatalf("oversized SetFloor: %v", err)
+			}
+			bigInstMeta := bytes.Repeat([]byte{0x99}, 100<<10)
+			if err := st.Install(2, 50, 3, bigInstMeta); err != nil {
+				t.Fatalf("oversized Install: %v", err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+
+			st2, err := Open(dir, opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+			gotEnts, err := st2.Entries(1, 3, 5, math.MaxInt64)
+			if err != nil || len(gotEnts) != 2 || len(gotEnts[1].Payload) != 17<<20 {
+				t.Fatalf("reopened Entries(1, 3, 5) = (len=%d, err=%v)", len(gotEnts), err)
+			}
+			if fm1, ok, err := st2.FloorMeta(1); err != nil || !ok || !bytes.Equal(fm1, bigMeta) {
+				t.Fatalf("FloorMeta(1) mismatch: ok=%v err=%v", ok, err)
+			}
+			if fm2, ok, err := st2.FloorMeta(2); err != nil || !ok || !bytes.Equal(fm2, bigInstMeta) {
+				t.Fatalf("FloorMeta(2) mismatch: ok=%v err=%v", ok, err)
+			}
+		})
 	}
 }

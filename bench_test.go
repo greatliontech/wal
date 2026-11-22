@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -949,4 +950,377 @@ func BenchmarkAppendAsyncPipelinedEncrypted(b *testing.B) {
 //gofresh:pure
 func BenchmarkAppendConcurrentStreamsEncrypted(b *testing.B) {
 	benchAppendConcurrentStreams(b, benchEncKey())
+}
+
+// BenchmarkAppendOLAP prices oversized multi-hundred-KiB and multi-MiB batch
+// appends (256 KiB, 2 MiB, 8 MiB on 64 MiB segments) across durable pipe mode
+// and no-fsync CPU/kernel-copy ceiling, exercising unencrypted zero-copy
+// scatter-gather Pwritev. Segments are compacted outside the timer so disk
+// footprint stays bounded to the recycle pool across multi-round campaigns.
+//
+//gofresh:pure
+func BenchmarkAppendOLAP(b *testing.B) {
+	benchAppendOLAP(b, nil)
+}
+
+// BenchmarkAppendOLAPEncrypted prices oversized batch appends under
+// XAES-256-GCM encryption-at-rest using out-of-lock pooled frame buffers,
+// matching BenchmarkAppendOLAP 1:1.
+//
+//gofresh:pure
+func BenchmarkAppendOLAPEncrypted(b *testing.B) {
+	benchAppendOLAP(b, benchEncKey())
+}
+
+func benchAppendOLAP(b *testing.B, key *[32]byte) {
+	const segSize = 64 << 20
+	sizes := []struct {
+		name          string
+		bytes         int
+		reclaimWindow int
+	}{
+		{"256KiB", 256 << 10, 512},
+		{"2MiB", 2 << 20, 64},
+		{"8MiB", 8 << 20, 16},
+	}
+	modes := []struct {
+		name   string
+		nosync bool
+	}{
+		{"pipe", false},
+		{"nosync", true},
+	}
+	maxPayload := make([]byte, 8<<20)
+	for _, m := range modes {
+		for _, sz := range sizes {
+			b.Run(m.name+"/"+sz.name, func(b *testing.B) {
+				st := benchOpen(b, benchDir(b), Options{
+					SegmentSize:   segSize,
+					Pipe:          true,
+					PoolDepth:     4,
+					CacheBytes:    -1,
+					UnsafeNoFsync: m.nosync,
+					EncryptionKey: key,
+				})
+				payload := maxPayload[:sz.bytes:sz.bytes]
+				var entBuf [1]Entry
+				entBuf[0] = Entry{Index: 1, Epoch: 1, Payload: payload}
+				b.SetBytes(recordBytes(b, st, 1, entBuf[:], nil))
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					idx := uint64(i + 2)
+					if i > 0 && i%sz.reclaimWindow == 0 {
+						b.StopTimer()
+						if err := st.SetFloor(1, idx-1, nil); err != nil {
+							b.Fatal(err)
+						}
+						b.StartTimer()
+					}
+					entBuf[0].Index = idx
+					if err := st.Append(1, entBuf[:], nil, Durable); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkAppendMixedRaftAndOLAP measures small-entry Raft tail latency and
+// aggregate throughput when 15 Raft streams (512B Durable appends) share one
+// store with 2 concurrent OLAP streams (4 MiB Durable batches).
+//
+//gofresh:pure
+func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
+	const (
+		raftStreams = 15
+		olapStreams = 2
+		segSize     = 64 << 20
+	)
+	raftPayload := make([]byte, 512)
+	olapPayload := make([]byte, 4<<20)
+	for _, keyArm := range []struct {
+		name string
+		key  *[32]byte
+	}{
+		{"plain", nil},
+		{"encrypted", benchEncKey()},
+	} {
+		b.Run(keyArm.name, func(b *testing.B) {
+			st := benchOpen(b, benchDir(b), Options{
+				SegmentSize:   segSize,
+				Pipe:          true,
+				PoolDepth:     8,
+				EncryptionKey: keyArm.key,
+			})
+			var probe [1]Entry
+			probe[0] = Entry{Index: 1, Epoch: 1, Payload: raftPayload}
+			b.SetBytes(recordBytes(b, st, 999, probe[:], nil))
+			if err := st.Remove(999); err != nil {
+				b.Fatal(err)
+			}
+
+			perWorkerSamples := make([][]int64, raftStreams)
+			for i := range perWorkerSamples {
+				perWorkerSamples[i] = make([]int64, 0, 8192)
+			}
+
+			var ready, raftWG, olapWG sync.WaitGroup
+			start := make(chan struct{})
+			stopOLAP := make(chan struct{})
+			var budget atomic.Int64
+			errc := make(chan error, raftStreams+olapStreams)
+
+			for g := 1; g <= olapStreams; g++ {
+				ready.Add(1)
+				olapWG.Add(1)
+				go func(stream uint64) {
+					defer olapWG.Done()
+					var entBuf [1]Entry
+					entBuf[0] = Entry{Epoch: 1, Payload: olapPayload}
+					ready.Done()
+					<-start
+					for idx := uint64(1); ; idx++ {
+						select {
+						case <-stopOLAP:
+							return
+						default:
+						}
+						entBuf[0].Index = idx
+						if err := st.Append(stream, entBuf[:], nil, Durable); err != nil {
+							errc <- err
+							return
+						}
+						if idx > 8 && idx%8 == 0 {
+							if err := st.SetFloor(stream, idx-4, nil); err != nil {
+								errc <- err
+								return
+							}
+						}
+					}
+				}(uint64(100 + g))
+			}
+
+			for w := 0; w < raftStreams; w++ {
+				ready.Add(1)
+				raftWG.Add(1)
+				go func(workerIdx int, stream uint64) {
+					defer raftWG.Done()
+					samples := perWorkerSamples[workerIdx]
+					var entBuf [1]Entry
+					entBuf[0] = Entry{Epoch: 1, Payload: raftPayload}
+					ready.Done()
+					<-start
+					for idx := uint64(1); budget.Add(1) <= int64(b.N); idx++ {
+						entBuf[0].Index = idx
+						t0 := time.Now()
+						if err := st.Append(stream, entBuf[:], nil, Durable); err != nil {
+							errc <- err
+							return
+						}
+						if len(samples) < cap(samples) {
+							samples = append(samples, time.Since(t0).Nanoseconds())
+						}
+						if idx > 32 && idx%16 == 0 {
+							if err := st.SetFloor(stream, idx-16, nil); err != nil {
+								errc <- err
+								return
+							}
+						}
+					}
+					perWorkerSamples[workerIdx] = samples
+				}(w, uint64(w+1))
+			}
+
+			ready.Wait()
+			b.ReportAllocs()
+			b.ResetTimer()
+			close(start)
+			raftWG.Wait()
+			b.StopTimer()
+			close(stopOLAP)
+			olapWG.Wait()
+
+			select {
+			case err := <-errc:
+				b.Fatal(err)
+			default:
+			}
+
+			var merged []int64
+			for _, s := range perWorkerSamples {
+				merged = append(merged, s...)
+			}
+			if len(merged) > 0 {
+				slices.Sort(merged)
+				p50 := float64(merged[len(merged)*50/100]) / 1e3
+				p99 := float64(merged[len(merged)*99/100]) / 1e3
+				b.ReportMetric(p50, "raft-p50-us")
+				b.ReportMetric(p99, "raft-p99-us")
+			}
+		})
+	}
+}
+
+// BenchmarkEntriesColdInterleavedJump prices cold Entries(stream=1, 1, 3) when
+// two 4 KiB entries of stream 1 are separated by 64 MiB of stream 2 entries
+// inside one 128 MiB segment — isolating provSample skip-jumps, bounded scan
+// buffer reuse, and cached segment read handles.
+//
+//gofresh:pure
+func BenchmarkEntriesColdInterleavedJump(b *testing.B) {
+	for _, keyArm := range []struct {
+		name string
+		key  *[32]byte
+	}{
+		{"plain", nil},
+		{"encrypted", benchEncKey()},
+	} {
+		b.Run(keyArm.name, func(b *testing.B) {
+			st := benchOpen(b, benchDir(b), Options{
+				SegmentSize:   128 << 20,
+				CacheBytes:    -1,
+				UnsafeNoFsync: true,
+				EncryptionKey: keyArm.key,
+			})
+			p4k := make([]byte, 4<<10)
+			if err := st.Append(1, []Entry{{Index: 1, Epoch: 1, Payload: p4k}}, nil, Durable); err != nil {
+				b.Fatal(err)
+			}
+			p64k := make([]byte, 64<<10)
+			for idx := uint64(1); idx <= 1024; idx++ {
+				if err := st.Append(2, []Entry{{Index: idx, Epoch: 1, Payload: p64k}}, nil, Durable); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := st.Append(1, []Entry{{Index: 2, Epoch: 1, Payload: p4k}}, nil, Durable); err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(2 * entStoredSize(Entry{Payload: p4k}))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ents, err := st.Entries(1, 1, 3, math.MaxInt64)
+				if err != nil || len(ents) != 2 {
+					b.Fatalf("Entries = (%d, %v)", len(ents), err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkScanLive prices Store.ScanLive across 64 interleaved streams (64
+// live 512B entries per stream above a compacted prefix) spanning sealed and
+// active segments.
+//
+//gofresh:pure
+func BenchmarkScanLive(b *testing.B) {
+	for _, keyArm := range []struct {
+		name string
+		key  *[32]byte
+	}{
+		{"plain", nil},
+		{"encrypted", benchEncKey()},
+	} {
+		b.Run(keyArm.name, func(b *testing.B) {
+			st := benchOpen(b, benchDir(b), Options{
+				SegmentSize:   1 << 20,
+				CacheBytes:    -1,
+				UnsafeNoFsync: true,
+				EncryptionKey: keyArm.key,
+			})
+			const (
+				nStreams    = 64
+				totalPerStr = 96
+				floorIdx    = 32
+				livePerStr  = totalPerStr - floorIdx
+			)
+			pl := make([]byte, 512)
+			for round := 0; round < totalPerStr; round += 8 {
+				for g := uint64(1); g <= nStreams; g++ {
+					batch := make([]Entry, 8)
+					for k := range batch {
+						batch[k] = Entry{Index: uint64(round + k + 1), Epoch: 1, Payload: pl}
+					}
+					if err := st.Append(g, batch, nil, Durable); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			for g := uint64(1); g <= nStreams; g++ {
+				if err := st.SetFloor(g, floorIdx, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.SetBytes(int64(nStreams*livePerStr) * entStoredSize(Entry{Payload: pl}))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				count := 0
+				if err := st.ScanLive(func(_ uint64, ents []Entry) error {
+					count += len(ents)
+					return nil
+				}); err != nil || count != nStreams*livePerStr {
+					b.Fatalf("ScanLive = (count=%d, err=%v)", count, err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkSetFloorHighStreamCount prices SetFloor + prefix reclamation +
+// batched metadata pin refresh when 2,000 idle streams hold live metadata pins
+// alongside an active churning stream.
+//
+//gofresh:pure
+func BenchmarkSetFloorHighStreamCount(b *testing.B) {
+	const (
+		idleStreams = 2000
+		activeID    = 5000
+		batch       = 32
+		topUpWindow = 192
+	)
+	st := benchOpen(b, benchDir(b), Options{
+		SegmentSize:   64 << 10,
+		Pipe:          true,
+		PoolDepth:     8,
+		UnsafeNoFsync: true,
+	})
+	for g := uint64(1); g <= idleStreams; g++ {
+		if err := st.Append(g, nil, &Cell{Words: [5]uint64{1, g}}, Durable); err != nil {
+			b.Fatal(err)
+		}
+	}
+	payload := make([]byte, 512)
+	ents := make([]Entry, 0, batch)
+	next := uint64(1)
+	appendBatches := func(batches int) {
+		for k := 0; k < batches; k++ {
+			ents = ents[:0]
+			for j := 0; j < batch; j++ {
+				ents = append(ents, Entry{Index: next, Epoch: 1, Payload: payload})
+				next++
+			}
+			if err := st.Append(activeID, ents, nil, Durable); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	appendBatches(10)
+	if err := st.SetFloor(activeID, 64, nil); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i > 0 && i%topUpWindow == 0 {
+			b.StopTimer()
+			appendBatches(topUpWindow / batch)
+			b.StartTimer()
+		}
+		if err := st.SetFloor(activeID, uint64(65+i), nil); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

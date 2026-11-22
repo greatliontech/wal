@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"math/bits"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -146,14 +147,18 @@ type segments struct {
 	unsafeNoFsync bool
 	cipher        *xaesCipher
 
-	fs       FS
-	warmBufs sync.Pool
+	fs             FS
+	warmBufs       sync.Pool
+	oversizedPools [oversizedPoolBucketCnt]sync.Pool
+	vecScratchPool sync.Pool
 
-	reclaimMu   sync.Mutex  // serializes removeDeletable passes across cold-reader drain
-	mu          sync.Mutex  // file writes, rotation, metadata
-	scratch     []byte      // record encode buffer, reused under mu up to maxRetainedScratch
-	xaesScratch xaesScratch // XAES nonce/AAD buffer, reused under mu (see writeSized)
-	readPins    segReadPins // fences prefix reclamation against active cold-read fds
+	reclaimMu    sync.Mutex  // serializes removeDeletable passes across cold-reader drain
+	mu           sync.Mutex  // file writes, rotation, metadata
+	scratch      []byte      // record encode buffer, reused under mu up to maxRetainedScratch
+	xaesScratch  xaesScratch // XAES nonce/AAD buffer, reused under mu (see writeSized)
+	hasher       xxh3.Hasher // streaming digest state, reused under mu for vectored frames
+	vectoredHint atomic.Bool // whether active File supports scatter-gather writevAt
+	readPins     segReadPins // fences prefix reclamation against active cold-read fds
 	f        File
 	dirf     File
 	size     int64
@@ -514,6 +519,22 @@ func sealFrame(buf []byte, start int, seed uint64) ([]byte, uint64) {
 	binary.LittleEndian.PutUint32(buf[start:], uint32(len(payload)))
 	binary.LittleEndian.PutUint64(buf[start+4:], d)
 	return buf, d
+}
+
+// sealVectoredFrame computes the chained XXH3 digest across iovs (whose first
+// slice begins with the 12-byte frame header placeholder) without flattening
+// entry payloads, writes [u32 bodyLen, u64 digest] into iovs[0][:recHdrLen],
+// and returns the new chain digest.
+func sealVectoredFrame(h *xxh3.Hasher, iovs [][]byte, bodyLen int, seed uint64) uint64 {
+	h.ResetSeed(seed)
+	_, _ = h.Write(iovs[0][recHdrLen:])
+	for _, b := range iovs[1:] {
+		_, _ = h.Write(b)
+	}
+	d := h.Sum64()
+	binary.LittleEndian.PutUint32(iovs[0][0:4], uint32(bodyLen))
+	binary.LittleEndian.PutUint64(iovs[0][4:12], d)
+	return d
 }
 
 // Replay's read shape: sealed segments read exactly their stamped
@@ -1661,7 +1682,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 				_ = sf.Close()
 				return nil, nil, nil, werr
 			}
-			s.f = wf
+			s.setActiveFileLocked(wf)
 			s.size = int64(headerLen + valid)
 			s.chain = chain
 			s.recCount = recCount
@@ -1682,7 +1703,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 			if _, rerr := rand.Read(nb[:]); rerr != nil {
 				_ = sf.Close()
 				_ = s.f.Close()
-				s.f = nil
+				s.setActiveFileLocked(nil)
 				return nil, nil, nil, fmt.Errorf("wal: adoption nonce: %w", rerr)
 			}
 			markCap := recHdrLen + 9
@@ -1696,7 +1717,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 				if serr != nil {
 					_ = sf.Close()
 					_ = s.f.Close()
-					s.f = nil
+					s.setActiveFileLocked(nil)
 					return nil, nil, nil, serr
 				}
 			}
@@ -1713,7 +1734,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 					werr = s.syncFile(s.f)
 				}
 				cerr := s.f.Close()
-				s.f = nil
+				s.setActiveFileLocked(nil)
 				if werr == nil {
 					werr = cerr
 				}
@@ -1727,7 +1748,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 				if _, werr := s.f.WriteAt(mark, s.size); werr != nil {
 					_ = sf.Close()
 					_ = s.f.Close()
-					s.f = nil
+					s.setActiveFileLocked(nil)
 					return nil, nil, nil, werr
 				}
 				s.size += int64(len(mark))
@@ -1746,7 +1767,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 	if err := ix.validate(); err != nil {
 		if s.f != nil {
 			_ = s.f.Close() // the adopted active segment's write handle
-			s.f = nil
+			s.setActiveFileLocked(nil)
 		}
 		return nil, nil, nil, err
 	}
@@ -1756,7 +1777,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 		if cerr != nil {
 			if s.f != nil {
 				_ = s.f.Close()
-				s.f = nil
+				s.setActiveFileLocked(nil)
 			}
 			return nil, nil, nil, cerr
 		}
@@ -1948,7 +1969,7 @@ func (s *segments) rotateLocked() error {
 		_ = f.Close()
 		return fail(err)
 	}
-	s.f = f
+	s.setActiveFileLocked(f)
 	s.size = headerLen
 	s.chain = uint64(s.seq)
 	s.recCount = 0
@@ -1957,6 +1978,12 @@ func (s *segments) rotateLocked() error {
 	leg.Add(1)
 	s.rotations.Add(1)
 	return nil
+}
+
+func (s *segments) setActiveFileLocked(f File) {
+	s.f = f
+	_, ok := asVectoredWriterAt(f)
+	s.vectoredHint.Store(ok)
 }
 
 // warmZeroFill writes zeros across the fallocated range and flushes once,
@@ -2106,6 +2133,52 @@ func (s *segments) isClosed() bool {
 	return closed
 }
 
+// smallWriteLimit is the framed wire-length threshold (64 KiB) up to which
+// records serialize inline into s.scratch under s.mu. Larger records acquire
+// buffers and format payloads outside s.mu (or issue zero-copy scatter-gather
+// writes when unencrypted and backed by a vectored File) so multi-MB OLAP
+// batches never stall concurrent small-entry streams inside s.mu.
+const (
+	smallWriteLimit         = 64 << 10
+	oversizedPoolMinShift   = 17 // 128 KiB
+	oversizedPoolBucketCnt  = 8  // [128 KiB .. 16 MiB]
+	maxPooledVectoredEnts   = 2048
+	maxPooledVectoredHdrCap = 64 << 10
+)
+
+type vectoredScratch struct {
+	hdr  []byte
+	iovs [][]byte
+}
+
+func (s *segments) getOversizedFrameBuf(need int) (int, *[]byte, []byte) {
+	shift := max(bits.Len(uint(max(need, 1)-1)), oversizedPoolMinShift)
+	idx := shift - oversizedPoolMinShift
+	if idx >= oversizedPoolBucketCnt {
+		return -1, nil, make([]byte, recHdrLen, need)
+	}
+	bucketCap := 1 << shift
+	if v := s.oversizedPools[idx].Get(); v != nil {
+		bp := v.(*[]byte)
+		if cap(*bp) >= bucketCap {
+			return idx, bp, (*bp)[:recHdrLen]
+		}
+	}
+	b := make([]byte, recHdrLen, bucketCap)
+	return idx, &b, b
+}
+
+func (s *segments) putOversizedFrameBuf(idx int, bp *[]byte, buf []byte) {
+	if idx < 0 || idx >= oversizedPoolBucketCnt || bp == nil {
+		return
+	}
+	if cap(buf) != (1 << (idx + oversizedPoolMinShift)) {
+		return
+	}
+	*bp = buf[:0]
+	s.oversizedPools[idx].Put(bp)
+}
+
 // write appends one sealed record (chained digest) at the current offset
 // and returns the record's location (segment, offset, chain seed) for the
 // provider index.
@@ -2113,53 +2186,50 @@ func (s *segments) write(payload func(buf []byte) []byte, t writeTouch) (uint64,
 	return s.writeSized(0, payload, t)
 }
 
-func (s *segments) writeSized(wireHint int, payload func(buf []byte) []byte, t writeTouch) (uint64, recLoc, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *segments) precheckAndRotateLocked(wireLen int64) error {
 	// The poison gate must sit on the WRITE, not only on sync: a Lazy
 	// record never reaches sync, so without this a poisoned store would
 	// ack a lazy append and mutate live state past the latch (REQ-wal-poison-latch).
 	if err := s.poisonErr(); err != nil {
-		return 0, recLoc{}, err
+		return err
 	}
 	// The closed gate: close() releases and nils the active file under
 	// this lock, so a nil file IS the closed state — refuse loudly
 	// (REQ-wal-close) instead of dereferencing it.
 	if s.f == nil {
-		return 0, recLoc{}, ErrClosed
+		return ErrClosed
 	}
-	// Reuse s.scratch across small/medium writes (up to maxRetainedScratch =
-	// 1 MiB) so Raft and normal batch appends stay zero-alloc, while sizing
-	// multi-MB transient buffers to their exact framed length without pinning
-	// multi-MB peak capacity on Store for its lifetime.
-	var buf []byte
-	switch {
-	case wireHint > maxRetainedScratch:
-		buf = make([]byte, recHdrLen, wireHint)
-	case wireHint > cap(s.scratch):
-		s.scratch = make([]byte, recHdrLen, max(wireHint, 4<<10))
-		buf = s.scratch[:recHdrLen]
-	default:
-		if s.scratch == nil {
-			s.scratch = make([]byte, recHdrLen, 4<<10)
+	if wireLen > s.maxRecordWireLen() {
+		return ErrRecordTooLarge
+	}
+	if s.size > headerLen && s.size+wireLen > s.maxSize {
+		if err := s.rotateLocked(); err != nil {
+			return err
 		}
-		buf = s.scratch[:recHdrLen]
 	}
-	buf = payload(buf)
+	return nil
+}
+
+func (s *segments) commitRecordLocked(d uint64, wireLen int64, t writeTouch) uint64 {
+	s.chain = d
+	s.recCount++
+	s.size += wireLen
+	s.bytes.Add(wireLen)
+	s.liveBytes.Add(wireLen)
+	s.applyWriteTouchLocked(s.active, t)
+	return s.writeSeq.Add(1)
+}
+
+func (s *segments) sealAndWriteBufLocked(buf []byte, retainScratch bool, t writeTouch) ([]byte, uint64, recLoc, error) {
 	wireLen := int64(len(buf))
 	if s.cipher != nil {
 		wireLen += xaesOverhead
 	}
-	if cap(buf) <= maxRetainedScratch {
+	if retainScratch && cap(buf) <= maxRetainedScratch {
 		s.scratch = buf[:0]
 	}
-	if wireLen > s.maxRecordWireLen() {
-		return 0, recLoc{}, ErrRecordTooLarge
-	}
-	if s.size > headerLen && s.size+wireLen > s.maxSize {
-		if err := s.rotateLocked(); err != nil {
-			return 0, recLoc{}, err
-		}
+	if err := s.precheckAndRotateLocked(wireLen); err != nil {
+		return buf, 0, recLoc{}, err
 	}
 	recSeq := s.recCount
 	if s.cipher != nil {
@@ -2172,9 +2242,9 @@ func (s *segments) writeSized(wireHint int, payload func(buf []byte) []byte, t w
 		buf, cerr = s.cipher.sealRecordWithScratch(&s.xaesScratch, buf[:recHdrLen], buf[recHdrLen:], uint64(s.active.seq), recSeq)
 		if cerr != nil {
 			s.poison(cerr)
-			return 0, recLoc{}, cerr
+			return buf, 0, recLoc{}, cerr
 		}
-		if cap(buf) <= maxRetainedScratch {
+		if retainScratch && cap(buf) <= maxRetainedScratch {
 			s.scratch = buf[:0]
 		}
 	}
@@ -2183,15 +2253,132 @@ func (s *segments) writeSized(wireHint int, payload func(buf []byte) []byte, t w
 	buf, d = sealFrame(buf, 0, s.chain)
 	if _, err := s.f.WriteAt(buf, s.size); err != nil {
 		s.poison(err)
+		return buf, 0, recLoc{}, err
+	}
+	seq := s.commitRecordLocked(d, int64(len(buf)), t)
+	return buf, seq, loc, nil
+}
+
+func (s *segments) writeSized(wireHint int, payload func(buf []byte) []byte, t writeTouch) (uint64, recLoc, error) {
+	if wireHint > smallWriteLimit {
+		return s.writeOversized(wireHint, payload, t)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.poisonErr(); err != nil {
 		return 0, recLoc{}, err
 	}
-	s.chain = d
-	s.recCount++
-	s.size += int64(len(buf))
-	s.bytes.Add(int64(len(buf)))
-	s.liveBytes.Add(int64(len(buf)))
-	s.applyWriteTouchLocked(s.active, t)
-	return s.writeSeq.Add(1), loc, nil
+	if s.f == nil {
+		return 0, recLoc{}, ErrClosed
+	}
+	var buf []byte
+	switch {
+	case wireHint > cap(s.scratch):
+		s.scratch = make([]byte, recHdrLen, max(wireHint, 4<<10))
+		buf = s.scratch[:recHdrLen]
+	default:
+		if s.scratch == nil {
+			s.scratch = make([]byte, recHdrLen, 4<<10)
+		}
+		buf = s.scratch[:recHdrLen]
+	}
+	buf = payload(buf)
+	_, seq, loc, err := s.sealAndWriteBufLocked(buf, true, t)
+	return seq, loc, err
+}
+
+func (s *segments) writeOversized(wireHint int, payload func(buf []byte) []byte, t writeTouch) (uint64, recLoc, error) {
+	idx, bp, buf := s.getOversizedFrameBuf(wireHint)
+	buf = payload(buf)
+	s.mu.Lock()
+	buf, seq, loc, err := s.sealAndWriteBufLocked(buf, false, t)
+	s.mu.Unlock()
+	s.putOversizedFrameBuf(idx, bp, buf)
+	return seq, loc, err
+}
+
+func (s *segments) releaseVectoredScratch(vsc *vectoredScratch) {
+	if vsc == nil {
+		return
+	}
+	clear(vsc.iovs[:cap(vsc.iovs)])
+	vsc.hdr = vsc.hdr[:0]
+	vsc.iovs = vsc.iovs[:0]
+	s.vecScratchPool.Put(vsc)
+}
+
+// writeAppend writes one append record, keeping <= 64 KiB Raft/micro-batch
+// writes on the zero-alloc s.scratch fast path, framing encrypted or
+// non-vectored oversized writes outside s.mu in bounded pooled buffers, and
+// issuing zero-copy scatter-gather writes via writevAt for unencrypted
+// oversized batches on vectored File handles.
+func (s *segments) writeAppend(wireLen int, stream uint64, ents []Entry, cell *Cell, rev uint64, t writeTouch) (uint64, recLoc, error) {
+	if wireLen <= smallWriteLimit {
+		return s.writeSized(wireLen, func(buf []byte) []byte {
+			return appendPayload(buf, stream, ents, cell, rev)
+		}, t)
+	}
+	if s.cipher != nil || !s.vectoredHint.Load() {
+		return s.writeOversized(wireLen, func(buf []byte) []byte {
+			return appendPayload(buf, stream, ents, cell, rev)
+		}, t)
+	}
+
+	hdrNeed := appendHeaderOnlyLen(len(ents), cell != nil)
+	iovNeed := 1 + 2*len(ents)
+	var (
+		hdrBuf []byte
+		iovBuf [][]byte
+		vsc    *vectoredScratch
+	)
+	if len(ents) <= maxPooledVectoredEnts && hdrNeed <= maxPooledVectoredHdrCap {
+		if v := s.vecScratchPool.Get(); v != nil {
+			vsc = v.(*vectoredScratch)
+		} else {
+			vsc = new(vectoredScratch)
+		}
+		if cap(vsc.hdr) < hdrNeed {
+			vsc.hdr = make([]byte, 0, max(hdrNeed, 256))
+		}
+		if cap(vsc.iovs) < iovNeed {
+			vsc.iovs = make([][]byte, 0, max(iovNeed, 8))
+		}
+		hdrBuf = vsc.hdr[:0]
+		iovBuf = vsc.iovs[:0]
+		defer s.releaseVectoredScratch(vsc)
+	} else {
+		hdrBuf = make([]byte, 0, hdrNeed)
+		iovBuf = make([][]byte, 0, iovNeed)
+	}
+	iovs := buildAppendIovs(hdrBuf, iovBuf, stream, ents, cell, rev)
+
+	s.mu.Lock()
+	if err := s.precheckAndRotateLocked(int64(wireLen)); err != nil {
+		s.mu.Unlock()
+		return 0, recLoc{}, err
+	}
+	loc := recLoc{seg: s.active.seq, off: s.size, seed: s.chain, recSeq: s.recCount}
+	d := sealVectoredFrame(&s.hasher, iovs, wireLen-recHdrLen, s.chain)
+	var werr error
+	if vf, ok := asVectoredWriterAt(s.f); ok {
+		_, werr = vf.writevAt(iovs, s.size)
+	} else {
+		idx, bp, flat := s.getOversizedFrameBuf(wireLen)
+		flat = flat[:0]
+		for _, b := range iovs {
+			flat = append(flat, b...)
+		}
+		_, werr = s.f.WriteAt(flat, s.size)
+		s.putOversizedFrameBuf(idx, bp, flat)
+	}
+	if werr != nil {
+		s.poison(werr)
+		s.mu.Unlock()
+		return 0, recLoc{}, werr
+	}
+	seq := s.commitRecordLocked(d, int64(wireLen), t)
+	s.mu.Unlock()
+	return seq, loc, nil
 }
 
 func (s *segments) applyWriteTouchLocked(m *segMeta, t writeTouch) {
@@ -2676,9 +2863,24 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 		maxTargetSeq int
 	)
 	if len(s.sealed) > 0 {
-		maxTargetSeq = s.sealed[len(s.sealed)-1].seq
-		snap = make(map[uint64]streamState, min(len(s.streams), len(s.sealed[0].streams)*len(s.sealed)))
-		for _, m := range s.sealed {
+		// Advance only through the deletable prefix plus the first blocking
+		// segment: the post-flush loop evaluates deletable(m, snap) against
+		// this immutable snapshot (and concurrent reclamation only trims
+		// prefixes of s.sealed), so s.sealed[horizon-1] is guaranteed to
+		// evaluate !deletable(m, snap) and stop the prefix scan.
+		horizon := 0
+		est := 0
+		for horizon < len(s.sealed) {
+			est += len(s.sealed[horizon].streams)
+			if !deletableLive(s.sealed[horizon], s.streams) {
+				horizon++
+				break
+			}
+			horizon++
+		}
+		maxTargetSeq = s.sealed[horizon-1].seq
+		snap = make(map[uint64]streamState, min(len(s.streams), est))
+		for _, m := range s.sealed[:horizon] {
 			for g := range m.streams {
 				if _, seen := snap[g]; seen {
 					continue
@@ -2841,25 +3043,44 @@ func effectiveMaxIdx(maxIdx uint64, st streamState) uint64 {
 	return maxIdx
 }
 
+func streamBlocksSegment(seq int, ss *segStream, st streamState) bool {
+	if st.tombSeg > seq {
+		return false // a later tombstone killed every record here
+	}
+	if ss.maxIdx > 0 && st.floor < effectiveMaxIdx(ss.maxIdx, st) {
+		return true
+	}
+	if ss.cell && st.cellSeg <= seq {
+		return true
+	}
+	if ss.floor && st.floorSeg <= seq {
+		return true
+	}
+	if ss.install && st.instSeg <= seq {
+		return true
+	}
+	if ss.seal && st.sealSeg <= seq {
+		return true
+	}
+	return false
+}
+
+func deletableLive(m *segMeta, live map[uint64]*streamState) bool {
+	for g, ss := range m.streams {
+		var st streamState
+		if lp := live[g]; lp != nil {
+			st = *lp
+		}
+		if streamBlocksSegment(m.seq, ss, st) {
+			return false
+		}
+	}
+	return true
+}
+
 func deletable(m *segMeta, snap map[uint64]streamState) bool {
 	for g, ss := range m.streams {
-		st := snap[g]
-		if st.tombSeg > m.seq {
-			continue // a later tombstone killed every record here
-		}
-		if ss.maxIdx > 0 && st.floor < effectiveMaxIdx(ss.maxIdx, st) {
-			return false
-		}
-		if ss.cell && st.cellSeg <= m.seq {
-			return false
-		}
-		if ss.floor && st.floorSeg <= m.seq {
-			return false
-		}
-		if ss.install && st.instSeg <= m.seq {
-			return false
-		}
-		if ss.seal && st.sealSeg <= m.seq {
+		if streamBlocksSegment(m.seq, ss, snap[g]) {
 			return false
 		}
 	}
@@ -3058,7 +3279,7 @@ func (s *segments) close() error {
 			s.flushRefs.Wait()
 			_ = s.f.Close()
 			_ = s.dirf.Close()
-			s.f = nil
+			s.setActiveFileLocked(nil)
 		}
 		return perr
 	}
@@ -3080,6 +3301,6 @@ func (s *segments) close() error {
 	if cerr := s.dirf.Close(); err == nil {
 		err = cerr
 	}
-	s.f = nil
+	s.setActiveFileLocked(nil)
 	return err
 }

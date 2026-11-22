@@ -1019,14 +1019,17 @@ func (ix *index) scanLive(fn func(stream uint64, ents []Entry) error) error {
 retry:
 	ix.mu.RLock()
 	var (
-		cursors  map[uint64]*streamScanCursor
-		segPlans map[int]*segScanPlan
+		rangeArena  []liveRange
+		cursorArena []streamScanCursor
+		cursors     map[uint64]int // stream -> 1-based index into cursorArena
+		segIdx      map[int]int    // seg -> index into plans
+		plans       []segScanPlan
 	)
 	for stream, st := range ix.streams {
 		if st.last <= st.floor {
 			continue
 		}
-		var lrs []liveRange
+		startR := len(rangeArena)
 		for _, r := range st.prov {
 			if r.hi <= st.floor {
 				continue
@@ -1034,42 +1037,47 @@ retry:
 			clipLo := max(r.lo, st.floor+1)
 			si := sort.Search(len(r.samples), func(k int) bool { return r.samples[k].idx > clipLo }) - 1
 			samp := r.samples[si]
-			lrs = append(lrs, liveRange{
+			if rangeArena == nil {
+				rangeArena = make([]liveRange, 0, max(len(ix.streams), 8))
+			}
+			rangeArena = append(rangeArena, liveRange{
 				seg:      r.seg,
 				next:     clipLo,
 				hi:       r.hi,
 				startOff: samp.off,
 			})
-			if segPlans == nil {
-				segPlans = map[int]*segScanPlan{}
+			if segIdx == nil {
+				segIdx = make(map[int]int, 8)
+				plans = make([]segScanPlan, 0, 8)
 			}
-			if sp := segPlans[r.seg]; sp == nil {
-				segPlans[r.seg] = &segScanPlan{
+			if pi, ok := segIdx[r.seg]; !ok {
+				segIdx[r.seg] = len(plans)
+				plans = append(plans, segScanPlan{
 					seg:        r.seg,
 					minSample:  samp,
 					rangeCount: 1,
-				}
+				})
 			} else {
-				sp.rangeCount++
-				if samp.off < sp.minSample.off {
-					sp.minSample = samp
+				plans[pi].rangeCount++
+				if samp.off < plans[pi].minSample.off {
+					plans[pi].minSample = samp
 				}
 			}
 		}
-		if len(lrs) > 0 {
+		if len(rangeArena) > startR {
 			if cursors == nil {
-				cursors = make(map[uint64]*streamScanCursor, len(ix.streams))
+				cursors = make(map[uint64]int, len(ix.streams))
+				cursorArena = make([]streamScanCursor, 0, len(ix.streams))
 			}
-			cursors[stream] = &streamScanCursor{ranges: lrs}
+			cursorArena = append(cursorArena, streamScanCursor{
+				ranges: rangeArena[startR:len(rangeArena):len(rangeArena)],
+			})
+			cursors[stream] = len(cursorArena)
 		}
 	}
-	if len(segPlans) == 0 {
+	if len(plans) == 0 {
 		ix.mu.RUnlock()
 		return nil
-	}
-	plans := make([]segScanPlan, 0, len(segPlans))
-	for _, sp := range segPlans {
-		plans = append(plans, *sp)
 	}
 	slices.SortFunc(plans, func(a, b segScanPlan) int {
 		return cmp.Compare(a.seg, b.seg)
@@ -1228,8 +1236,12 @@ retry:
 			off += recHdrLen + plen
 
 			if ps, pfirst, pcount, ok := peekAppend(payload); ok {
-				cur := cursors[ps]
-				if cur == nil || cur.idx >= len(cur.ranges) {
+				ci := cursors[ps]
+				if ci == 0 {
+					continue
+				}
+				cur := &cursorArena[ci-1]
+				if cur.idx >= len(cur.ranges) {
 					continue
 				}
 				lr := &cur.ranges[cur.idx]
@@ -1245,8 +1257,12 @@ retry:
 					if len(r.ents) == 0 {
 						return nil
 					}
-					cur := cursors[r.stream]
-					if cur == nil || cur.idx >= len(cur.ranges) {
+					ci := cursors[r.stream]
+					if ci == 0 {
+						return nil
+					}
+					cur := &cursorArena[ci-1]
+					if cur.idx >= len(cur.ranges) {
 						return nil
 					}
 					lr := &cur.ranges[cur.idx]

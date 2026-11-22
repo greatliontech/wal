@@ -112,7 +112,7 @@ func controlWireLen(encrypted bool) int {
 	return n
 }
 
-func appendPayload(buf []byte, stream uint64, ents []Entry, cell *Cell, rev uint64) []byte {
+func appendPayloadHeader(buf []byte, stream uint64, entsCount int, cell *Cell, rev uint64) []byte {
 	buf = append(buf, kindAppend)
 	buf = binary.LittleEndian.AppendUint64(buf, stream)
 	if cell != nil {
@@ -124,15 +124,52 @@ func appendPayload(buf []byte, stream uint64, ents []Entry, cell *Cell, rev uint
 	} else {
 		buf = append(buf, 0)
 	}
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(ents)))
+	return binary.LittleEndian.AppendUint32(buf, uint32(entsCount))
+}
+
+func appendEntryHeader(buf []byte, e Entry) []byte {
+	buf = binary.LittleEndian.AppendUint64(buf, e.Index)
+	buf = binary.LittleEndian.AppendUint64(buf, e.Epoch)
+	buf = append(buf, e.Tag)
+	return binary.LittleEndian.AppendUint32(buf, uint32(len(e.Payload)))
+}
+
+func appendPayload(buf []byte, stream uint64, ents []Entry, cell *Cell, rev uint64) []byte {
+	buf = appendPayloadHeader(buf, stream, len(ents), cell, rev)
 	for _, e := range ents {
-		buf = binary.LittleEndian.AppendUint64(buf, e.Index)
-		buf = binary.LittleEndian.AppendUint64(buf, e.Epoch)
-		buf = append(buf, e.Tag)
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(e.Payload)))
+		buf = appendEntryHeader(buf, e)
 		buf = append(buf, e.Payload...)
 	}
 	return buf
+}
+
+func appendHeaderOnlyLen(entsCount int, hasCell bool) int {
+	n := recHdrLen + appendPayloadHeaderLen + entsCount*entHeaderLen
+	if hasCell {
+		n += cellBlockLen
+	}
+	return n
+}
+
+// buildAppendIovs formats an unencrypted append record's 12B frame header
+// placeholder, append header, and per-entry 21B headers into hdrBuf, emitting
+// non-empty scatter-gather slices referencing caller entry payloads directly
+// without copying payload bytes.
+func buildAppendIovs(hdrBuf []byte, iovs [][]byte, stream uint64, ents []Entry, cell *Cell, rev uint64) [][]byte {
+	hdrBuf = append(hdrBuf[:0], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	hdrBuf = appendPayloadHeader(hdrBuf, stream, len(ents), cell, rev)
+	runStart := 0
+	for _, e := range ents {
+		hdrBuf = appendEntryHeader(hdrBuf, e)
+		if len(e.Payload) > 0 {
+			iovs = append(iovs, hdrBuf[runStart:len(hdrBuf)], e.Payload)
+			runStart = len(hdrBuf)
+		}
+	}
+	if runStart < len(hdrBuf) {
+		iovs = append(iovs, hdrBuf[runStart:len(hdrBuf)])
+	}
+	return iovs
 }
 
 func floorPayload(buf []byte, stream, index, epoch uint64, meta []byte) []byte {

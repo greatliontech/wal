@@ -121,11 +121,7 @@ func (w *Store) Scrub() (ScrubReport, error) {
 			s.mu.Unlock()
 			continue
 		}
-		snap := make(map[uint64]streamState, len(s.streams))
-		for g, st := range s.streams {
-			snap[g] = *st
-		}
-		dead := deletable(m, snap)
+		dead := deletableLive(m, s.streams)
 		s.mu.Unlock()
 		s.scrubFindings.Add(1)
 		if !dead {

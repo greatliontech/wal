@@ -2445,3 +2445,57 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "4a748fa650912490ba5f5c3e08955394dba6a97b8e4ad3ba93e9ee6ef26198d0"
 }
+
+bindings {
+  requirement_id: "REQ-wal-frame"
+  content_hash: "ec427e07ccc1400518e24a2fd0f6ba6ce1281f24b8936a9463ce8c3eebfc92a8"
+  source_hash: "235c112a65b94462197de17da9acad63a07c5c8b78ed188e6b79a91216f1e09d"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestPropVectoredFrameAndHasherBitExactParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "01368060f6c7bdcb2dbd1079f6d01b1fdeb62b5b5b3b80b91b4190f418ea6efc"
+}
+
+bindings {
+  requirement_id: "REQ-wal-chain"
+  content_hash: "19b22b7dcda7655994f9ac7e3d28abdc32654fa743021fb075e5103857596807"
+  source_hash: "9cf6ea7d908e44bbcd435e1c761ff90332c8e8405c3a59a59a0642d552503e4e"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestPropVectoredFrameAndHasherBitExactParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "01368060f6c7bdcb2dbd1079f6d01b1fdeb62b5b5b3b80b91b4190f418ea6efc"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-wal-append"
+  content_hash: "91dcd7c7f7c8a9e991a72f97f787b5320054f2494305ee0d5958c67f5851e8a8"
+  source_hash: "e36f2455d2f41b30317cbe36c233506a418ad1c68abcfdfa56c1eb617e332af4"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestOversizedAppendVectoredAndPooledStoreLifecycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "160d78d5b9c17770ce72016720184e7e2f37eb4f024b76a6c1117e3205bdb792"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-wal-encryption"
+  content_hash: "07ec820c9a16935b79a71b0a0562ce83f550dc25432d4e27f0ecdbe96e4b2a32"
+  source_hash: "7763053cbdb3610d29cf07c9efcf9ce9a9b9a4b419bcaea37dc2cdb2d4c723ff"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestOversizedAppendVectoredAndPooledStoreLifecycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "160d78d5b9c17770ce72016720184e7e2f37eb4f024b76a6c1117e3205bdb792"
+  clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-wal-poison-latch"
+  content_hash: "00aab0985fb79c31a984b2e3bf9422448ab67479c3636beda970c245325e127c"
+  source_hash: "bb8f765968704b480ca42a1b403dd47e12f39728d819106412ce98c8a96c9d6e"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestOversizedAppendVectoredAndPooledStoreLifecycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "160d78d5b9c17770ce72016720184e7e2f37eb4f024b76a6c1117e3205bdb792"
+  clause_ordinal: 1
+}

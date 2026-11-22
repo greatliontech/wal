@@ -165,9 +165,7 @@ func (w *Store) appendSubmit(stream uint64, ents []Entry, cell *Cell, class Clas
 		rev = w.cl.allocRev(stream)
 		t.cellRev = rev
 	}
-	seq, loc, err := w.seg.writeSized(int(wireLen), func(buf []byte) []byte {
-		return appendPayload(buf, stream, ents, cell, rev)
-	}, t)
+	seq, loc, err := w.seg.writeAppend(int(wireLen), stream, ents, cell, rev, t)
 	if err != nil {
 		return 0, false, err
 	}

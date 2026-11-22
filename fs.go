@@ -204,3 +204,94 @@ type noSyncFile struct{ File }
 
 func (noSyncFile) Datasync() error { return nil }
 func (noSyncFile) Sync() error     { return nil }
+
+// pwritevMaxIov is the POSIX/Linux UIO_MAXIOV per-syscall iovec ceiling.
+const pwritevMaxIov = 1024
+
+// vectoredWriterAt is an optional internal fast path implemented by osFile on
+// host Linux builds. Implementations must write all bytes across bufs starting
+// at off without retaining any slice or backing array past return.
+type vectoredWriterAt interface {
+	writevAt(bufs [][]byte, off int64) (int, error)
+}
+
+// asVectoredWriterAt unwraps transparent seam decorators (such as noSyncFile)
+// and reports whether the underlying File supports scatter-gather writes.
+func asVectoredWriterAt(f File) (vectoredWriterAt, bool) {
+	for {
+		nf, ok := f.(noSyncFile)
+		if !ok {
+			vf, vok := f.(vectoredWriterAt)
+			return vf, vok
+		}
+		f = nf.File
+	}
+}
+
+// writevAtStepped drives scatter-gather positional writes across arbitrary
+// slice counts and short writes without mutating caller slice headers, capping
+// each call at maxIov slices and retrying unix.EINTR.
+func writevAtStepped(call func(chunk [][]byte, off int64) (int, error), bufs [][]byte, off int64, maxIov int) (int, error) {
+	if maxIov <= 0 {
+		maxIov = pwritevMaxIov
+	}
+	total := 0
+	idx := 0
+	subOff := 0
+	for idx < len(bufs) && len(bufs[idx]) == 0 {
+		idx++
+	}
+	for idx < len(bufs) {
+		take := min(len(bufs)-idx, maxIov)
+		var chunk [][]byte
+		if subOff == 0 {
+			chunk = bufs[idx : idx+take]
+		} else {
+			var splitScratch [8][]byte
+			if take <= len(splitScratch) {
+				chunk = splitScratch[:take]
+			} else {
+				chunk = make([][]byte, take)
+			}
+			chunk[0] = bufs[idx][subOff:]
+			copy(chunk[1:], bufs[idx+1:idx+take])
+		}
+		n, err := call(chunk, off+int64(total))
+		if n > 0 {
+			total += n
+			rem := n
+			for rem > 0 && idx < len(bufs) {
+				avail := len(bufs[idx]) - subOff
+				if avail == 0 {
+					idx++
+					subOff = 0
+					continue
+				}
+				if rem < avail {
+					subOff += rem
+					rem = 0
+				} else {
+					rem -= avail
+					idx++
+					subOff = 0
+				}
+			}
+			if rem > 0 {
+				return total, io.ErrShortWrite
+			}
+			for idx < len(bufs) && len(bufs[idx]) == 0 {
+				idx++
+			}
+		}
+		if err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			return total, err
+		}
+		if n <= 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
