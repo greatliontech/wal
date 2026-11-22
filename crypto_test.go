@@ -14,13 +14,9 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/greatliontech/xaes"
 	"pgregory.net/rapid"
 )
-
-func xaesSealForVector(c *xaesCipher, dst, nonce, plaintext, aad []byte) []byte {
-	gcm := c.gcmForOpen(nonce[:12])
-	return gcm.Seal(dst, nonce[12:24], plaintext, aad)
-}
 
 // TestXAES256GCMOfficialC2SPVectors verifies byte-for-byte conformance against
 // both official C2SP XAES-256-GCM vectors (https://c2sp.org/XAES-256-GCM),
@@ -31,23 +27,14 @@ func TestXAES256GCMOfficialC2SPVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantK1 := mustHex(t, "e531954aca063d5b8d9c47a47d4cc6f0")
-	if !bytes.Equal(c1.k1[:], wantK1) {
-		t.Fatalf("vector 1 K1 = %x, want %x", c1.k1, wantK1)
-	}
 	nonce := []byte("ABCDEFGHIJKLMNOPQRSTUVWX")
-	kx1 := c1.deriveSubkey(nonce[:12])
-	wantKX1 := mustHex(t, "c8612c9ed53fe43e8e005b828a1631a0bbcb6ab2f46514ec4f439fcfd0fa969b")
-	if !bytes.Equal(kx1[:], wantKX1) {
-		t.Fatalf("vector 1 KX = %x, want %x", kx1, wantKX1)
-	}
 	plain := []byte("XAES-256-GCM")
 	wantCT1 := mustHex(t, "ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271")
-	gotCT1 := xaesSealForVector(c1, nil, nonce, plain, nil)
+	gotCT1 := c1.aead.SealWithNonce(nil, nonce, plain, nil)
 	if !bytes.Equal(gotCT1, wantCT1) {
 		t.Fatalf("vector 1 ciphertext = %x, want %x", gotCT1, wantCT1)
 	}
-	dec1, err := c1.xaesOpen(nil, nonce, gotCT1, nil)
+	dec1, err := c1.aead.Open(nil, nonce, gotCT1, nil)
 	if err != nil || !bytes.Equal(dec1, plain) {
 		t.Fatalf("vector 1 open = (%q, %v), want %q", dec1, err, plain)
 	}
@@ -58,16 +45,16 @@ func TestXAES256GCMOfficialC2SPVectors(t *testing.T) {
 	}
 	aad2 := []byte("c2sp.org/XAES-256-GCM")
 	wantCT2 := mustHex(t, "986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d")
-	gotCT2 := xaesSealForVector(c2, nil, nonce, plain, aad2)
+	gotCT2 := c2.aead.SealWithNonce(nil, nonce, plain, aad2)
 	if !bytes.Equal(gotCT2, wantCT2) {
 		t.Fatalf("vector 2 ciphertext = %x, want %x", gotCT2, wantCT2)
 	}
-	dec2, err := c2.xaesOpen(nil, nonce, gotCT2, aad2)
+	dec2, err := c2.aead.Open(nil, nonce, gotCT2, aad2)
 	if err != nil || !bytes.Equal(dec2, plain) {
 		t.Fatalf("vector 2 open = (%q, %v), want %q", dec2, err, plain)
 	}
-	if _, err := c2.xaesOpen(nil, nonce, gotCT2, []byte("wrong-aad")); !errors.Is(err, errAuthFailed) {
-		t.Fatalf("wrong AAD err = %v, want errAuthFailed", err)
+	if _, err := c2.aead.Open(nil, nonce, gotCT2, []byte("wrong-aad")); !errors.Is(err, xaes.ErrOpen) {
+		t.Fatalf("wrong AAD err = %v, want xaes.ErrOpen", err)
 	}
 }
 
@@ -156,7 +143,7 @@ func TestEncryptedWALGoldenAndConfidentiality(t *testing.T) {
 			t.Fatalf("segment %s wal_id %x != %x", sp, segWalID, wantWalID)
 		}
 		mac := hmac.New(sha256.New, savedKey[:])
-		mac.Write([]byte(walKeyCheckDomain))
+		mac.Write([]byte("greatliontech-wal-v1-keycheck"))
 		mac.Write(segWalID[:])
 		wantKC := mac.Sum(nil)[:16]
 		if !bytes.Equal(raw[keyCheckOff:keyCheckOff+16], wantKC) {
@@ -168,6 +155,24 @@ func TestEncryptedWALGoldenAndConfidentiality(t *testing.T) {
 		}
 		if gotEpoch := binary.LittleEndian.Uint64(raw[epochOff:]); gotEpoch != seq {
 			t.Fatalf("segment %s epoch = %d, want %d", sp, gotEpoch, seq)
+		}
+		// Independently decrypt the first record of the first segment against
+		// literal "wal1" || walID[16] || segEpoch_le64 || recSeq_le64(0) AAD.
+		if idx == 0 {
+			recLen := binary.LittleEndian.Uint32(raw[headerLen : headerLen+4])
+			recBody := raw[headerLen+recHdrLen : headerLen+recHdrLen+int(recLen)]
+			var wantAAD [36]byte
+			copy(wantAAD[0:4], "wal1")
+			copy(wantAAD[4:20], segWalID[:])
+			binary.LittleEndian.PutUint64(wantAAD[20:28], seq)
+			binary.LittleEndian.PutUint64(wantAAD[28:36], 0)
+			indepAEAD, aerr := xaes.New(savedKey[:])
+			if aerr != nil {
+				t.Fatal(aerr)
+			}
+			if _, oerr := indepAEAD.OpenSuffixNonce(nil, recBody, wantAAD[:]); oerr != nil {
+				t.Fatalf("independent literal wal1 AAD decryption of record 0 failed: %v", oerr)
+			}
 		}
 	}
 

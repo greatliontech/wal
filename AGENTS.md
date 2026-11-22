@@ -3,7 +3,7 @@
 ## 1. Package Architecture (Single-Package Leaf Module)
 
 - **`wal`** (root `github.com/greatliontech/wal`): Consumer-agnostic shared multi-stream segment-based write-ahead log (`Store`, `Open`, `Options`, `Entry`, `Cell`, `Class`), sparse-sampled provider-range index + FIFO ring tail cache (`index.go`, `cache.go`), preallocated/recycled segment chain + wave/pipelined flush barriers (`segment.go`), sealed-segment integrity scrub (`scrub.go`), optional store-level C2SP `XAES-256-GCM` encryption-at-rest (`xaes.go`), and closed-set filesystem seam (`FS`, `File`, `OSFS`, `ConfinedFS`, `NoSyncFS` in `fs.go`).
-- Runtime dependencies: Go standard library, `golang.org/x/sys/unix`, and `github.com/zeebo/xxh3` (`pgregory.net/rapid` in tests).
+- Runtime dependencies: Go standard library, `github.com/greatliontech/xaes`, `golang.org/x/sys/unix`, and `github.com/zeebo/xxh3` (`pgregory.net/rapid` in tests).
 
 ## 2. Contracts
 
@@ -13,7 +13,7 @@
 
 Always `unset ANTIGRAVITY_SOURCE_METADATA` before invoking `~/.local/bin/mlock` so `gofresh`, `stipulator`, and `pew` build-environment digests remain stable. Redirect critical command output to a scratch file and inspect it afterward rather than piping through lossy filters.
 
-- **Exhaustive case-matrix testing (cases, never mere LOC):** Cover combinatorial feature interactions, degenerate/boundary inputs, failure/fencing modes, and independent reference oracles using the appropriate mechanism per surface: `rapid` model-oracle conformance and property tests (`conformance_test.go`, `cache_test.go`, `xaes_test.go`), `Fuzz*` targets for record/frame codecs (`fuzz_record_test.go`), table-driven matrices for validation and size/bound edges, and `-tags dst` simulation + Level-2 DPOR `ExploreWith` (`dstbubble_test.go`, `exploresweep_test.go`) for crash tears, disk faults, and concurrent reader/writer/close/reclaim schedules.
+- **Exhaustive case-matrix testing (cases, never mere LOC):** Cover combinatorial feature interactions, degenerate/boundary inputs, failure/fencing modes, and independent reference oracles using the appropriate mechanism per surface: `rapid` model-oracle conformance and property tests (`conformance_test.go`, `cache_test.go`, `crypto_test.go`), `Fuzz*` targets for record/frame codecs (`fuzz_test.go`), table-driven matrices for validation and size/bound edges, and `-tags dst` simulation + Level-2 DPOR `ExploreWith` (`dst_bubble_test.go`, `dst_explore_test.go`) for crash tears, disk faults, and concurrent reader/writer/close/reclaim schedules.
 
 ### Stock Go (`/usr/bin/go`) & Deterministic Simulation (`go1.27.4-dst.17` at `~/.local/bin/go`)
 
@@ -26,8 +26,8 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PA
 unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -count=1 ./...
 
 # Deterministic simulation (-tags dst) and Level-2 DPOR exploration (-tags dst -race)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -count=1 ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -count=1 ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -timeout 30m -count=1 ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -timeout 30m -count=1 ./...
 
 # Static binding/pin check (<1s) vs full witness verification under dst-race
 unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/stipulator verify --no-test

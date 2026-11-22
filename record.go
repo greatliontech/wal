@@ -45,13 +45,13 @@ const (
 	kindInstall   = 5 // snapshot install: floor past last with attached metadata (REQ-wal-install)
 	kindAdopt     = 6 // adoption mark: nonce-bearing chain divergence at a resumed life's boundary (REQ-wal-final-tail); no fold
 
-	entHeaderLen            = 21 // u64 index + u64 epoch + u8 tag + u32 len
-	cellBlockLen            = 48 // 5×u64 words + u64 revision
-	appendPayloadHeaderLen  = 14 // u8 kind + u64 stream + u8 hasCell + u32 count
-	floorPayloadHeaderLen   = 29 // u8 kind + u64 stream + u64 index + u64 epoch + u32 metaLen
-	controlPayloadLen       = 9  // u8 kind + u64 stream/nonce (tombstone, seal, adopt)
-	maxFrameBodyLen         = int64(1<<32 - 1)
-	maxFrameWireLen         = int64(recHdrLen) + maxFrameBodyLen
+	entHeaderLen           = 21 // u64 index + u64 epoch + u8 tag + u32 len
+	cellBlockLen           = 48 // 5×u64 words + u64 revision
+	appendPayloadHeaderLen = 14 // u8 kind + u64 stream + u8 hasCell + u32 count
+	floorPayloadHeaderLen  = 29 // u8 kind + u64 stream + u64 index + u64 epoch + u32 metaLen
+	controlPayloadLen      = 9  // u8 kind + u64 stream/nonce (tombstone, seal, adopt)
+	maxFrameBodyLen        = int64(1<<32 - 1)
+	maxFrameWireLen        = int64(recHdrLen) + maxFrameBodyLen
 )
 
 // appendWireLen returns the exact framed wire length of an append record

@@ -161,15 +161,15 @@ type segments struct {
 	hasher       xxh3.Hasher // streaming digest state, reused under mu for vectored frames
 	vectoredHint atomic.Bool // whether active File supports scatter-gather writevAt
 	readPins     segReadPins // fences prefix reclamation against active cold-read fds
-	f        File
-	dirf     File
-	size     int64
-	seq      int
-	active   *segMeta
-	sealed   []*segMeta
-	pool     []string // recycled segment files awaiting reuse
-	chain    uint64   // digest of the last record written (next record's seed)
-	recCount uint64   // 0-based ordinal of next record in active segment
+	f            File
+	dirf         File
+	size         int64
+	seq          int
+	active       *segMeta
+	sealed       []*segMeta
+	pool         []string // recycled segment files awaiting reuse
+	chain        uint64   // digest of the last record written (next record's seed)
+	recCount     uint64   // 0-based ordinal of next record in active segment
 
 	recycles    atomic.Int64
 	rotations   atomic.Int64
@@ -1163,7 +1163,7 @@ func scanSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, fill 
 				}
 				base := len(sc.entsSlab)
 				sc.entsSlab = append(sc.entsSlab, r.ents...)
-				ents = sc.entsSlab[base : len(sc.entsSlab) : len(sc.entsSlab)]
+				ents = sc.entsSlab[base:len(sc.entsSlab):len(sc.entsSlab)]
 				if doDetach {
 					slabBytes := 0
 					for k := range ents {

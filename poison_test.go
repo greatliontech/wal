@@ -716,7 +716,10 @@ func TestStorePoisonedAndClosedFullSurfaceMatrix(t *testing.T) {
 			{"AppendDurableSealed", func() error { return st.Append(2, []Entry{ent(1, 1, []byte("x"))}, nil, Durable) }},
 			{"AppendLazyCell", func() error { return st.Append(1, nil, cellOf(1, 1, 9), Lazy) }},
 			{"AppendOversized", func() error { return st.Append(1, []Entry{ent(5, 1, make([]byte, 8<<10))}, nil, Durable) }},
-			{"AppendAsyncDurable", func() error { _, _, err := st.AppendAsync(1, []Entry{ent(5, 1, []byte("x"))}, nil, Durable); return err }},
+			{"AppendAsyncDurable", func() error {
+				_, _, err := st.AppendAsync(1, []Entry{ent(5, 1, []byte("x"))}, nil, Durable)
+				return err
+			}},
 			{"AppendAsyncLazy", func() error { _, _, err := st.AppendAsync(1, nil, cellOf(1, 1, 9), Lazy); return err }},
 			{"SetFloorCompacted", func() error { return st.SetFloor(1, 1, nil) }},
 			{"InstallCompacted", func() error { return st.Install(3, 5, 2, nil) }},
@@ -763,7 +766,10 @@ func TestStorePoisonedAndClosedFullSurfaceMatrix(t *testing.T) {
 		}{
 			{"AppendDurable", func() error { return st.Append(1, []Entry{ent(3, 1, []byte("x"))}, nil, Durable) }},
 			{"AppendLazySealed", func() error { return st.Append(2, nil, cellOf(1, 1, 1), Lazy) }},
-			{"AppendAsyncDurable", func() error { _, _, err := st.AppendAsync(1, []Entry{ent(3, 1, []byte("x"))}, nil, Durable); return err }},
+			{"AppendAsyncDurable", func() error {
+				_, _, err := st.AppendAsync(1, []Entry{ent(3, 1, []byte("x"))}, nil, Durable)
+				return err
+			}},
 			{"AppendAsyncLazy", func() error { _, _, err := st.AppendAsync(1, nil, cellOf(1, 1, 1), Lazy); return err }},
 			{"SetFloorCompacted", func() error { return st.SetFloor(1, 1, nil) }},
 			{"InstallCompacted", func() error { return st.Install(3, 5, 2, nil) }},

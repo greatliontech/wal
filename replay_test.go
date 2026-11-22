@@ -1634,15 +1634,15 @@ func TestOpenRefusesNonCanonicalSegmentAndPoolNames(t *testing.T) {
 		{
 			name: "short-width-seg",
 			files: map[string][]byte{
-				"2.seg":                 seg1Bytes,
-				"0000000000000010.seg":  seg1Bytes,
+				"2.seg":                seg1Bytes,
+				"0000000000000010.seg": seg1Bytes,
 			},
 		},
 		{
 			name: "duplicate-numeric-seg",
 			files: map[string][]byte{
-				"1.seg":                 seg1Bytes,
-				"0000000000000001.seg":  seg1Bytes,
+				"1.seg":                seg1Bytes,
+				"0000000000000001.seg": seg1Bytes,
 			},
 		},
 		{
