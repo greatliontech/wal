@@ -5,7 +5,7 @@ A shared, multi-stream, segment-based write-ahead log for Go (`github.com/greatl
 One `Store` multiplexes independent `uint64`-identified record streams onto a single physical segment chain so concurrent writers share flush barriers (`fdatasync`), preallocated segment warming, and bounded segment-pool recycling:
 
 - **Consensus replication (`tugboat`):** small-entry multi-group Raft logs with atomic 5-word `Cell` (`HardState` + `LeadEpoch`) commits, lazy commit-only advances, log compaction (`SetFloor`), snapshot installation (`Install`), and durable group fencing (`Seal`).
-- **Analytical & columnar storage (`varve`):** multi-namespace / multi-shard durable batch commits (`Append` / `AppendAsync` + `DurableSeq`), lease-fencing and high-water `Cell` updates, linearizable concurrent tail catch-up (`Entries`, `First`, `Last`, `Epoch`), and Parquet-flush prefix reclamation (`SetFloor`).
+- **Analytical & columnar storage (`varve`):** multi-namespace / multi-shard durable batch commits (`Append` / `AppendAsync` + `DurableSeq`), lease-fencing and high-water `Cell` updates, linearizable concurrent tail catch-up (`Entries`, `First`, `Last`, `Epoch`), single-pass startup recovery (`ScanLive`), crash-safe orphan enumeration (`Streams`), and backpressure-guided Parquet-flush prefix reclamation (`SetFloor`, `ReclaimBlockers`).
 
 Key guarantees:
 - Chain-seeded `XXH3-64` framing rooted in monotonically increasing segment epochs (zero-erasure segment recycling and truncation-free torn-tail recovery via nonce-bearing adoption marks).

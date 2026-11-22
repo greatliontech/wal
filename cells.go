@@ -87,3 +87,12 @@ func (c *cells) remove(stream uint64) {
 	delete(c.rev, stream)
 	delete(c.nextRev, stream)
 }
+
+func (c *cells) appendStreams(dst []uint64) []uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for s := range c.val {
+		dst = append(dst, s)
+	}
+	return dst
+}

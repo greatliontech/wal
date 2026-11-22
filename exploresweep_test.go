@@ -516,3 +516,103 @@ func TestDSTExploreSameStreamReclaimReadSweep(t *testing.T) {
 	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 500}, sut)
 	sweepReport(t, seed, res, classes, []string{"served-pre-floor", "compacted"})
 }
+
+// TestDSTExploreScanLiveReclaimSweep explores unforced schedules between
+// ScanLive and a concurrent SetFloor reclaiming the oldest segment into the
+// recycle pool (REQ-wal-reads, REQ-wal-concurrency). Every schedule must
+// observe either the pre-compaction live set [1, 2, 3] or the post-compaction
+// live set [3] — never a torn gap, ENOENT, or chain-break error — and both
+// outcome classes must appear.
+func TestDSTExploreScanLiveReclaimSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exploration sweep: off the -short path")
+	}
+	const seed = 11
+	classes := map[string]int{}
+	sut := func() error {
+		var failErr error
+		simulation.Host("db", func() {
+			simulation.Process("wal", func() {
+				opts := Options{
+					SegmentSize: 512,
+					CacheBytes:  -1,
+					FS:          NoSyncFS(OSFS()),
+				}
+				st, err := Open("/wal", opts)
+				if err != nil {
+					failErr = fmt.Errorf("open: %w", err)
+					return
+				}
+				for i := uint64(1); i <= 2; i++ {
+					if err := st.Append(1, []Entry{ent(i, 1, []byte{byte(i), 0xbb})}, nil, Durable); err != nil {
+						failErr = fmt.Errorf("seed s1: %w", err)
+						return
+					}
+				}
+				for i := uint64(1); i <= 5; i++ {
+					if err := st.Append(2, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+						failErr = fmt.Errorf("seed s2: %w", err)
+						return
+					}
+				}
+				if err := st.Append(1, []Entry{ent(3, 1, []byte{3, 0xbb})}, nil, Durable); err != nil {
+					failErr = fmt.Errorf("seed s1/3: %w", err)
+					return
+				}
+				if err := st.SetFloor(2, 5, nil); err != nil {
+					failErr = fmt.Errorf("floor s2: %w", err)
+					return
+				}
+
+				var (
+					got1    []Entry
+					scanErr error
+					flrErr  error
+				)
+				start := make(chan struct{})
+				done := make(chan struct{}, 2)
+				go func() {
+					<-start
+					scanErr = st.ScanLive(func(stream uint64, ents []Entry) error {
+						if stream == 1 {
+							got1 = append(got1, ents...)
+						}
+						return nil
+					})
+					done <- struct{}{}
+				}()
+				go func() {
+					<-start
+					flrErr = st.SetFloor(1, 2, []byte("f2"))
+					done <- struct{}{}
+				}()
+				close(start)
+				<-done
+				<-done
+				if cerr := st.Close(); cerr != nil && failErr == nil {
+					failErr = fmt.Errorf("close: %w", cerr)
+					return
+				}
+				if flrErr != nil {
+					failErr = fmt.Errorf("SetFloor: %w", flrErr)
+					return
+				}
+				if scanErr != nil {
+					failErr = fmt.Errorf("ScanLive: %w", scanErr)
+					return
+				}
+				switch {
+				case len(got1) == 3 && got1[0].Index == 1 && got1[1].Index == 2 && got1[2].Index == 3:
+					classes["pre-floor"]++
+				case len(got1) == 1 && got1[0].Index == 3:
+					classes["post-floor"]++
+				default:
+					failErr = fmt.Errorf("unexpected ScanLive(1) indices: %+v", got1)
+				}
+			})
+		})
+		return failErr
+	}
+	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 500}, sut)
+	sweepReport(t, seed, res, classes, []string{"pre-floor", "post-floor"})
+}

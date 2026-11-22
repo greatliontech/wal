@@ -161,6 +161,18 @@ or appends to other streams:
 - `CellOf(stream)` and `FloorMeta(stream)`: the current state cell and
   the newest floor metadata.
 - `Sealed(stream)`: the fence's read-side view.
+- `Streams()`: the sorted ascending slice of all live (non-tombstoned)
+  stream identifiers holding any live state across entries, floor, or
+  installation, a published state cell, or an active or preemptive
+  seal; never-written streams, removed streams, and streams touched
+  only by rejected writes are excluded.
+- `ScanLive(fn)`: captures an atomic point-in-time snapshot of all
+  streams' live entry ranges above their floors and delivers every live
+  entry `(floor, last]` in strictly ascending `Index` order per stream
+  in a single sequential pass across the referenced segments (emitting
+  no compacted, tombstoned, or rewind-superseded entries), detaching
+  entry payloads from internal scan buffers and stopping early with
+  `fn`'s error if `fn` returns non-nil.
 
 **REQ-wal-close** (behavior): `Close` MUST flush any not-yet-flushed
 records (a clean Close therefore makes lazy cell writes durable —
@@ -618,8 +630,10 @@ reclamation force-flushed before any file is reclaimed, and the
 directory fsync that persists the batch of renames/removes as the
 reclamation barrier:
 
-- every entry it holds for a live stream is at or below that stream's
-  floor;
+- every non-superseded entry it holds for a live stream (up to
+  `min(maxIdx, last)`, where `maxIdx` is the highest index of the
+  stream's final entry-carrying append in that segment) is at or below
+  that stream's floor;
 - it is not the newest holder of any live stream's state cell record,
   floor record, install record, or seal record (the pins) — where
   "newest" for floor and install records is by the record's own
@@ -630,6 +644,16 @@ reclamation barrier:
 
 > Reclaimed segments are renamed into the bounded recycle pool; pool
 > overflow is deleted.
+
+**REQ-wal-reclaim-blockers** (behavior): `ReclaimBlockers(dst)` MUST
+return `(dst[:0], 0, nil)` when no sealed segments exist, and otherwise
+return `len(sealed)` together with the sorted ascending slice (appended
+into `dst[:0]`) of all non-tombstoned stream identifiers whose
+non-superseded entry bound in the oldest sealed segment exceeds their
+current floor (`floor < min(maxIdx, last)`, where `maxIdx` is the
+highest index of the stream's final entry-carrying append in that
+segment), excluding streams that reference the oldest sealed segment
+solely via stale cell, floor, install, or seal pins.
 
 ### 6.2 Pin refresh
 
@@ -721,9 +745,9 @@ concurrency contract:
   is transparent: durability classes hold regardless of which sync
   mode (§9) or batch a record lands in.
 - Reads (`First`, `Last`, `Epoch`, `Entries`, `CellOf`, `FloorMeta`,
-  `Sealed`) are fully concurrent with all operations on the same
-  stream and on other streams, and are linearizable: a read
-  concurrent with `Append` (including rewinds), `SetFloor` (including
+  `Sealed`, `Streams`, `ScanLive`, `ReclaimBlockers`) are fully
+  concurrent with all operations on the same stream and on other
+  streams, and are linearizable: a read concurrent with `Append` (including rewinds), `SetFloor` (including
   segment reclamation and pool recycling), `Install`, `Seal`, or
   `Remove` observes a single consistent stream state — never
   panicking when a concurrent rewind or `Remove` shrinks `last`

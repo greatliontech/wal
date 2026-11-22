@@ -11,6 +11,7 @@ import (
 	"math"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -273,13 +274,16 @@ type segments struct {
 	flushSince    atomic.Int64
 }
 
-// segReadPins coordinates cold-read segment file handles with prefix-only
-// segment reclamation (removeDeletable). Lock order: {segments.mu, index.mu}
-// -> segReadPins.mu (segReadPins is a leaf).
+// segReadPins coordinates cold-read segment file pins and per-segment
+// cached read-only File handles with prefix-only segment reclamation
+// (removeDeletable) and Close. Lock order: {segments.mu, index.mu} ->
+// segReadPins.mu (segReadPins is a leaf).
 type segReadPins struct {
 	mu         sync.Mutex
 	cond       *sync.Cond
 	refs       map[int]int
+	files      map[int]File
+	closing    bool
 	minLiveSeq int
 	waiters    int
 }
@@ -287,17 +291,25 @@ type segReadPins struct {
 func (p *segReadPins) init() {
 	p.cond = sync.NewCond(&p.mu)
 	p.refs = map[int]int{}
+	p.files = map[int]File{}
 }
 
 func (p *segReadPins) tryAcquire(seg int) bool {
 	p.mu.Lock()
-	if seg < p.minLiveSeq {
+	if p.closing || seg < p.minLiveSeq {
 		p.mu.Unlock()
 		return false
 	}
 	p.refs[seg]++
 	p.mu.Unlock()
 	return true
+}
+
+func (p *segReadPins) isClosing() bool {
+	p.mu.Lock()
+	c := p.closing
+	p.mu.Unlock()
+	return c
 }
 
 func (p *segReadPins) release(seg int) {
@@ -312,6 +324,71 @@ func (p *segReadPins) release(seg int) {
 		p.refs[seg] = n
 	}
 	p.mu.Unlock()
+}
+
+// openCachedRead returns a cached read-only File for a pinned segment,
+// opening and caching one on demand outside p.mu. If the segment was fenced
+// or the store began closing while OpenRead was in flight (the caller's pin
+// still keeps the file on disk until release), ownClose is true so the
+// caller closes f upon completing its scan rather than caching it.
+func (p *segReadPins) openCachedRead(fsys FS, dir string, seg int) (f File, ownClose bool, err error) {
+	p.mu.Lock()
+	if f = p.files[seg]; f != nil {
+		p.mu.Unlock()
+		return f, false, nil
+	}
+	p.mu.Unlock()
+
+	f, err = fsys.OpenRead(segFilePath(dir, seg))
+	if err != nil {
+		return nil, false, err
+	}
+
+	p.mu.Lock()
+	if p.closing || seg < p.minLiveSeq {
+		p.mu.Unlock()
+		return f, true, nil
+	}
+	if existing := p.files[seg]; existing != nil {
+		p.mu.Unlock()
+		_ = f.Close()
+		return existing, false, nil
+	}
+	p.files[seg] = f
+	p.mu.Unlock()
+	return f, false, nil
+}
+
+func (p *segReadPins) takeFilesBefore(minSeq int) []File {
+	p.mu.Lock()
+	var out []File
+	for seg, f := range p.files {
+		if seg < minSeq {
+			out = append(out, f)
+			delete(p.files, seg)
+		}
+	}
+	p.mu.Unlock()
+	return out
+}
+
+func (p *segReadPins) closeAll() {
+	p.mu.Lock()
+	p.closing = true
+	for len(p.refs) > 0 {
+		p.waiters++
+		p.cond.Wait()
+		p.waiters--
+	}
+	var out []File
+	for seg, f := range p.files {
+		out = append(out, f)
+		delete(p.files, seg)
+	}
+	p.mu.Unlock()
+	for _, f := range out {
+		_ = f.Close()
+	}
 }
 
 func (p *segReadPins) hasPinnedBeforeLocked(minSeq int) bool {
@@ -404,6 +481,7 @@ type writeTouch struct {
 // streamState is the store-level per-stream reclamation state.
 type streamState struct {
 	floor    uint64 // live floor (0 = none)
+	lastIdx  uint64 // current live last index (0 = none): shrinking rewinds supersede entries > lastIdx in older segments
 	cellSeg  int    // seq of the segment holding the AUTHORITATIVE cell record (0 = none) — pins its segment
 	cellRev  uint64 // that record's revision: the pin advances only for records at or above it, so a stale refresh re-emission in a later segment can never steal the pin and unpin the acked newest cell
 	floorSeg int    // seq of the segment holding the latest floor record (0 = none)
@@ -1127,9 +1205,9 @@ func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMet
 			} else {
 				ix.noteAppend(r.stream, r.ents, loc, false)
 			}
-			if last := r.ents[len(r.ents)-1].Index; last > meta.stream(r.stream).maxIdx {
-				meta.stream(r.stream).maxIdx = last
-			}
+			last := r.ents[len(r.ents)-1].Index
+			meta.stream(r.stream).maxIdx = last
+			s.stream(r.stream).lastIdx = last
 		}
 		if r.hasCell {
 			cur, had := cellsRS[r.stream]
@@ -1149,6 +1227,9 @@ func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMet
 		c := op.flr
 		ix.noteFloor(c.stream, c.index, c.epoch, c.meta)
 		st := s.stream(c.stream)
+		if c.index > st.lastIdx {
+			st.lastIdx = c.index
+		}
 		meta.stream(c.stream).floor = true
 		if c.index >= st.floor { // the pin gate, on the record's OWN index
 			st.floor = c.index
@@ -1169,6 +1250,9 @@ func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMet
 		st := s.stream(r.stream)
 		if r.index > st.floor {
 			st.floor = r.index
+		}
+		if r.index > st.lastIdx {
+			st.lastIdx = r.index
 		}
 		meta.stream(r.stream).install = true
 		if r.index >= st.instIdx { // the pin gate, as in the write fold
@@ -2106,11 +2190,15 @@ func (s *segments) writeSized(wireHint int, payload func(buf []byte) []byte, t w
 	s.size += int64(len(buf))
 	s.bytes.Add(int64(len(buf)))
 	s.liveBytes.Add(int64(len(buf)))
+	s.applyWriteTouchLocked(s.active, t)
+	return s.writeSeq.Add(1), loc, nil
+}
 
-	m := s.active
+func (s *segments) applyWriteTouchLocked(m *segMeta, t writeTouch) {
 	ss := m.stream(t.stream)
-	if t.lastIdx > ss.maxIdx {
+	if t.lastIdx > 0 {
 		ss.maxIdx = t.lastIdx
+		s.stream(t.stream).lastIdx = t.lastIdx
 	}
 	if t.hasCell || t.floorIdx > 0 || t.instIdx > 0 || t.tombstone || t.seal {
 		st := s.stream(t.stream)
@@ -2128,6 +2216,9 @@ func (s *segments) writeSized(wireHint int, payload func(buf []byte) []byte, t w
 			}
 		}
 		if t.floorIdx > 0 {
+			if t.floorIdx > st.lastIdx {
+				st.lastIdx = t.floorIdx
+			}
 			ss.floor = true
 			// Same pin gate as installs: a stale floor re-emission in a
 			// later segment must not steal the pin from the newest
@@ -2140,6 +2231,9 @@ func (s *segments) writeSized(wireHint int, payload func(buf []byte) []byte, t w
 		if t.instIdx > 0 {
 			if t.instIdx > st.floor {
 				st.floor = t.instIdx
+			}
+			if t.instIdx > st.lastIdx {
+				st.lastIdx = t.instIdx
 			}
 			ss.install = true
 			// The pin gates exactly like the metadata fold: only a
@@ -2160,7 +2254,111 @@ func (s *segments) writeSized(wireHint int, payload func(buf []byte) []byte, t w
 			ss.seal = true
 		}
 	}
-	return s.writeSeq.Add(1), loc, nil
+}
+
+type batchRecord struct {
+	off int
+	end int
+	t   writeTouch
+}
+
+// writeBatch frames, seals, and writes multiple pre-serialized control/metadata
+// payloads (pin-refresh records) under s.mu, coalescing maximal segment-fitting
+// runs up to maxRetainedScratch into single WriteAt syscalls while preserving
+// exact per-record framing, XXH3 chain progression, XAES (segSeq, recSeq) AAD,
+// and writeTouch pin-gate monotonicity.
+func (s *segments) writeBatch(rawSlab []byte, items []batchRecord) error {
+	if len(items) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.poisonErr(); err != nil {
+		return err
+	}
+	if s.f == nil {
+		return ErrClosed
+	}
+	encOver := int64(0)
+	if s.cipher != nil {
+		encOver = xaesOverhead
+	}
+	maxWire := s.maxRecordWireLen()
+	for i := range items {
+		wlen := int64(recHdrLen+(items[i].end-items[i].off)) + encOver
+		if wlen > maxWire {
+			return ErrRecordTooLarge
+		}
+	}
+	for i := 0; i < len(items); {
+		w0 := int64(recHdrLen+(items[i].end-items[i].off)) + encOver
+		if s.size > headerLen && s.size+w0 > s.maxSize {
+			if err := s.rotateLocked(); err != nil {
+				return err
+			}
+		}
+		subWire := w0
+		j := i + 1
+		for j < len(items) {
+			wj := int64(recHdrLen+(items[j].end-items[j].off)) + encOver
+			if s.size+subWire+wj > s.maxSize || subWire+wj > maxRetainedScratch {
+				break
+			}
+			subWire += wj
+			j++
+		}
+		var buf []byte
+		switch {
+		case subWire > maxRetainedScratch:
+			buf = make([]byte, 0, subWire)
+		case int(subWire) > cap(s.scratch):
+			s.scratch = make([]byte, 0, max(int(subWire), 4<<10))
+			buf = s.scratch[:0]
+		default:
+			if s.scratch == nil {
+				s.scratch = make([]byte, 0, 4<<10)
+			}
+			buf = s.scratch[:0]
+		}
+		chain := s.chain
+		recSeq := s.recCount
+		segSeq := uint64(s.active.seq)
+		for k := i; k < j; k++ {
+			start := len(buf)
+			buf = append(buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+			raw := rawSlab[items[k].off:items[k].end]
+			if s.cipher != nil {
+				var cerr error
+				buf, cerr = s.cipher.sealRecordWithScratch(&s.xaesScratch, buf[:start+recHdrLen], raw, segSeq, recSeq)
+				if cerr != nil {
+					s.poison(cerr)
+					return cerr
+				}
+			} else {
+				buf = append(buf, raw...)
+			}
+			buf, chain = sealFrame(buf, start, chain)
+			recSeq++
+		}
+		if cap(buf) <= maxRetainedScratch {
+			s.scratch = buf[:0]
+		}
+		if _, err := s.f.WriteAt(buf, s.size); err != nil {
+			s.poison(err)
+			return err
+		}
+		s.chain = chain
+		s.recCount = recSeq
+		s.size += int64(len(buf))
+		s.bytes.Add(int64(len(buf)))
+		s.liveBytes.Add(int64(len(buf)))
+		for k := i; k < j; k++ {
+			s.applyWriteTouchLocked(s.active, items[k].t)
+		}
+		s.writeSeq.Add(uint64(j - i))
+		i = j
+	}
+	return nil
 }
 
 // waveFormation lets the forming wave close before the leader
@@ -2468,11 +2666,30 @@ type pinReport struct {
 func (s *segments) removeDeletable() (int64, pinReport, error) {
 	s.mu.Lock()
 	target := s.writeSeq.Load()
-	// Value-copy snapshot: the force-flush below runs unlocked, and the
-	// deletability judgment must not see state written after the target.
-	snap := make(map[uint64]streamState, len(s.streams))
-	for g, st := range s.streams {
-		snap[g] = *st
+	// Value-copy snapshot narrowed to streams actually referenced by
+	// currently sealed segments: the force-flush below runs unlocked, and
+	// deletability must not see state written after target, while avoiding
+	// cloning thousands of unrelated idle streams when len(s.sealed) == 0
+	// or only a few active streams touched s.sealed.
+	var (
+		snap         map[uint64]streamState
+		maxTargetSeq int
+	)
+	if len(s.sealed) > 0 {
+		maxTargetSeq = s.sealed[len(s.sealed)-1].seq
+		snap = make(map[uint64]streamState, min(len(s.streams), len(s.sealed[0].streams)*len(s.sealed)))
+		for _, m := range s.sealed {
+			for g := range m.streams {
+				if _, seen := snap[g]; seen {
+					continue
+				}
+				if st := s.streams[g]; st != nil {
+					snap[g] = *st
+				} else {
+					snap[g] = streamState{}
+				}
+			}
+		}
 	}
 	s.mu.Unlock()
 
@@ -2487,6 +2704,9 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 	if err := s.sync(target); err != nil {
 		return 0, pinReport{}, err
 	}
+	if maxTargetSeq == 0 {
+		return 0, pinReport{}, nil
+	}
 
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
@@ -2499,6 +2719,9 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 	var report pinReport
 	victimCount := 0
 	for _, m := range s.sealed {
+		if m.seq > maxTargetSeq {
+			break
+		}
 		if !deletable(m, snap) {
 			// Pin-refresh report: only when floors are satisfied (entries
 			// dead) and pins are the sole blockers, judged against LIVE
@@ -2543,6 +2766,9 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 		if err := s.poisonErr(); err != nil {
 			return 0, pinReport{}, err
 		}
+	}
+	for _, rf := range s.readPins.takeFilesBefore(fenceSeq) {
+		_ = rf.Close()
 	}
 
 	var reclaimed int64
@@ -2608,13 +2834,20 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 // exist. Strictly newer keeps a recreated life honest — records a revived
 // stream wrote into the tombstone's own segment (after it, by same-stream
 // ordering) re-added meta there and must be judged normally.
+func effectiveMaxIdx(maxIdx uint64, st streamState) uint64 {
+	if st.lastIdx > 0 && st.lastIdx < maxIdx {
+		return st.lastIdx
+	}
+	return maxIdx
+}
+
 func deletable(m *segMeta, snap map[uint64]streamState) bool {
 	for g, ss := range m.streams {
 		st := snap[g]
 		if st.tombSeg > m.seq {
 			continue // a later tombstone killed every record here
 		}
-		if ss.maxIdx > 0 && st.floor < ss.maxIdx {
+		if ss.maxIdx > 0 && st.floor < effectiveMaxIdx(ss.maxIdx, st) {
 			return false
 		}
 		if ss.cell && st.cellSeg <= m.seq {
@@ -2634,10 +2867,11 @@ func deletable(m *segMeta, snap map[uint64]streamState) bool {
 }
 
 // floorsSatisfied reports whether every stream's entries in m sit at or
-// below the live floors, or are tombstone-dead (the entry-content half of
-// deletability; the pin-refresh report uses it to tell "blocked by pins
-// alone" from "entries still live"). Floors are judged LIVE; tombstones
-// against the snapshot, matching deletable's judgment.
+// below the live floors (after accounting for shrinking rewinds), or are
+// tombstone-dead (the entry-content half of deletability; the pin-refresh
+// report uses it to tell "blocked by pins alone" from "entries still
+// live"). Floors and lastIdx are judged LIVE; tombstones against the
+// snapshot, matching deletable's judgment.
 func floorsSatisfied(m *segMeta, live map[uint64]*streamState, snap map[uint64]streamState) bool {
 	for g, ss := range m.streams {
 		if ss.maxIdx == 0 {
@@ -2646,15 +2880,52 @@ func floorsSatisfied(m *segMeta, live map[uint64]*streamState, snap map[uint64]s
 		if snap[g].tombSeg > m.seq {
 			continue
 		}
-		var floor uint64
-		if st := live[g]; st != nil {
-			floor = st.floor
+		var st streamState
+		if lp := live[g]; lp != nil {
+			st = *lp
 		}
-		if floor < ss.maxIdx {
+		if st.floor < effectiveMaxIdx(ss.maxIdx, st) {
 			return false
 		}
 	}
 	return true
+}
+
+// reclaimBlockers reports len(s.sealed) and appends into dst[:0] the sorted
+// ascending IDs of all non-tombstoned streams whose non-superseded entries in
+// s.sealed[0] exceed their live floor (REQ-wal-reclaim-blockers). Streams
+// pinning s.sealed[0] solely via metadata pins (cell, floor, install, seal)
+// are excluded.
+func (s *segments) reclaimBlockers(dst []uint64) ([]uint64, int, error) {
+	if err := s.poisonErr(); err != nil {
+		return nil, 0, err
+	}
+	s.mu.Lock()
+	sealedN := len(s.sealed)
+	if sealedN == 0 {
+		s.mu.Unlock()
+		return dst[:0], 0, nil
+	}
+	m := s.sealed[0]
+	out := dst[:0]
+	for g, ss := range m.streams {
+		if ss.maxIdx == 0 {
+			continue
+		}
+		var st streamState
+		if lp := s.streams[g]; lp != nil {
+			if lp.tombSeg > m.seq {
+				continue
+			}
+			st = *lp
+		}
+		if st.floor < effectiveMaxIdx(ss.maxIdx, st) {
+			out = append(out, g)
+		}
+	}
+	s.mu.Unlock()
+	slices.Sort(out)
+	return out, sealedN, nil
 }
 
 // syncFile/syncDir (and warmZeroFill's one flush) are the store's flush
@@ -2767,6 +3038,7 @@ func (s *segments) close() error {
 		}
 		s.sp.mu.Unlock()
 	}
+	s.readPins.closeAll()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if perr := s.poisonErr(); perr != nil {

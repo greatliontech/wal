@@ -288,8 +288,7 @@ func (w *Store) Install(stream, index, epoch uint64, meta []byte) error {
 	if err := w.seg.sync(seq); err != nil {
 		return err
 	}
-	_, _, err = w.seg.removeDeletable()
-	return err
+	return w.reclaim()
 }
 
 // FloorMeta serves the stream's newest floor metadata — the recovery
@@ -304,25 +303,6 @@ func (w *Store) FloorMeta(stream uint64) (meta []byte, ok bool, err error) {
 	}
 	_, _, meta, ok = w.ix.floorMeta(stream)
 	return meta, ok, nil
-}
-
-// reemitInstall re-emits the stream's newest floor summary as one
-// atomic install-record triple — the install pin's refresh path (only
-// a record gated on the install index can move that pin); a
-// re-emission is replay-safe by the metadata fold's index rule.
-func (w *Store) reemitInstall(stream uint64) error {
-	idx, epoch, meta, ok := w.ix.floorMeta(stream)
-	if !ok {
-		return nil // removed since the report — nothing to refresh
-	}
-	if w.refreshGate != nil {
-		w.refreshGate()
-	}
-	wireLen, _ := floorWireLen(len(meta), w.seg.cipher != nil)
-	_, _, err := w.seg.writeSized(int(wireLen), func(buf []byte) []byte {
-		return installPayload(buf, stream, idx, epoch, meta)
-	}, writeTouch{stream: stream, instIdx: idx})
-	return err
 }
 
 // SetFloor raises the stream's floor to index (docs/specs/wal.md §2):
@@ -366,11 +346,14 @@ func (w *Store) SetFloor(stream uint64, index uint64, meta []byte) error {
 		return err
 	}
 	w.ix.noteFloor(stream, index, epoch, meta)
-	// removeDeletable force-syncs pending metadata (this floor included)
-	// before reclaiming anything it justifies. If the prefix is blocked
-	// only by stale pins (one idle stream would otherwise halt ALL
-	// reclamation), re-emit fresh pin records into the active segment and
-	// retry once — the refreshed pins unblock the next pass.
+	return w.reclaim()
+}
+
+// reclaim runs prefix segment reclamation (force-syncing pending metadata
+// first). If the oldest sealed segment's entry floors are satisfied and only
+// stale metadata pins block reclamation, fresh pin records are re-emitted
+// into the active segment and reclamation retries once.
+func (w *Store) reclaim() error {
 	for attempt := 0; ; attempt++ {
 		_, rep, err := w.seg.removeDeletable()
 		if err != nil {
@@ -386,13 +369,20 @@ func (w *Store) SetFloor(stream uint64, index uint64, meta []byte) error {
 }
 
 // refreshPins re-emits fresh pin records for the streams a blocked
-// removeDeletable pass reported. Held under refreshMu: see the field doc —
-// this is the one writer of ANOTHER stream's records, and it must not
-// interleave with that stream's Remove.
+// removeDeletable pass reported, serializing all payloads under refreshMu
+// outside segments.mu and issuing coalesced segment writes via writeBatch.
+// Held under refreshMu: see the field doc — this is the one writer of
+// ANOTHER stream's records, and it must not interleave with that stream's
+// Remove.
 func (w *Store) refreshPins(rep pinReport) error {
 	w.refreshMu.Lock()
 	defer w.refreshMu.Unlock()
-	enc := w.seg.cipher != nil
+	nTotal := len(rep.cellStreams) + len(rep.floorStreams) + len(rep.instStreams) + len(rep.sealStreams)
+	if nTotal == 0 {
+		return nil
+	}
+	rawSlab := make([]byte, 0, nTotal*64)
+	items := make([]batchRecord, 0, nTotal)
 	for _, rg := range rep.cellStreams {
 		// Re-emit the stored cell AT ITS STORED REVISION: a real append
 		// racing this refresh carries an allocated revision+1 and wins
@@ -404,12 +394,13 @@ func (w *Store) refreshPins(rep pinReport) error {
 		if w.refreshGate != nil {
 			w.refreshGate()
 		}
-		wireLen, _ := appendWireLen(nil, true, enc)
-		if _, _, err := w.seg.writeSized(int(wireLen), func(buf []byte) []byte {
-			return appendPayload(buf, rg, nil, &cell, rev)
-		}, writeTouch{stream: rg, hasCell: true, cellRev: rev}); err != nil {
-			return err
-		}
+		off := len(rawSlab)
+		rawSlab = appendPayload(rawSlab, rg, nil, &cell, rev)
+		items = append(items, batchRecord{
+			off: off,
+			end: len(rawSlab),
+			t:   writeTouch{stream: rg, hasCell: true, cellRev: rev},
+		})
 	}
 	for _, rg := range rep.floorStreams {
 		// The atomic summary triple, never a torn pairing of a fresh
@@ -422,29 +413,43 @@ func (w *Store) refreshPins(rep pinReport) error {
 		if w.refreshGate != nil {
 			w.refreshGate()
 		}
-		wireLen, _ := floorWireLen(len(meta), enc)
-		if _, _, err := w.seg.writeSized(int(wireLen), func(buf []byte) []byte {
-			return floorPayload(buf, rg, idx, epoch, meta)
-		}, writeTouch{stream: rg, floorIdx: idx}); err != nil {
-			return err
-		}
+		off := len(rawSlab)
+		rawSlab = floorPayload(rawSlab, rg, idx, epoch, meta)
+		items = append(items, batchRecord{
+			off: off,
+			end: len(rawSlab),
+			t:   writeTouch{stream: rg, floorIdx: idx},
+		})
 	}
 	for _, rg := range rep.instStreams {
-		if err := w.reemitInstall(rg); err != nil {
-			return err
+		idx, epoch, meta, ok := w.ix.floorMeta(rg)
+		if !ok {
+			continue
 		}
+		if w.refreshGate != nil {
+			w.refreshGate()
+		}
+		off := len(rawSlab)
+		rawSlab = installPayload(rawSlab, rg, idx, epoch, meta)
+		items = append(items, batchRecord{
+			off: off,
+			end: len(rawSlab),
+			t:   writeTouch{stream: rg, instIdx: idx},
+		})
 	}
 	for _, rg := range rep.sealStreams {
 		if !w.ix.isSealed(rg) {
 			continue // removed since the report; the tombstone unpinned it
 		}
-		if _, _, err := w.seg.writeSized(controlWireLen(enc), func(buf []byte) []byte {
-			return sealPayload(buf, rg)
-		}, writeTouch{stream: rg, seal: true}); err != nil {
-			return err
-		}
+		off := len(rawSlab)
+		rawSlab = sealPayload(rawSlab, rg)
+		items = append(items, batchRecord{
+			off: off,
+			end: len(rawSlab),
+			t:   writeTouch{stream: rg, seal: true},
+		})
 	}
-	return nil
+	return w.seg.writeBatch(rawSlab, items)
 }
 
 // Seal durably fences the stream (docs/specs/wal.md §2, REQ-wal-seal): the
@@ -507,8 +512,7 @@ func (w *Store) Remove(stream uint64) error {
 	if err := w.seg.sync(seq); err != nil {
 		return err
 	}
-	_, _, err = w.seg.removeDeletable()
-	return err
+	return w.reclaim()
 }
 
 // First returns the stream's first readable index (floor+1).
@@ -564,6 +568,40 @@ func (w *Store) Sealed(stream uint64) (bool, error) {
 		return false, err
 	}
 	return w.ix.isSealed(stream), nil
+}
+
+// Streams returns the sorted ascending slice of all live (non-tombstoned)
+// stream identifiers currently holding any live state across entries, floor,
+// installation, state cell, or active/preemptive seal (docs/specs/wal.md §2,
+// REQ-wal-reads).
+func (w *Store) Streams() ([]uint64, error) {
+	if err := w.seg.poisonErr(); err != nil {
+		return nil, err
+	}
+	return w.ix.streamsList(), nil
+}
+
+// ScanLive captures an atomic point-in-time snapshot of all streams' live
+// entry ranges above their floors and delivers every live entry (floor, last]
+// in strictly ascending Index order per stream in a single sequential pass
+// across the referenced segments (docs/specs/wal.md §2, REQ-wal-reads).
+// Entry payloads are detached from internal scan buffers; if fn returns a
+// non-nil error, scanning stops immediately and returns that error.
+func (w *Store) ScanLive(fn func(stream uint64, ents []Entry) error) error {
+	if err := w.seg.poisonErr(); err != nil {
+		return err
+	}
+	return w.ix.scanLive(fn)
+}
+
+// ReclaimBlockers reports the current count of sealed segments and appends
+// into dst[:0] the sorted ascending IDs of all non-tombstoned streams whose
+// non-superseded entries in the oldest sealed segment exceed their current
+// floor (docs/specs/wal.md §6.1, REQ-wal-reclaim-blockers). Streams
+// referencing the oldest sealed segment solely through stale metadata pins
+// are excluded.
+func (w *Store) ReclaimBlockers(dst []uint64) (streams []uint64, sealedSegments int, err error) {
+	return w.seg.reclaimBlockers(dst)
 }
 
 // Stats snapshots the coarse accounting surface.

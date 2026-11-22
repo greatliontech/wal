@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -77,6 +78,15 @@ func TestPoisonedStoreReadsPreserveOnDiskState(t *testing.T) {
 	}
 	if _, err := st.Sealed(2); !errors.Is(err, errInjected) {
 		t.Fatalf("Sealed on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, err := st.Streams(); !errors.Is(err, errInjected) {
+		t.Fatalf("Streams on poisoned store = %v, want %v", err, errInjected)
+	}
+	if err := st.ScanLive(func(uint64, []Entry) error { return nil }); !errors.Is(err, errInjected) {
+		t.Fatalf("ScanLive on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, _, err := st.ReclaimBlockers(nil); !errors.Is(err, errInjected) {
+		t.Fatalf("ReclaimBlockers on poisoned store = %v, want %v", err, errInjected)
 	}
 	if err := st.SetFloor(1, 1, nil); !errors.Is(err, errInjected) {
 		t.Fatalf("SetFloor(at floor) on poisoned store = %v, want %v", err, errInjected)
@@ -588,11 +598,49 @@ func TestSameStreamConcurrentLinearizability(t *testing.T) {
 							reportErr(fmt.Errorf("reader %d panicked: %v", rid, p))
 						}
 					}()
+					var iter int
 					for {
 						select {
 						case <-stop:
 							return
 						default:
+						}
+						iter++
+						if rid == 0 && iter%8 == 0 {
+							var (
+								s1Life  uint64
+								s1Epoch uint64
+								prevIdx = map[uint64]uint64{}
+							)
+							if slErr := st.ScanLive(func(stream uint64, ents []Entry) error {
+								for _, e := range ents {
+									if p, ok := prevIdx[stream]; ok && e.Index != p+1 {
+										return fmt.Errorf("ScanLive stream %d non-contiguous %d -> %d", stream, p, e.Index)
+									}
+									prevIdx[stream] = e.Index
+									if stream == 1 {
+										if len(e.Payload) < 24 {
+											return fmt.Errorf("ScanLive s1 short payload %d", len(e.Payload))
+										}
+										pLife := binary.LittleEndian.Uint64(e.Payload[0:8])
+										pEpoch := binary.LittleEndian.Uint64(e.Payload[8:16])
+										pIdx := binary.LittleEndian.Uint64(e.Payload[16:24])
+										if s1Life == 0 {
+											s1Life = pLife
+										} else if pLife != s1Life {
+											return fmt.Errorf("ScanLive spliced stream lives: %d vs %d", s1Life, pLife)
+										}
+										if pEpoch != e.Epoch || pIdx != e.Index || e.Epoch < s1Epoch {
+											return fmt.Errorf("ScanLive s1 corrupt/regressed entry %+v", e)
+										}
+										s1Epoch = e.Epoch
+									}
+								}
+								return nil
+							}); slErr != nil {
+								reportErr(slErr)
+								return
+							}
 						}
 						cell, cok, cerr := st.CellOf(1)
 						if cerr != nil {
@@ -609,6 +657,20 @@ func TestSameStreamConcurrentLinearizability(t *testing.T) {
 						}
 						if _, sErr := st.Sealed(1); sErr != nil {
 							reportErr(fmt.Errorf("Sealed: %w", sErr))
+							return
+						}
+						if sList, stErr := st.Streams(); stErr != nil {
+							reportErr(fmt.Errorf("Streams: %w", stErr))
+							return
+						} else if !slices.IsSorted(sList) || slices.Contains(sList, 999) {
+							reportErr(fmt.Errorf("invalid Streams snapshot: %v", sList))
+							return
+						}
+						if blk, sCnt, rbErr := st.ReclaimBlockers(nil); rbErr != nil {
+							reportErr(fmt.Errorf("ReclaimBlockers: %w", rbErr))
+							return
+						} else if !slices.IsSorted(blk) || (sCnt == 0 && len(blk) != 0) {
+							reportErr(fmt.Errorf("invalid ReclaimBlockers snapshot: (%v, %d)", blk, sCnt))
 							return
 						}
 						first, fErr := st.First(1)
@@ -1792,4 +1854,947 @@ func TestCorruptReplayPayloadsRefusedWithoutPanic(t *testing.T) {
 			t.Fatalf("peekAppend rejected legal MaxUint64-1: (%d, %d, %v)", first, count, ok)
 		}
 	})
+}
+
+type openAndReadCountFS struct {
+	FS
+	openReads  *atomic.Int64
+	closeReads *atomic.Int64
+	readBytes  *atomic.Int64
+}
+
+func (c openAndReadCountFS) OpenRead(name string) (File, error) {
+	f, err := c.FS.OpenRead(name)
+	if err != nil {
+		return nil, err
+	}
+	c.openReads.Add(1)
+	return openAndReadCountFile{File: f, closes: c.closeReads, readBytes: c.readBytes}, nil
+}
+
+type openAndReadCountFile struct {
+	File
+	closes    *atomic.Int64
+	readBytes *atomic.Int64
+}
+
+func (c openAndReadCountFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.File.ReadAt(p, off)
+	c.readBytes.Add(int64(n))
+	return n, err
+}
+
+func (c openAndReadCountFile) Close() error {
+	c.closes.Add(1)
+	return c.File.Close()
+}
+
+// REQ-wal-reads & REQ-wal-cold-read: cold Entries jumps across 68 MiB of
+// interleaved foreign-stream records via snapshotted provSamples (reading
+// O(128 KiB) and allocating < 1 MiB, verifying chain and XAES integrity at
+// both samples), slides its scan buffer across multi-MB sequential reads, and
+// caches per-segment read File handles until reclamation or Close.
+func TestColdReadSampleJumpSlidingBufAndCachedHandles(t *testing.T) {
+	for _, encKey := range []*[32]byte{nil, testEncKey(0xa5)} {
+		name := "plain"
+		if encKey != nil {
+			name = "encrypted"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			var openReads, closeReads, readBytes atomic.Int64
+			cfs := openAndReadCountFS{
+				FS:         testFS(),
+				openReads:  &openReads,
+				closeReads: &closeReads,
+				readBytes:  &readBytes,
+			}
+			const segSize = 96 << 20
+			st, err := Open(dir, Options{
+				SegmentSize:   segSize,
+				PoolDepth:     1,
+				CacheBytes:    -1,
+				EncryptionKey: encKey,
+				FS:            cfs,
+			})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			payA1 := bytes.Repeat([]byte{0x11}, 4<<10)
+			payA2 := bytes.Repeat([]byte{0x22}, 4<<10)
+			if err := st.Append(1, []Entry{ent(1, 1, payA1)}, nil, Durable); err != nil {
+				_ = st.Close()
+				t.Fatalf("append s1/1: %v", err)
+			}
+			// Interleave 68 MiB of foreign stream 2 inside the SAME segment 1!
+			payB := bytes.Repeat([]byte{0xbb}, 1<<20)
+			for i := uint64(1); i <= 68; i++ {
+				if err := st.Append(2, []Entry{ent(i, 1, payB)}, nil, Durable); err != nil {
+					_ = st.Close()
+					t.Fatalf("append s2/%d: %v", i, err)
+				}
+			}
+			if err := st.Append(1, []Entry{ent(2, 1, payA2)}, nil, Durable); err != nil {
+				_ = st.Close()
+				t.Fatalf("append s1/2: %v", err)
+			}
+			if m := st.Metrics(); m.Segments != 1 {
+				_ = st.Close()
+				t.Fatalf("expected all writes in segment 1, got %d segments", m.Segments)
+			}
+
+			openReads.Store(0)
+			closeReads.Store(0)
+			readBytes.Store(0)
+			runtime.GC()
+			var mBefore, mAfter runtime.MemStats
+			runtime.ReadMemStats(&mBefore)
+
+			gotA, err := st.Entries(1, 1, 3, math.MaxInt64)
+			runtime.ReadMemStats(&mAfter)
+			if err != nil || len(gotA) != 2 || !bytes.Equal(gotA[0].Payload, payA1) || !bytes.Equal(gotA[1].Payload, payA2) {
+				_ = st.Close()
+				t.Fatalf("Entries(1, 1, 3) = (len=%d, err=%v)", len(gotA), err)
+			}
+			// Two 64 KiB sample reads (~128 KiB), skipping all 68 MiB of stream 2!
+			if rb := readBytes.Load(); rb > 192<<10 {
+				_ = st.Close()
+				t.Fatalf("cold jump read %d bytes, want <= 196608 (skipped 68 MiB foreign span)", rb)
+			}
+			if allocDelta := mAfter.TotalAlloc - mBefore.TotalAlloc; allocDelta >= 1<<20 {
+				_ = st.Close()
+				t.Fatalf("cold jump allocated %d bytes, want < 1 MiB", allocDelta)
+			}
+			if or := openReads.Load(); or != 1 {
+				_ = st.Close()
+				t.Fatalf("first cold read OpenRead calls = %d, want 1", or)
+			}
+			if cr := closeReads.Load(); cr != 0 {
+				_ = st.Close()
+				t.Fatalf("cached read handle closed prematurely (closes=%d)", cr)
+			}
+
+			// Second cold read on segment 1 must reuse the cached File handle (0 OpenRead calls)!
+			gotA2, err := st.Entries(1, 1, 3, math.MaxInt64)
+			if err != nil || len(gotA2) != 2 || !bytes.Equal(gotA2[1].Payload, payA2) {
+				_ = st.Close()
+				t.Fatalf("second Entries(1, 1, 3) failed: %v", err)
+			}
+			if or := openReads.Load(); or != 1 {
+				_ = st.Close()
+				t.Fatalf("second cold read issued %d OpenRead calls, want 0 additional (cached handle)", or-1)
+			}
+
+			// Sequential 20 MiB cold scan on stream 2: sliding buf must reuse a
+			// ~1-2 MiB window (TotalAlloc = ~20 MiB output slabs, well below the
+			// ~70 MiB of doubling scan-buffer allocations incurred without sliding).
+			var mSeqBefore, mSeqAfter runtime.MemStats
+			runtime.ReadMemStats(&mSeqBefore)
+			gotB, err := st.Entries(2, 1, 21, math.MaxInt64)
+			runtime.ReadMemStats(&mSeqAfter)
+			if err != nil || len(gotB) != 20 {
+				_ = st.Close()
+				t.Fatalf("Entries(2, 1, 21) = (%d, %v), want 20", len(gotB), err)
+			}
+			if seqAlloc := mSeqAfter.TotalAlloc - mSeqBefore.TotalAlloc; seqAlloc > 28<<20 {
+				_ = st.Close()
+				t.Fatalf("20 MiB sequential cold scan allocated %d bytes, want <= 28 MiB (sliding buffer)", seqAlloc)
+			}
+
+			// Rotate to segment 2 (write > 28 MiB to seal segment 1) and reclaim
+			// segment 1: cached read handle for segment 1 must close during removeDeletable!
+			for i := uint64(69); i <= 98; i++ {
+				if err := st.Append(2, []Entry{ent(i, 1, payB)}, nil, Durable); err != nil {
+					_ = st.Close()
+					t.Fatalf("rotate append %d: %v", i, err)
+				}
+			}
+			if err := st.Append(1, []Entry{ent(3, 1, []byte("seg2"))}, nil, Durable); err != nil {
+				_ = st.Close()
+				t.Fatalf("s1/3: %v", err)
+			}
+			if err := st.SetFloor(1, 2, nil); err != nil {
+				_ = st.Close()
+				t.Fatalf("floor s1: %v", err)
+			}
+			if err := st.SetFloor(2, 97, nil); err != nil {
+				_ = st.Close()
+				t.Fatalf("floor s2: %v", err)
+			}
+			if closeReads.Load() != 1 {
+				_ = st.Close()
+				t.Fatalf("expected reclaimed segment 1 cached read File to close (closes=%d, want 1)", closeReads.Load())
+			}
+
+			// Cold-read segment 2, then Close(): Close() must close segment 2's cached read handle!
+			if _, err := st.Entries(1, 3, 4, math.MaxInt64); err != nil {
+				_ = st.Close()
+				t.Fatalf("Entries(1, 3, 4): %v", err)
+			}
+			if openReads.Load() != 2 {
+				_ = st.Close()
+				t.Fatalf("expected 2 total OpenRead calls, got %d", openReads.Load())
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			if closeReads.Load() != 2 {
+				t.Fatalf("Close did not close active cached read File (closes=%d, want 2)", closeReads.Load())
+			}
+		})
+	}
+}
+
+// REQ-wal-reads: Streams() returns the exact sorted union of non-tombstoned
+// streams across entries/floor/install (ix.streams), cell-only Append (ix.cl),
+// and active/preemptive Seal (ix.sealed), excluding never-written, removed,
+// and rejected-write streams, and recovering orphaned sealed streams across
+// restart so prefix reclamation can proceed.
+func TestStreamsCompletenessAndOrphanSealRecovery(t *testing.T) {
+	dir := testStoreDir(t)
+	opts := testOptions(Options{SegmentSize: 1024})
+	st, err := Open(dir, opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	if got, err := st.Streams(); err != nil || len(got) != 0 {
+		t.Fatalf("empty store Streams() = (%v, %v), want empty", got, err)
+	}
+
+	// Rejected ErrRecordTooLarge write on stream 99 must not add a phantom stream.
+	if err := st.Append(99, []Entry{ent(1, 1, make([]byte, 2048))}, cellOf(9, 9, 9), Durable); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("oversized append = %v, want ErrRecordTooLarge", err)
+	}
+	if got, err := st.Streams(); err != nil || len(got) != 0 {
+		t.Fatalf("Streams() after rejected write = (%v, %v), want empty", got, err)
+	}
+
+	// Populate all four live state dimensions out of order:
+	// - stream 40: preemptive Seal only (no entries, no cell, no floor/install)
+	// - stream 20: cell-only Append (no entries, no floor, no seal)
+	// - stream 30: Install only (floor + meta, no entries, no cell)
+	// - stream 10: entries + SetFloor
+	if err := st.Seal(40); err != nil {
+		t.Fatalf("seal 40: %v", err)
+	}
+	if err := st.Append(20, nil, cellOf(1, 20, 0), Durable); err != nil {
+		t.Fatalf("cell 20: %v", err)
+	}
+	if err := st.Install(30, 5, 2, []byte("inst30")); err != nil {
+		t.Fatalf("install 30: %v", err)
+	}
+	if err := st.Append(10, []Entry{ent(1, 1, []byte("a")), ent(2, 1, []byte("b"))}, nil, Durable); err != nil {
+		t.Fatalf("append 10: %v", err)
+	}
+	if err := st.SetFloor(10, 1, []byte("f10")); err != nil {
+		t.Fatalf("floor 10: %v", err)
+	}
+
+	want := []uint64{10, 20, 30, 40}
+	if got, err := st.Streams(); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("Streams() = (%v, %v), want %v", got, err, want)
+	}
+
+	// Rotate past segment 1 on stream 10, then Close & Open (simulating crash
+	// between Catalog drop + Seal(40) and Remove(40)).
+	for i := uint64(3); i <= 8; i++ {
+		if err := st.Append(10, []Entry{ent(i, 1, make([]byte, 180))}, nil, Durable); err != nil {
+			t.Fatalf("fill 10/%d: %v", i, err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	st2, err := Open(dir, opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	if got, err := st2.Streams(); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("reopened Streams() = (%v, %v), want %v", got, err, want)
+	}
+
+	// Remove orphaned 40 and cell-only 20; verify Streams() drops both and
+	// prefix reclamation proceeds once 10 compacts!
+	if err := st2.Remove(40); err != nil {
+		t.Fatalf("remove 40: %v", err)
+	}
+	if err := st2.Remove(20); err != nil {
+		t.Fatalf("remove 20: %v", err)
+	}
+	if got, err := st2.Streams(); err != nil || !slices.Equal(got, []uint64{10, 30}) {
+		t.Fatalf("Streams() after Remove = (%v, %v), want [10 30]", got, err)
+	}
+	if err := st2.SetFloor(10, 8, nil); err != nil {
+		t.Fatalf("floor 10/8: %v", err)
+	}
+	if _, sealedN, err := st2.ReclaimBlockers(nil); err != nil || sealedN != 0 {
+		t.Fatalf("expected all sealed segments reclaimed after orphan cleanup, got sealed=%d err=%v", sealedN, err)
+	}
+}
+
+// REQ-wal-reclaim-blockers: ReclaimBlockers reports only non-tombstoned streams
+// with uncompacted entries in s.sealed[0] (floor < maxIdx), excluding streams
+// holding only metadata pins (cell, floor, install, seal) or tombstoned streams.
+func TestReclaimBlockersPrecision(t *testing.T) {
+	dir := testStoreDir(t)
+	st, err := Open(dir, testOptions(Options{SegmentSize: 1024}))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	dst := make([]uint64, 3, 8)
+	got, sealedN, err := st.ReclaimBlockers(dst)
+	if err != nil || sealedN != 0 || len(got) != 0 || cap(got) != 8 {
+		t.Fatalf("no-sealed ReclaimBlockers = (len=%d cap=%d sealed=%d err=%v), want (0, 8, 0, nil)", len(got), cap(got), sealedN, err)
+	}
+
+	// Populate segment 1 with every distinct stream category:
+	// - stream 10 & stream 5: live uncompacted entries (MUST be reported)
+	// - stream 20: entries that will be compacted in segment 2 (MUST NOT be reported)
+	// - stream 30: cell-only pin (MUST NOT be reported)
+	// - stream 40: install-only pin (MUST NOT be reported)
+	// - stream 50: preemptive seal pin (MUST NOT be reported)
+	// - stream 60: entries tombstoned in segment 2 then recreated (MUST NOT be reported)
+	if err := st.Append(10, []Entry{ent(1, 1, []byte("ten-1")), ent(2, 1, []byte("ten-2"))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(5, []Entry{ent(1, 1, []byte("five-1"))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(20, []Entry{ent(1, 1, []byte("twenty"))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(30, nil, cellOf(1, 30, 0), Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Install(40, 9, 1, []byte("inst40")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Seal(50); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(60, []Entry{ent(1, 1, []byte("sixty-old"))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force rotation into segment 2 via stream 20, then compact 20 and remove+recreate 60.
+	for i := uint64(2); i <= 7; i++ {
+		if err := st.Append(20, []Entry{ent(i, 1, make([]byte, 160))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SetFloor(20, 7, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Remove(60); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(60, []Entry{ent(1, 2, []byte("sixty-new"))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+
+	got, sealedN, err = st.ReclaimBlockers(dst)
+	if err != nil || sealedN < 1 || !slices.Equal(got, []uint64{5, 10}) {
+		t.Fatalf("ReclaimBlockers = (%v, sealed=%d, err=%v), want ([5 10], >=1, nil)", got, sealedN, err)
+	}
+
+	// Compact blockers 5 and 10 (move their heads to active segment first so SetFloor covers seg 1):
+	if err := st.Append(5, []Entry{ent(2, 1, []byte("five-2"))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(10, []Entry{ent(3, 1, []byte("ten-3"))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetFloor(5, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Now only stream 10 blocks segment 1!
+	got, _, err = st.ReclaimBlockers(dst)
+	if err != nil || !slices.Equal(got, []uint64{10}) {
+		t.Fatalf("ReclaimBlockers after compacting 5 = (%v, %v), want [10]", got, err)
+	}
+	// Compacting stream 10 refreshes stale pins (30, 40, 50) and reclaims segment 1;
+	// retiring recreated stream 60 reclaims segment 2 as well!
+	if err := st.SetFloor(10, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Remove(60); err != nil {
+		t.Fatal(err)
+	}
+	got, sealedN, err = st.ReclaimBlockers(dst)
+	if err != nil || sealedN != 0 || len(got) != 0 {
+		t.Fatalf("ReclaimBlockers after full prefix reclaim = (%v, %d, %v), want ([], 0, nil)", got, sealedN, err)
+	}
+}
+
+// REQ-wal-pin-refresh & REQ-wal-setfloor: batched refreshPins across 2,000
+// idle streams (cells, floors, installs, seals) reclaims the pinned prefix in
+// coalesced writes (plain and encrypted), and subsequent SetFloor with 2,000
+// idle streams narrows snap without cloning the full stream map while still
+// issuing the mandatory durability flush.
+func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
+	for _, encKey := range []*[32]byte{nil, testEncKey(0x5e)} {
+		name := "plain"
+		if encKey != nil {
+			name = "encrypted"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			const segSize = 1 << 20
+			opts := testOptions(Options{
+				SegmentSize:   segSize,
+				EncryptionKey: encKey,
+			})
+			st, err := Open(dir, opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			// Seed 2,000 streams (500 cell-only, 500 floor, 500 install, 500 seal)
+			// inside segment 1 (~240 KiB encrypted < 1 MiB).
+			for g := uint64(1); g <= 500; g++ {
+				if err := st.Append(g, nil, cellOf(1, g, 0), Lazy); err != nil {
+					t.Fatalf("cell %d: %v", g, err)
+				}
+			}
+			for g := uint64(501); g <= 1000; g++ {
+				if err := st.Append(g, []Entry{ent(1, 1, []byte("x"))}, nil, Durable); err != nil {
+					t.Fatalf("ent %d: %v", g, err)
+				}
+				if err := st.SetFloor(g, 1, []byte("fm")); err != nil {
+					t.Fatalf("floor %d: %v", g, err)
+				}
+			}
+			for g := uint64(1001); g <= 1500; g++ {
+				if err := st.Install(g, 4, 2, []byte("im")); err != nil {
+					t.Fatalf("install %d: %v", g, err)
+				}
+			}
+			for g := uint64(1501); g <= 2000; g++ {
+				if err := st.Seal(g); err != nil {
+					t.Fatalf("seal %d: %v", g, err)
+				}
+			}
+
+			// Rotate past segment 1 via active stream 5000 (~900 KiB pushes past 1 MiB
+			// into segment 2 while leaving > 600 KiB free in segment 2 for the 2,000-stream refresh).
+			fill := bytes.Repeat([]byte{0x42}, 32<<10)
+			for i := uint64(1); i <= 28; i++ {
+				if err := st.Append(5000, []Entry{ent(i, 1, fill)}, nil, Durable); err != nil {
+					t.Fatalf("fill 5000/%d: %v", i, err)
+				}
+			}
+			// Compact stream 5000: triggers batched refreshPins for all 2,000 idle streams!
+			if err := st.SetFloor(5000, 28, nil); err != nil {
+				t.Fatalf("floor 5000: %v", err)
+			}
+			if _, sealedN, err := st.ReclaimBlockers(nil); err != nil || sealedN != 0 {
+				t.Fatalf("expected all sealed segments reclaimed after 2,000-stream refreshPins, got sealed=%d err=%v", sealedN, err)
+			}
+
+			// With len(s.sealed) == 0 and 2,001 streams in s.streams, SetFloor
+			// MUST still flush durably AND allocate near-zero heap (no 2,001-entry map clone).
+			for i := uint64(29); i <= 33; i++ {
+				if err := st.Append(5000, []Entry{ent(i, 1, []byte("small"))}, nil, Durable); err != nil {
+					t.Fatal(err)
+				}
+			}
+			flushesBefore := st.Stats().Flushes
+			var mBefore, mAfter runtime.MemStats
+			runtime.ReadMemStats(&mBefore)
+			for f := uint64(29); f <= 33; f++ {
+				if err := st.SetFloor(5000, f, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runtime.ReadMemStats(&mAfter)
+			if gotFlushes := st.Stats().Flushes - flushesBefore; gotFlushes < 5 {
+				t.Fatalf("SetFloor skipped mandatory durability flushes: got %d flushes for 5 SetFloors", gotFlushes)
+			}
+			// 5 clones of a 2,001-entry map[uint64]streamState (~56B value + bucket overhead)
+			// would allocate > 1 MiB; narrowed snap with len(s.sealed) == 0 allocates < 32 KiB.
+			if allocs := mAfter.TotalAlloc - mBefore.TotalAlloc; allocs > 256<<10 {
+				t.Fatalf("5 SetFloors with 2,000 idle streams allocated %d bytes, want <= 256 KiB (narrowed snap)", allocs)
+			}
+
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			st2, err := Open(dir, opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+			if c, ok, err := st2.CellOf(250); err != nil || !ok || c.Words[1] != 250 {
+				t.Fatalf("reopened CellOf(250) = (%+v, %v, %v)", c, ok, err)
+			}
+			if fm, ok, err := st2.FloorMeta(750); err != nil || !ok || string(fm) != "fm" {
+				t.Fatalf("reopened FloorMeta(750) = (%q, %v, %v)", fm, ok, err)
+			}
+			if im, ok, err := st2.FloorMeta(1250); err != nil || !ok || string(im) != "im" {
+				t.Fatalf("reopened FloorMeta(1250) = (%q, %v, %v)", im, ok, err)
+			}
+			if sealed, err := st2.Sealed(1750); err != nil || !sealed {
+				t.Fatalf("reopened Sealed(1750) = (%v, %v)", sealed, err)
+			}
+		})
+
+		// Exercise writeBatch's multi-segment split + mid-batch rotateLocked():
+		// 800 streams' refreshed pins (~50-75 KiB) straddle a nearly-full 128 KiB
+		// active segment, forcing writeBatch to split across a rotation boundary
+		// and reset (chain, recSeq=0, segSeq) for the new segment.
+		t.Run(name+"/split-batch-across-rotation", func(t *testing.T) {
+			dir := testStoreDir(t)
+			const segSize = 128 << 10
+			opts := testOptions(Options{
+				SegmentSize:   segSize,
+				EncryptionKey: encKey,
+			})
+			st, err := Open(dir, opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			for g := uint64(1); g <= 200; g++ {
+				if err := st.Append(g, nil, cellOf(3, g, 0), Lazy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for g := uint64(201); g <= 400; g++ {
+				if err := st.Append(g, []Entry{ent(1, 1, []byte("x"))}, nil, Durable); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.SetFloor(g, 1, []byte("fm")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for g := uint64(401); g <= 600; g++ {
+				if err := st.Install(g, 4, 2, []byte("im")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for g := uint64(601); g <= 800; g++ {
+				if err := st.Seal(g); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Rotate into segment 2 and leave < 32 KiB free in segment 2 so
+			// refreshing 800 streams (~50-75 KiB) MUST split across segment 2 -> 3!
+			fill := bytes.Repeat([]byte{0x33}, 24<<10)
+			idx := uint64(1)
+			for {
+				if err := st.Append(5000, []Entry{ent(idx, 1, fill)}, nil, Durable); err != nil {
+					t.Fatal(err)
+				}
+				st.seg.mu.Lock()
+				rem := segSize - st.seg.size
+				sealed := len(st.seg.sealed)
+				st.seg.mu.Unlock()
+				if sealed >= 1 && rem < 32<<10 {
+					break
+				}
+				idx++
+			}
+			rotBefore := st.Metrics().Rotations
+			if err := st.SetFloor(5000, idx, nil); err != nil {
+				t.Fatalf("split-batch SetFloor: %v", err)
+			}
+			if st.Metrics().Rotations <= rotBefore {
+				t.Fatalf("expected writeBatch to rotate mid-batch (rotations stayed %d)", rotBefore)
+			}
+			if rep, serr := st.Scrub(); serr != nil || len(rep.Findings) != 0 {
+				t.Fatalf("Scrub after split writeBatch = (%+v, %v)", rep, serr)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			st2, err := Open(dir, opts)
+			if err != nil {
+				t.Fatalf("reopen after split writeBatch: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+			for _, probe := range []uint64{1, 200} {
+				if c, ok, cerr := st2.CellOf(probe); cerr != nil || !ok || c.Words[1] != probe {
+					t.Fatalf("CellOf(%d) = (%+v, %v, %v)", probe, c, ok, cerr)
+				}
+			}
+			for _, probe := range []uint64{201, 400, 401, 600} {
+				if _, ok, merr := st2.FloorMeta(probe); merr != nil || !ok {
+					t.Fatalf("FloorMeta(%d) = (%v, %v)", probe, ok, merr)
+				}
+			}
+			for _, probe := range []uint64{601, 800} {
+				if s, serr := st2.Sealed(probe); serr != nil || !s {
+					t.Fatalf("Sealed(%d) = (%v, %v)", probe, s, serr)
+				}
+			}
+		})
+	}
+}
+
+// REQ-wal-reads: ScanLive filters out wholly-superseded, partially-rewound
+// same-segment, compacted, and tombstoned entries, detaches payloads, honors
+// early callback error termination, and runs linearizably alongside writers.
+func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
+	for _, encKey := range []*[32]byte{nil, testEncKey(0x71)} {
+		name := "plain"
+		if encKey != nil {
+			name = "encrypted"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			st, err := Open(dir, testOptions(Options{
+				SegmentSize:   64 << 10,
+				CacheBytes:    -1,
+				EncryptionKey: encKey,
+			}))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+
+			// Empty store -> zero callbacks, nil error.
+			calls := 0
+			if err := st.ScanLive(func(uint64, []Entry) error {
+				calls++
+				return nil
+			}); err != nil || calls != 0 {
+				t.Fatalf("empty ScanLive = (calls=%d, err=%v), want (0, nil)", calls, err)
+			}
+
+			mkBatch := func(lo, hi, ep uint64) []Entry {
+				var out []Entry
+				for i := lo; i <= hi; i++ {
+					out = append(out, ent(i, ep, []byte(fmt.Sprintf("s1-i%d-e%d", i, ep))))
+				}
+				return out
+			}
+
+			// Same-segment rewind chain on stream 1 inside segment 1:
+			// 1. [1..12] at epoch 1 (wholly superseded by step 2!)
+			// 2. [1..10] at epoch 2 (entries 5..10 superseded by later rewinds!)
+			// 3. [5..11] at epoch 3 (wholly superseded intermediate rewind at 5!)
+			// 4. [5..8]  at epoch 4 (entries 6..8 superseded by step 5!)
+			// 5. [6..9]  at epoch 5
+			// 6. SetFloor(1, 2) -> straddles [1..4], leaving live:
+			//    3..4 (epoch 2), 5 (epoch 4), 6..9 (epoch 5)!
+			for _, b := range [][]Entry{
+				mkBatch(1, 12, 1),
+				mkBatch(1, 10, 2),
+				mkBatch(5, 11, 3),
+				mkBatch(5, 8, 4),
+				mkBatch(6, 9, 5),
+			} {
+				if err := st.Append(1, b, nil, Durable); err != nil {
+					t.Fatalf("s1 append: %v", err)
+				}
+			}
+			if err := st.SetFloor(1, 2, []byte("f2")); err != nil {
+				t.Fatalf("s1 floor: %v", err)
+			}
+
+			// Stream 2: fully compacted (last == floor) -> must emit 0 entries.
+			if err := st.Append(2, []Entry{ent(1, 1, []byte("dead"))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetFloor(2, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			// Stream 3: tombstoned -> must emit 0 entries.
+			if err := st.Append(3, []Entry{ent(1, 1, []byte("tomb"))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Remove(3); err != nil {
+				t.Fatal(err)
+			}
+			// Stream 4: spans segment 1 into segment 2.
+			for i := uint64(1); i <= 6; i++ {
+				if err := st.Append(4, []Entry{ent(i, 9, bytes.Repeat([]byte{byte(i)}, 14<<10))}, nil, Durable); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got := map[uint64][]Entry{}
+			if err := st.ScanLive(func(stream uint64, ents []Entry) error {
+				for k := range ents {
+					got[stream] = append(got[stream], Entry{
+						Index:   ents[k].Index,
+						Epoch:   ents[k].Epoch,
+						Tag:     ents[k].Tag,
+						Payload: bytes.Clone(ents[k].Payload),
+					})
+					// Mutate the delivered slice in place to prove detachment!
+					if len(ents[k].Payload) > 0 {
+						ents[k].Payload[0] ^= 0xff
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("ScanLive: %v", err)
+			}
+
+			if len(got[2]) != 0 || len(got[3]) != 0 {
+				t.Fatalf("ScanLive leaked compacted/tombstoned entries: s2=%d s3=%d", len(got[2]), len(got[3]))
+			}
+			want1, err := st.Entries(1, 3, 10, math.MaxInt64)
+			if err != nil {
+				t.Fatalf("Entries(1): %v", err)
+			}
+			if len(got[1]) != len(want1) {
+				t.Fatalf("ScanLive(1) len=%d, want %d", len(got[1]), len(want1))
+			}
+			for i := range want1 {
+				if !entryEqual(got[1][i], want1[i]) {
+					t.Fatalf("ScanLive(1)[%d] = %+v, want %+v", i, got[1][i], want1[i])
+				}
+			}
+			want4, err := st.Entries(4, 1, 7, math.MaxInt64)
+			if err != nil || len(got[4]) != len(want4) {
+				t.Fatalf("Entries(4) = (%d, %v), ScanLive=%d", len(want4), err, len(got[4]))
+			}
+			for i := range want4 {
+				if !entryEqual(got[4][i], want4[i]) {
+					t.Fatalf("ScanLive(4)[%d] mismatch", i)
+				}
+			}
+
+			// Early stop sentinel must return verbatim AND release segment pins
+			// so subsequent reclamation is unblocked!
+			errStop := errors.New("stop-early")
+			seenBeforeStop := 0
+			if err := st.ScanLive(func(uint64, []Entry) error {
+				seenBeforeStop++
+				return errStop
+			}); !errors.Is(err, errStop) || seenBeforeStop != 1 {
+				t.Fatalf("early-stop ScanLive = (calls=%d, err=%v), want (1, errStop)", seenBeforeStop, err)
+			}
+			if err := st.Append(1, mkBatch(10, 13, 5), nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetFloor(1, 12, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetFloor(4, 6, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, sealedN, err := st.ReclaimBlockers(nil); err != nil || sealedN != 0 {
+				t.Fatalf("early-stopped ScanLive leaked segment pin: sealed=%d err=%v", sealedN, err)
+			}
+
+			// Cross-segment cursor guard (lr.seg != seg): place stream 1's [1..4]
+			// and superseded [5..10] at high offsets (> 40 KiB) in the older segment
+			// followed by stream 4's live entry [2], then trigger rotation on stream 1's
+			// rewind [5..8] (epoch 9) so it lands at headerLen (off=64) in the newer
+			// segment (startOff=64 < recFileOff in the older segment). Without
+			// lr.seg != seg, recFileOff < lr.startOff would be false and ScanLive
+			// would serve stale epoch-1 bytes from the older segment!
+			if err := st.Remove(1); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Remove(4); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(4, []Entry{ent(1, 1, bytes.Repeat([]byte{0xaa}, 40<<10))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(1, mkBatch(1, 4, 1), nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(1, mkBatch(5, 10, 1), nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(4, []Entry{ent(2, 1, []byte("keep-seg-open-past-superseded"))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			rewindSeg2 := []Entry{
+				ent(5, 9, bytes.Repeat([]byte{0x59}, 24<<10)),
+				ent(6, 9, []byte("s1-i6-e9")),
+				ent(7, 9, []byte("s1-i7-e9")),
+				ent(8, 9, []byte("s1-i8-e9")),
+			}
+			if err := st.Append(1, rewindSeg2, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			crossGot := map[uint64][]Entry{}
+			if err := st.ScanLive(func(stream uint64, ents []Entry) error {
+				for k := range ents {
+					crossGot[stream] = append(crossGot[stream], Entry{
+						Index:   ents[k].Index,
+						Epoch:   ents[k].Epoch,
+						Tag:     ents[k].Tag,
+						Payload: bytes.Clone(ents[k].Payload),
+					})
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("cross-seg ScanLive: %v", err)
+			}
+			if len(crossGot[1]) != 8 || crossGot[1][4].Epoch != 9 || crossGot[1][7].Index != 8 {
+				t.Fatalf("cross-seg ScanLive(1) = len %d ep4=%d, want [1..4]@ep1 + [5..8]@ep9", len(crossGot[1]), crossGot[1][4].Epoch)
+			}
+
+			// Concurrent writer + ScanLive stress on this store.
+			stopConc := make(chan struct{})
+			var concWG sync.WaitGroup
+			concErr := make(chan error, 2)
+			concWG.Add(1)
+			go func() {
+				defer concWG.Done()
+				defer close(stopConc)
+				curLast := uint64(8)
+				ep := uint64(10)
+				for step := 0; step < 30; step++ {
+					if step%4 == 3 && curLast >= 4 {
+						ep++
+						if werr := st.Append(1, mkBatch(curLast-1, curLast+1, ep), nil, Durable); werr != nil {
+							concErr <- werr
+							return
+						}
+						curLast++
+					} else {
+						curLast++
+						if werr := st.Append(1, mkBatch(curLast, curLast, ep), nil, Durable); werr != nil {
+							concErr <- werr
+							return
+						}
+					}
+				}
+			}()
+			for {
+				select {
+				case <-stopConc:
+					goto concDone
+				default:
+				}
+				prev := map[uint64]uint64{}
+				if serr := st.ScanLive(func(stream uint64, ents []Entry) error {
+					for _, e := range ents {
+						if p, ok := prev[stream]; ok && e.Index != p+1 {
+							return fmt.Errorf("concurrent ScanLive gap on s%d: %d -> %d", stream, p, e.Index)
+						}
+						prev[stream] = e.Index
+					}
+					return nil
+				}); serr != nil {
+					concWG.Wait()
+					t.Fatalf("concurrent ScanLive failed: %v", serr)
+				}
+			}
+		concDone:
+			concWG.Wait()
+			select {
+			case werr := <-concErr:
+				t.Fatalf("concurrent writer failed: %v", werr)
+			default:
+			}
+		})
+
+		// REQ-wal-cold-read: ScanLive over a corrupted segment refuses with an
+		// error without serving corrupt bytes, without poisoning the store, and
+		// without leaking segReadPins.
+		t.Run(name+"/corrupt-segment-refuses-latch-free", func(t *testing.T) {
+			dir := testStoreDir(t)
+			st, err := Open(dir, testOptions(Options{
+				SegmentSize:   16 << 10,
+				CacheBytes:    -1,
+				EncryptionKey: encKey,
+			}))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			if err := st.Append(1, []Entry{ent(1, 1, bytes.Repeat([]byte{0x55}, 512))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			st.seg.mu.Lock()
+			segPath := st.seg.active.path
+			st.seg.mu.Unlock()
+			f, err := os.OpenFile(segPath, os.O_RDWR, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var b [1]byte
+			if _, err := f.ReadAt(b[:], headerLen+recHdrLen+32); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			b[0] ^= 0xff
+			if _, err := f.WriteAt(b[:], headerLen+recHdrLen+32); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			_ = f.Close()
+
+			emitted := 0
+			if err := st.ScanLive(func(uint64, []Entry) error {
+				emitted++
+				return nil
+			}); err == nil || emitted != 0 {
+				t.Fatalf("corrupt ScanLive = (emitted=%d, err=%v), want (0, non-nil)", emitted, err)
+			}
+			if st.Poisoned() {
+				t.Fatal("cold-read corruption in ScanLive poisoned the store")
+			}
+			st.seg.readPins.mu.Lock()
+			pinned := len(st.seg.readPins.refs)
+			st.seg.readPins.mu.Unlock()
+			if pinned != 0 {
+				t.Fatalf("corrupt ScanLive leaked %d segment read pin(s)", pinned)
+			}
+		})
+	}
+}
+
+// REQ-wal-reclaim-safety & REQ-wal-reclaim-blockers: when a shrinking rewind
+// supersedes higher entry indices from an older sealed segment, compacting up
+// to the new lower last index satisfies the older segment's floor predicate
+// without wedging prefix reclamation or reporting a phantom ReclaimBlocker.
+func TestShrinkingRewindUnblocksReclamationAndReclaimBlockers(t *testing.T) {
+	dir := testStoreDir(t)
+	opts := testOptions(Options{SegmentSize: 1024})
+	st, err := Open(dir, opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for i := uint64(1); i <= 6; i++ {
+		if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 160))}, nil, Durable); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	// Shrinking rewind in active segment: replaces [1..6] with [1..2] (last = 2).
+	if err := st.Append(1, []Entry{
+		ent(1, 2, []byte("rw1")),
+		ent(2, 2, []byte("rw2")),
+	}, nil, Durable); err != nil {
+		t.Fatalf("shrinking rewind: %v", err)
+	}
+	// Compact all remaining live entries [1..2] (floor = 2 == last):
+	// must NOT report stream 1 as a blocker and MUST reclaim sealed segments!
+	if err := st.SetFloor(1, 2, []byte("f2")); err != nil {
+		t.Fatalf("setfloor 2: %v", err)
+	}
+	blockers, sealedN, err := st.ReclaimBlockers(nil)
+	if err != nil || len(blockers) != 0 || sealedN != 0 {
+		_ = st.Close()
+		t.Fatalf("after shrinking rewind + SetFloor(2): blockers=%v sealed=%d err=%v, want ([], 0, nil)", blockers, sealedN, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	st2, err := Open(dir, opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	if first, _ := st2.First(1); first != 3 {
+		t.Fatalf("reopened First(1) = %d, want 3", first)
+	}
+	if last, _ := st2.Last(1); last != 2 {
+		t.Fatalf("reopened Last(1) = %d, want 2", last)
+	}
 }

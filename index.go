@@ -1,12 +1,14 @@
 package wal
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -73,6 +75,7 @@ type coldScratch struct {
 type coldSpan struct {
 	seg    int
 	sample provSample
+	more   []provSample
 	lo, hi uint64 // [lo, hi)
 }
 
@@ -410,6 +413,30 @@ func (ix *index) isSealed(stream uint64) bool {
 	return ok
 }
 
+// streamsList returns the sorted ascending deduplicated union of all live
+// (non-tombstoned) stream IDs holding state in ix.streams, ix.sealed, or ix.cl.
+func (ix *index) streamsList() []uint64 {
+	ix.mu.RLock()
+	out := make([]uint64, 0, len(ix.streams)+len(ix.sealed))
+	for s := range ix.streams {
+		out = append(out, s)
+	}
+	for s := range ix.sealed {
+		if _, ok := ix.streams[s]; !ok {
+			out = append(out, s)
+		}
+	}
+	if ix.cl != nil {
+		out = ix.cl.appendStreams(out)
+	}
+	ix.mu.RUnlock()
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func (ix *index) removeStream(stream uint64) {
 	ix.mu.Lock()
 	delete(ix.streams, stream)
@@ -492,6 +519,14 @@ func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint6
 		if r.hi+1 < spanHi {
 			spanHi = r.hi + 1
 		}
+		var more []provSample
+		if si+1 < len(r.samples) && r.samples[si+1].idx < spanHi {
+			sj := sort.Search(len(r.samples), func(k int) bool { return r.samples[k].idx >= spanHi })
+			if sj > si+1 {
+				more = make([]provSample, sj-(si+1))
+				copy(more, r.samples[si+1:sj])
+			}
+		}
 		if ix.seg != nil && !ix.seg.readPins.tryAcquire(r.seg) {
 			ix.releaseColdSpans(spans)
 			return nil, r.seg, nil
@@ -499,6 +534,7 @@ func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint6
 		spans = append(spans, coldSpan{
 			seg:    r.seg,
 			sample: r.samples[si],
+			more:   more,
 			lo:     cur,
 			hi:     spanHi,
 		})
@@ -513,6 +549,44 @@ func (ix *index) releaseColdSpans(spans []coldSpan) {
 	}
 	for _, sp := range spans {
 		ix.seg.readPins.release(sp.seg)
+	}
+}
+
+// pinRetryErr handles a segReadPins.tryAcquire refusal after ix.mu.RUnlock():
+// returns a terminal error if the store poisoned or began closing, and
+// otherwise yields so the in-flight SetFloor/Install/Remove commits its ix
+// update before the caller retries.
+func (ix *index) pinRetryErr() error {
+	if err := ix.seg.poisonErr(); err != nil {
+		return err
+	}
+	if ix.seg.readPins.isClosing() {
+		return ErrClosed
+	}
+	runtime.Gosched()
+	return nil
+}
+
+// detachPayloads copies all non-empty Payload slices in ents into a single
+// contiguous slab allocation and normalizes empty payloads to nil so callers
+// never alias transient cold-scan buffers.
+func detachPayloads(ents []Entry, slabBytes int) {
+	if slabBytes > 0 {
+		slab := make([]byte, slabBytes)
+		pos := 0
+		for k := range ents {
+			if n := len(ents[k].Payload); n > 0 {
+				copy(slab[pos:pos+n], ents[k].Payload)
+				ents[k].Payload = slab[pos : pos+n : pos+n]
+				pos += n
+			} else {
+				ents[k].Payload = nil
+			}
+		}
+		return
+	}
+	for k := range ents {
+		ents[k].Payload = nil
 	}
 }
 
@@ -550,14 +624,9 @@ retry:
 	spans, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, i, i+1, spanBuf[:0])
 	ix.mu.RUnlock()
 	if pinFailSeg != 0 {
-		// A concurrent SetFloor/Install/Remove updated s.streams and fenced
-		// pinFailSeg just before updating ix under ix.mu.Lock(). Yield so
-		// the writer commits its ix update and retry against authoritative
-		// ix state (handling i == floor -> floorEpoch and Remove/recreate).
-		if err := ix.seg.poisonErr(); err != nil {
+		if err := ix.pinRetryErr(); err != nil {
 			return 0, err
 		}
-		runtime.Gosched()
 		goto retry
 	}
 	if perr != nil {
@@ -568,7 +637,7 @@ retry:
 	sp := spans[0]
 	var gotEpoch uint64
 	found := false
-	_, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, i, i+1, func(r appendRec, next *uint64) (bool, error) {
+	_, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, sp.more, i, i+1, func(r appendRec, next *uint64) (bool, error) {
 		first := r.ents[0].Index
 		for _, e := range r.ents {
 			if e.Index < *next || e.Index >= i+1 {
@@ -671,10 +740,9 @@ retry:
 		spans, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, cur, runHi, spanBuf[:0])
 		ix.mu.RUnlock()
 		if pinFailSeg != 0 {
-			if err := ix.seg.poisonErr(); err != nil {
+			if err := ix.pinRetryErr(); err != nil {
 				return nil, err
 			}
-			runtime.Gosched()
 			goto retry
 		}
 		if perr != nil {
@@ -716,7 +784,7 @@ retry:
 func (ix *index) readColdSpans(stream uint64, spans []coldSpan, maxBytes int64, size *int64, out *[]Entry) (bool, error) {
 	for _, sp := range spans {
 		spanHi := sp.hi
-		completed, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, sp.lo, spanHi, func(r appendRec, next *uint64) (bool, error) {
+		completed, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, sp.more, sp.lo, spanHi, func(r appendRec, next *uint64) (bool, error) {
 			first := r.ents[0].Index
 			recStart := len(*out)
 			slabBytes := 0
@@ -739,24 +807,7 @@ func (ix *index) readColdSpans(stream uint64, spans []coldSpan, maxBytes int64, 
 				*size += s
 				*next++
 			}
-			accepted := (*out)[recStart:]
-			if slabBytes > 0 {
-				slab := make([]byte, slabBytes)
-				pos := 0
-				for k := range accepted {
-					if n := len(accepted[k].Payload); n > 0 {
-						copy(slab[pos:pos+n], accepted[k].Payload)
-						accepted[k].Payload = slab[pos : pos+n : pos+n]
-						pos += n
-					} else {
-						accepted[k].Payload = nil
-					}
-				}
-			} else {
-				for k := range accepted {
-					accepted[k].Payload = nil
-				}
-			}
+			detachPayloads((*out)[recStart:], slabBytes)
 			return !stopped, nil
 		})
 		if err != nil {
@@ -769,23 +820,38 @@ func (ix *index) readColdSpans(stream uint64, spans []coldSpan, maxBytes int64, 
 	return true, nil
 }
 
+func (ix *index) openSegRead(seg int) (f File, ownClose bool, err error) {
+	if ix.seg != nil {
+		return ix.seg.readPins.openCachedRead(ix.fs, ix.dir, seg)
+	}
+	f, err = ix.fs.OpenRead(segFilePath(ix.dir, seg))
+	if err != nil {
+		return nil, false, err
+	}
+	return f, true, nil
+}
+
 // scanRangeRecords walks one segment from a sample, chain-verifying (and AEAD
-// authenticating when encrypted) each record, and invokes visitRec on target
-// append records for stream until [lo, spanHi) is satisfied or visitRec returns
-// keepGoing == false.
-func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, lo, spanHi uint64, visitRec func(r appendRec, next *uint64) (bool, error)) (bool, error) {
+// authenticating when encrypted) each record, jumping across foreign-stream
+// spans via snapshotted provSamples, sliding its buffer to stay bounded, and
+// invoking visitRec on target append records for stream until [lo, spanHi) is
+// satisfied or visitRec returns keepGoing == false.
+func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, more []provSample, lo, spanHi uint64, visitRec func(r appendRec, next *uint64) (bool, error)) (bool, error) {
 	ix.coldScans.Add(1)
-	path := segFilePath(ix.dir, seg)
-	f, err := ix.fs.OpenRead(path)
+	f, ownClose, err := ix.openSegRead(seg)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = f.Close() }()
+	if ownClose {
+		defer func() { _ = f.Close() }()
+	}
 
 	sc := ix.coldBufs.Get().(*coldScratch)
 	defer ix.coldBufs.Put(sc)
 	buf := sc.buf[:0]
 	defer func() {
+		clear(sc.ents)
+		sc.ents = sc.ents[:0]
 		if cap(buf) <= maxRetainedScanBuf {
 			sc.buf = buf[:0]
 		} else {
@@ -835,8 +901,35 @@ func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, lo,
 	seed := sample.seed
 	recSeq := sample.recSeq
 	off := 0
+	moreIdx := 0
 	next := lo
 	for next < spanHi {
+		if moreIdx < len(more) && more[moreIdx].idx <= next {
+			cand := more[moreIdx]
+			moreIdx++
+			for moreIdx < len(more) && more[moreIdx].idx <= next {
+				cand = more[moreIdx]
+				moreIdx++
+			}
+			curFileOff := bufBase + int64(off)
+			if cand.off > curFileOff {
+				if cand.off <= bufBase+int64(len(buf)) {
+					off = int(cand.off - bufBase)
+				} else {
+					buf = buf[:0]
+					bufBase = cand.off
+					off = 0
+				}
+				seed = cand.seed
+				recSeq = cand.recSeq
+			}
+		}
+		if off >= 256<<10 {
+			rem := copy(buf, buf[off:])
+			buf = buf[:rem]
+			bufBase += int64(off)
+			off = 0
+		}
 		if err := fill(off + recHdrLen); err != nil {
 			return false, err
 		}
@@ -897,4 +990,328 @@ func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, lo,
 		}
 	}
 	return true, nil
+}
+
+type liveRange struct {
+	seg      int
+	next     uint64 // next expected index in [lo, hi]
+	hi       uint64 // inclusive upper bound
+	startOff int64  // physical offset of sample seeding this clipped range
+}
+
+type streamScanCursor struct {
+	ranges []liveRange
+	idx    int
+}
+
+type segScanPlan struct {
+	seg        int
+	minSample  provSample
+	rangeCount int
+	pinned     bool
+}
+
+// scanLive snapshots all streams' live provider ranges above their floors
+// under ix.mu.RLock(), pins only the distinct referenced segments, and walks
+// those segments once sequentially in ascending (seg, off) order, emitting
+// only live entries [r.lo, r.hi] per stream's folded provRange cursor.
+func (ix *index) scanLive(fn func(stream uint64, ents []Entry) error) error {
+retry:
+	ix.mu.RLock()
+	var (
+		cursors  map[uint64]*streamScanCursor
+		segPlans map[int]*segScanPlan
+	)
+	for stream, st := range ix.streams {
+		if st.last <= st.floor {
+			continue
+		}
+		var lrs []liveRange
+		for _, r := range st.prov {
+			if r.hi <= st.floor {
+				continue
+			}
+			clipLo := max(r.lo, st.floor+1)
+			si := sort.Search(len(r.samples), func(k int) bool { return r.samples[k].idx > clipLo }) - 1
+			samp := r.samples[si]
+			lrs = append(lrs, liveRange{
+				seg:      r.seg,
+				next:     clipLo,
+				hi:       r.hi,
+				startOff: samp.off,
+			})
+			if segPlans == nil {
+				segPlans = map[int]*segScanPlan{}
+			}
+			if sp := segPlans[r.seg]; sp == nil {
+				segPlans[r.seg] = &segScanPlan{
+					seg:        r.seg,
+					minSample:  samp,
+					rangeCount: 1,
+				}
+			} else {
+				sp.rangeCount++
+				if samp.off < sp.minSample.off {
+					sp.minSample = samp
+				}
+			}
+		}
+		if len(lrs) > 0 {
+			if cursors == nil {
+				cursors = make(map[uint64]*streamScanCursor, len(ix.streams))
+			}
+			cursors[stream] = &streamScanCursor{ranges: lrs}
+		}
+	}
+	if len(segPlans) == 0 {
+		ix.mu.RUnlock()
+		return nil
+	}
+	plans := make([]segScanPlan, 0, len(segPlans))
+	for _, sp := range segPlans {
+		plans = append(plans, *sp)
+	}
+	slices.SortFunc(plans, func(a, b segScanPlan) int {
+		return cmp.Compare(a.seg, b.seg)
+	})
+	if ix.seg != nil {
+		for i := range plans {
+			if !ix.seg.readPins.tryAcquire(plans[i].seg) {
+				for k := 0; k < i; k++ {
+					ix.seg.readPins.release(plans[k].seg)
+				}
+				ix.mu.RUnlock()
+				if err := ix.pinRetryErr(); err != nil {
+					return err
+				}
+				goto retry
+			}
+			plans[i].pinned = true
+		}
+	}
+	ix.mu.RUnlock()
+
+	defer func() {
+		if ix.seg == nil {
+			return
+		}
+		for i := range plans {
+			if plans[i].pinned {
+				ix.seg.readPins.release(plans[i].seg)
+				plans[i].pinned = false
+			}
+		}
+	}()
+
+	sc := ix.coldBufs.Get().(*coldScratch)
+	defer ix.coldBufs.Put(sc)
+	buf := sc.buf[:0]
+	defer func() {
+		clear(sc.ents)
+		sc.ents = sc.ents[:0]
+		if cap(buf) <= maxRetainedScanBuf {
+			sc.buf = buf[:0]
+		} else {
+			sc.buf = nil
+		}
+	}()
+
+	initStep := 256 << 10
+	if ix.seg != nil && ix.seg.maxSize < int64(initStep) {
+		initStep = int(ix.seg.maxSize)
+	}
+
+	for pi := range plans {
+		plan := &plans[pi]
+		seg := plan.seg
+		remRanges := plan.rangeCount
+		f, ownClose, err := ix.openSegRead(seg)
+		if err != nil {
+			return err
+		}
+
+		buf = buf[:0]
+		bufBase := plan.minSample.off
+		seed := plan.minSample.seed
+		recSeq := plan.minSample.recSeq
+		off := 0
+
+		fill := func(need int) error {
+			step := initStep
+			for len(buf) < need {
+				want := need - len(buf)
+				if want < initStep {
+					want = initStep
+				}
+				if want > step {
+					want = step
+				}
+				if len(buf)+want > cap(buf) {
+					grow := max(cap(buf)*2, len(buf)+want)
+					grow = min(grow, max(need+initStep, len(buf)+want))
+					nb := make([]byte, len(buf), grow)
+					copy(nb, buf)
+					buf = nb
+				}
+				n, rerr := f.ReadAt(buf[len(buf):len(buf)+want], bufBase+int64(len(buf)))
+				buf = buf[:len(buf)+n]
+				if len(buf) >= need {
+					return nil
+				}
+				if rerr != nil && rerr != io.EOF {
+					return rerr
+				}
+				if n == 0 {
+					return fmt.Errorf("wal: scan live past end of segment %d", seg)
+				}
+				if step < replayChunk {
+					step = min(step*2, int(replayChunk))
+				}
+			}
+			return nil
+		}
+
+		for remRanges > 0 {
+			if off >= 256<<10 {
+				rem := copy(buf, buf[off:])
+				buf = buf[:rem]
+				bufBase += int64(off)
+				off = 0
+			}
+			if err := fill(off + recHdrLen); err != nil {
+				if ownClose {
+					_ = f.Close()
+				}
+				return err
+			}
+			rawPlen := uint64(binary.LittleEndian.Uint32(buf[off:]))
+			if rawPlen == 0 {
+				if ownClose {
+					_ = f.Close()
+				}
+				return fmt.Errorf("wal: scan live hit end-of-log in segment %d with %d unfinished range(s)", seg, remRanges)
+			}
+			if rawPlen > uint64(math.MaxInt-recHdrLen-off) {
+				if ownClose {
+					_ = f.Close()
+				}
+				return fmt.Errorf("wal: scan live past end of segment %d", seg)
+			}
+			plen := int(rawPlen)
+			d := binary.LittleEndian.Uint64(buf[off+4:])
+			if err := fill(off + recHdrLen + plen); err != nil {
+				if ownClose {
+					_ = f.Close()
+				}
+				return err
+			}
+			recFileOff := bufBase + int64(off)
+			payload := buf[off+recHdrLen : off+recHdrLen+plen]
+			if xxh3.HashSeed(payload, seed) != d {
+				if ownClose {
+					_ = f.Close()
+				}
+				return fmt.Errorf("wal: scan live chain break in segment %d at offset %d", seg, recFileOff)
+			}
+			if ix.cipher != nil {
+				plain, aerr := ix.cipher.openRecord(payload[:0], payload, uint64(seg), recSeq)
+				if aerr != nil {
+					if ownClose {
+						_ = f.Close()
+					}
+					return fmt.Errorf("wal: scan live authentication failed in segment %d at offset %d: %w", seg, recFileOff, aerr)
+				}
+				payload = plain
+			}
+			seed = d
+			recSeq++
+			off += recHdrLen + plen
+
+			if ps, pfirst, pcount, ok := peekAppend(payload); ok {
+				cur := cursors[ps]
+				if cur == nil || cur.idx >= len(cur.ranges) {
+					continue
+				}
+				lr := &cur.ranges[cur.idx]
+				if lr.seg != seg || recFileOff < lr.startOff || lr.next >= pfirst+uint64(pcount) {
+					continue
+				}
+			}
+
+			var cbErr error
+			var perr error
+			sc.ents, perr = parsePayloadInto(payload, sc.ents,
+				func(r appendRec) error {
+					if len(r.ents) == 0 {
+						return nil
+					}
+					cur := cursors[r.stream]
+					if cur == nil || cur.idx >= len(cur.ranges) {
+						return nil
+					}
+					lr := &cur.ranges[cur.idx]
+					if lr.seg != seg || recFileOff < lr.startOff {
+						return nil
+					}
+					first := r.ents[0].Index
+					startK := -1
+					endK := -1
+					slabBytes := 0
+					for k, e := range r.ents {
+						if e.Index < lr.next {
+							continue
+						}
+						if e.Index > lr.hi {
+							break
+						}
+						if e.Index > lr.next {
+							return fmt.Errorf("wal: scan live gap: want %d got %d (record first %d, stream %d)", lr.next, e.Index, first, r.stream)
+						}
+						if startK < 0 {
+							startK = k
+						}
+						endK = k + 1
+						slabBytes += len(e.Payload)
+						lr.next++
+					}
+					if lr.next > lr.hi {
+						cur.idx++
+						remRanges--
+					}
+					if startK < 0 {
+						return nil
+					}
+					outEnts := make([]Entry, endK-startK)
+					copy(outEnts, r.ents[startK:endK])
+					detachPayloads(outEnts, slabBytes)
+					if fn != nil {
+						cbErr = fn(r.stream, outEnts)
+					}
+					return nil
+				},
+				nil, nil, nil, nil,
+			)
+			if perr != nil {
+				if ownClose {
+					_ = f.Close()
+				}
+				return perr
+			}
+			if cbErr != nil {
+				if ownClose {
+					_ = f.Close()
+				}
+				return cbErr
+			}
+		}
+
+		if ownClose {
+			_ = f.Close()
+		}
+		if ix.seg != nil && plan.pinned {
+			ix.seg.readPins.release(seg)
+			plan.pinned = false
+		}
+	}
+	return nil
 }

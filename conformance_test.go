@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -76,6 +77,21 @@ func (ms *modelStream) last() uint64 {
 		return ms.floor
 	}
 	return ms.base + uint64(len(ms.ents)) - 1
+}
+
+func (ms *modelStream) isLive() bool {
+	return ms.last() > 0 || ms.floorMeta != nil || ms.cell != nil || ms.sealed
+}
+
+func (m *model) liveStreams() []uint64 {
+	var out []uint64
+	for s, ms := range m.streams {
+		if ms.isLive() {
+			out = append(out, s)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (ms *modelStream) append(ents []Entry) {
@@ -344,6 +360,7 @@ func checkConformance(t *rapid.T, dir string, open openFn) {
 		}
 		compareStream(t, st, m, g)
 		compareProbe(t, st, m, g)
+		compareStoreWide(t, st, m)
 	}
 
 	if err := st.Close(); err != nil {
@@ -356,6 +373,84 @@ func checkConformance(t *rapid.T, dir string, open openFn) {
 		// Every stream compares, untouched and removed ones included: a
 		// removed stream must replay as never-written (fresh model).
 		compareStream(t, st, m, g)
+	}
+	compareStoreWide(t, st, m)
+}
+
+func compareStoreWide(t *rapid.T, st *Store, m *model) {
+	gotStreams, err := st.Streams()
+	if err != nil {
+		t.Fatalf("Streams: %v", err)
+	}
+	wantStreams := m.liveStreams()
+	if !slices.Equal(gotStreams, wantStreams) {
+		t.Fatalf("Streams: got %v, want %v", gotStreams, wantStreams)
+	}
+
+	scanGot := map[uint64][]Entry{}
+	if err := st.ScanLive(func(stream uint64, ents []Entry) error {
+		if len(ents) == 0 {
+			t.Fatalf("ScanLive emitted empty batch for stream %d", stream)
+		}
+		prev := scanGot[stream]
+		for k, e := range ents {
+			if k == 0 && len(prev) > 0 && e.Index != prev[len(prev)-1].Index+1 {
+				t.Fatalf("ScanLive stream %d batch gap: %d -> %d", stream, prev[len(prev)-1].Index, e.Index)
+			}
+			if k > 0 && e.Index != ents[k-1].Index+1 {
+				t.Fatalf("ScanLive stream %d non-contiguous batch: %d -> %d", stream, ents[k-1].Index, e.Index)
+			}
+		}
+		scanGot[stream] = append(prev, ents...)
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanLive: %v", err)
+	}
+	for s, ms := range m.streams {
+		of, ol := ms.first(), ms.last()
+		got := scanGot[s]
+		if ol < of {
+			if len(got) != 0 {
+				t.Fatalf("ScanLive emitted %d entries for empty/compacted/removed stream %d", len(got), s)
+			}
+			continue
+		}
+		want, oerr := ms.entries(of, ol+1, math.MaxInt64)
+		if oerr != nil {
+			t.Fatalf("model entries(%d): %v", s, oerr)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("ScanLive s%d len=%d, want %d", s, len(got), len(want))
+		}
+		for i := range want {
+			if !entryEqual(want[i], got[i]) {
+				t.Fatalf("ScanLive s%d entry %d: got %+v, want %+v", s, i, got[i], want[i])
+			}
+		}
+		delete(scanGot, s)
+	}
+	for s, extra := range scanGot {
+		if len(extra) > 0 {
+			t.Fatalf("ScanLive emitted %d entries for unknown/removed stream %d", len(extra), s)
+		}
+	}
+
+	var blockerBuf [4]uint64
+	blockers, sealedN, err := st.ReclaimBlockers(blockerBuf[:0])
+	if err != nil {
+		t.Fatalf("ReclaimBlockers: %v", err)
+	}
+	if sealedN == 0 && len(blockers) != 0 {
+		t.Fatalf("ReclaimBlockers returned %v when sealedSegments==0", blockers)
+	}
+	if !slices.IsSorted(blockers) {
+		t.Fatalf("ReclaimBlockers unsorted: %v", blockers)
+	}
+	for _, b := range blockers {
+		ms := m.streams[b]
+		if ms == nil || ms.last() < ms.first() {
+			t.Fatalf("ReclaimBlockers reported stream %d with no live uncompacted entries", b)
+		}
 	}
 }
 
