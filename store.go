@@ -61,7 +61,9 @@ type Store struct {
 	// mutex makes unobservable to Remove, and the window in which a
 	// racing floor raise makes the pending re-emission stale (the
 	// pins' own index gates carry that case).
-	refreshGate func()
+	refreshGate  func()
+	refreshSlab  []byte
+	refreshItems []batchRecord
 
 	// scrubMu serializes scrub passes (REQ-wal-scrub); scrubStop and
 	// scrubDone are the background cadence's lifecycle
@@ -379,8 +381,30 @@ func (w *Store) refreshPins(rep pinReport) error {
 	if nTotal == 0 {
 		return nil
 	}
-	rawSlab := make([]byte, 0, nTotal*64)
-	items := make([]batchRecord, 0, nTotal)
+	var rawSlab []byte
+	if cap(w.refreshSlab) >= nTotal*64 {
+		rawSlab = w.refreshSlab[:0]
+	} else {
+		rawSlab = make([]byte, 0, nTotal*64)
+	}
+	var items []batchRecord
+	if cap(w.refreshItems) >= nTotal {
+		items = w.refreshItems[:0]
+	} else {
+		items = make([]batchRecord, 0, nTotal)
+	}
+	defer func() {
+		if cap(rawSlab) <= maxRetainedScratch {
+			w.refreshSlab = rawSlab[:0]
+		} else {
+			w.refreshSlab = nil
+		}
+		if cap(items) <= 4096 {
+			w.refreshItems = items[:0]
+		} else {
+			w.refreshItems = nil
+		}
+	}()
 	for _, rg := range rep.cellStreams {
 		// Re-emit the stored cell AT ITS STORED REVISION: a real append
 		// racing this refresh carries an allocated revision+1 and wins

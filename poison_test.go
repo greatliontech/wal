@@ -2,196 +2,15 @@ package wal
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
-
-	"fmt"
-	"os"
-	syncpkg "sync"
 
 	"pgregory.net/rapid"
 )
-
-// faultFS wraps the real seam with per-operation error hooks — the fault-
-// injection half of the FS seam. Each test walks one previously uninjectable
-// error path to its documented outcome: the store poisons and every
-// subsequent operation fails (docs/specs/wal.md §8, REQ-wal-poison-latch).
-type faultFS struct {
-	FS
-	mu    syncpkg.Mutex
-	hooks map[string]func(name string) error
-}
-
-func newFaultFS() *faultFS {
-	return &faultFS{FS: osFS{}, hooks: map[string]func(string) error{}}
-}
-
-func (f *faultFS) arm(op string, hook func(name string) error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.hooks[op] = hook
-}
-
-func (f *faultFS) fire(op, name string) error {
-	f.mu.Lock()
-	h := f.hooks[op]
-	f.mu.Unlock()
-	if h == nil {
-		return nil
-	}
-	return h(name)
-}
-
-func (f *faultFS) Create(name string) (File, error) {
-	if err := f.fire("create", name); err != nil {
-		return nil, err
-	}
-	wf, err := f.FS.Create(name)
-	if err != nil {
-		return nil, err
-	}
-	return &faultFile{File: wf, name: name, fs: f}, nil
-}
-
-func (f *faultFS) OpenWrite(name string) (File, error) {
-	if err := f.fire("openwrite", name); err != nil {
-		return nil, err
-	}
-	wf, err := f.FS.OpenWrite(name)
-	if err != nil {
-		return nil, err
-	}
-	return &faultFile{File: wf, name: name, fs: f}, nil
-}
-
-func (f *faultFS) OpenRead(name string) (File, error) {
-	if err := f.fire("openread", name); err != nil {
-		return nil, err
-	}
-	wf, err := f.FS.OpenRead(name)
-	if err != nil {
-		return nil, err
-	}
-	return &faultFile{File: wf, name: name, fs: f}, nil
-}
-
-func (f *faultFS) OpenDir(name string) (File, error) {
-	if err := f.fire("opendir", name); err != nil {
-		return nil, err
-	}
-	wf, err := f.FS.OpenDir(name)
-	if err != nil {
-		return nil, err
-	}
-	return &faultFile{File: wf, name: name, fs: f}, nil
-}
-
-func (f *faultFS) Rename(oldpath, newpath string) error {
-	if err := f.fire("rename", newpath); err != nil {
-		return err
-	}
-	return f.FS.Rename(oldpath, newpath)
-}
-
-type faultFile struct {
-	File
-	name string
-	fs   *faultFS
-}
-
-func (f *faultFile) WriteAt(p []byte, off int64) (int, error) {
-	if err := f.fs.fire("writeat", f.name); err != nil {
-		return 0, err
-	}
-	return f.File.WriteAt(p, off)
-}
-
-func (f *faultFile) Close() error {
-	if err := f.fs.fire("close", f.name); err != nil {
-		_ = f.File.Close()
-		return err
-	}
-	return f.File.Close()
-}
-
-func (f *faultFile) Datasync() error {
-	if err := f.fs.fire("datasync", f.name); err != nil {
-		return err
-	}
-	return f.File.Datasync()
-}
-
-func (f *faultFile) Sync() error {
-	if err := f.fs.fire("sync", f.name); err != nil {
-		return err
-	}
-	return f.File.Sync()
-}
-
-func (f *faultFile) Fallocate(size int64) error {
-	if err := f.fs.fire("fallocate", f.name); err != nil {
-		return err
-	}
-	return f.File.Fallocate(size)
-}
-
-var errInjected = errors.New("injected fault")
-
-// assertPoisoned: the poison contract after any append-path fault — every
-// operation fails, reads included, and the cause is the injected error.
-func assertPoisoned(t *testing.T, st *Store) {
-	t.Helper()
-	m := st.Metrics()
-	if !m.Poisoned || !errors.Is(m.PoisonCause, errInjected) {
-		t.Fatalf("store not poisoned by the injected fault: %+v", m)
-	}
-	if err := st.Append(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err == nil {
-		t.Fatal("poisoned store accepted an append")
-	}
-	// The discriminating probe: a Lazy append never reaches sync, so only
-	// the write-side poison gate can fail it — without that gate it would
-	// ack and mutate live state past the latch.
-	if err := st.Append(9, nil, cellOf(9, 9, 9), Lazy); err == nil {
-		t.Fatal("poisoned store acked a lazy append")
-	}
-	if _, err := st.Last(1); err == nil {
-		t.Fatal("poisoned store served a read")
-	}
-	if _, err := st.Entries(1, 1, 2, math.MaxInt64); err == nil {
-		t.Fatal("poisoned store served entries")
-	}
-	if err := st.Remove(1); err == nil {
-		t.Fatal("poisoned store acked a removal")
-	}
-	// Seal's no-op fast path must not ack either: a retried Seal after a
-	// failed flush would otherwise vouch for a possibly-phantom fence.
-	if err := st.Seal(1); err == nil {
-		t.Fatal("poisoned store acked a seal")
-	}
-	if err := st.Seal(9); err == nil {
-		t.Fatal("poisoned store acked a fresh seal")
-	}
-	// Close is not exempt: a poisoned Close must return the latched
-	// cause, never flush-and-ack (§2's clean-Close lazy promise would
-	// otherwise ride a flush §8 says cannot be trusted).
-	if err := st.Close(); !errors.Is(err, errInjected) {
-		t.Fatalf("poisoned Close returned %v, want the latched cause", err)
-	}
-}
-
-func openFault(t *testing.T, ffs *faultFS, o Options) *Store {
-	t.Helper()
-	o.FS = ffs
-	st, err := Open(testStoreDir(t), o)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
-}
 
 func TestFaultDatasyncPoisons(t *testing.T) {
 	// Both sync modes: in pipe mode the FLUSHER hits the fault inside
@@ -258,80 +77,6 @@ func TestFaultWriteAtPoisons(t *testing.T) {
 	}
 	ffs.arm("writeat", nil)
 	assertPoisoned(t, st)
-}
-
-// The fd fence: a rotation seal must NOT close the active fd while a
-// wave leader is mid-flush on it. Without the fence the parked leader
-// resumes onto a closed fd — EBADF, a real-looking device error — and
-// poisons a perfectly healthy store; worse, the very next create can
-// REUSE the fd number, landing the resumed fdatasync on the WRONG FILE
-// (a silent misdirected flush). The seam parks the leader
-// deterministically in exactly that window.
-func TestRotationWaitsForInflightFlush(t *testing.T) {
-	ffs := newFaultFS()
-	st := openFault(t, ffs, Options{SegmentSize: 512})
-
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	// CAS, not sync.Once: Once would BLOCK concurrent callers until the
-	// parked first call returns — fencing the rotation's own seal flush
-	// in the hook and masking exactly the race this test exists to pin.
-	var parked atomic.Bool
-	ffs.arm("datasync", func(string) error {
-		if parked.CompareAndSwap(false, true) {
-			close(entered)
-			<-release
-		}
-		return nil
-	})
-
-	leaderDone := make(chan error, 1)
-	go func() {
-		leaderDone <- st.Append(1, []Entry{ent(1, 1, []byte{1})}, cellOf(1, 1, 1), Durable)
-	}()
-	<-entered // the leader is inside its flush, holding the fd
-
-	rotDone := make(chan error, 1)
-	go func() {
-		// Big enough to force a rotation (160 + 395 = 555 > 512) while staying
-		// within the 448-byte single-record segment payload ceiling: the seal
-		// must fence on the parked leader instead of closing the fd under it.
-		rotDone <- st.Append(2, []Entry{ent(1, 1, make([]byte, 300))}, cellOf(1, 1, 1), Durable)
-	}()
-
-	// With the fence the rotation CANNOT complete while the leader is
-	// parked (the seal waits on flushRefs). The conviction is the
-	// rotation counter: it must not advance while the leader is parked.
-	// (Read via the atomic, not Metrics(): the fenced world's rotation
-	// legitimately holds s.mu while it waits.)
-	var rotFinishedEarly bool
-	select {
-	case err := <-rotDone:
-		rotFinishedEarly = true
-		if err != nil {
-			t.Fatalf("rotating append failed: %v", err)
-		}
-	case <-time.After(100 * time.Millisecond):
-	}
-	if got := st.seg.rotations.Load(); got != 1 {
-		t.Fatalf("rotation completed under a parked leader's flush (rotations=%d): the sealed fd was closed in flight", got)
-	}
-
-	close(release)
-	if err := <-leaderDone; err != nil {
-		t.Fatalf("parked leader's append failed: %v", err)
-	}
-	if !rotFinishedEarly {
-		if err := <-rotDone; err != nil {
-			t.Fatalf("rotating append failed: %v", err)
-		}
-	}
-	if m := st.Metrics(); m.Poisoned {
-		t.Fatalf("healthy store poisoned by the seal/flush race: %v", m.PoisonCause)
-	}
-	if last, err := st.Last(1); err != nil || last != 1 {
-		t.Fatalf("read after the race: last=%d err=%v", last, err)
-	}
 }
 
 // UnsafeNoFsync elides flushes but write errors STILL poison
@@ -508,78 +253,6 @@ func TestFaultRecycleRenamePoisons(t *testing.T) {
 	}
 	ffs.arm("rename", nil)
 	assertPoisoned(t, st)
-}
-
-// The in-flight flush instrument: a flush stalled inside its syscall
-// is visible through FlushSignal (and the metrics gauge) WHILE it
-// stalls — completion-fed instruments cannot see it — and clears
-// when the flush completes.
-func TestFlushSignalSeesInFlightStall(t *testing.T) {
-	ffs := newFaultFS()
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	// Arm only after Open: the store's own opening flushes must not
-	// hit the wedge.
-	st := openFault(t, ffs, Options{SegmentSize: 1 << 20})
-	if _, _, stalled := st.FlushSignal(); stalled != 0 {
-		t.Fatalf("stalled = %v before any flush", stalled)
-	}
-	var once syncpkg.Once
-	ffs.arm("datasync", func(string) error {
-		once.Do(func() {
-			close(entered)
-			<-release
-		})
-		return nil
-	})
-	done := make(chan error, 1)
-	go func() {
-		done <- st.Append(1, []Entry{ent(1, 1, []byte{1})}, nil, Durable)
-	}()
-	<-entered
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, _, stalled := st.FlushSignal(); stalled > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("a flush wedged inside its syscall never showed in the signal")
-		}
-		time.Sleep(100 * time.Microsecond)
-	}
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatalf("append: %v", err)
-	}
-	for {
-		if _, _, stalled := st.FlushSignal(); stalled == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the in-flight age never cleared after completion")
-		}
-		time.Sleep(100 * time.Microsecond)
-	}
-}
-
-// The no-progress clock resets on every completion that leaves work
-// outstanding: a busy period of continuously overlapping flushes
-// reads as progress, never as an unbounded stall — only a true
-// no-completion wedge grows the age.
-func TestFlushInFlightAgeResetsOnCompletionUnderOverlap(t *testing.T) {
-	st := openFault(t, newFaultFS(), Options{SegmentSize: 1 << 20})
-	s := st.seg
-	s.flushBegin()
-	time.Sleep(60 * time.Millisecond)
-	s.flushBegin() // overlap
-	s.flushEnd()   // one completes; work still outstanding — progress
-	if _, _, stalled := st.FlushSignal(); stalled > 30*time.Millisecond {
-		t.Fatalf("stalled = %v after a completion with work outstanding — the busy period's start leaked", stalled)
-	}
-	s.flushEnd()
-	if _, _, stalled := st.FlushSignal(); stalled != 0 {
-		t.Fatalf("stalled = %v after the busy period ended, want 0", stalled)
-	}
 }
 
 // The open-time ancestor-chain walk's two refusal kinds
@@ -835,7 +508,273 @@ func TestPoisonLatchScheduleProperty(t *testing.T) {
 	})
 }
 
-// removeAllRetry: property-iteration cleanup.
-func removeAllRetry(dir string) error {
-	return os.RemoveAll(dir)
+// REQ-wal-error-reading & REQ-wal-poison-latch: a poisoned store fails
+// every subsequent read and write with the latched error (never reporting
+// ErrCompacted or serving potentially-unflushed state), while the durable
+// on-disk state survives intact and recovers cleanly on reopen.
+func TestPoisonedStoreReadsPreserveOnDiskState(t *testing.T) {
+	ffs := newFaultFS()
+	dir := testStoreDir(t)
+	opts := Options{
+		SegmentSize: 4 << 10,
+		FS:          ConfinedFS(os.TempDir(), ffs),
+	}
+	st, err := Open(dir, opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	ackedCell := cellOf(3, 1, 2)
+	if err := st.Append(1, []Entry{
+		ent(1, 3, []byte("alpha")),
+		ent(2, 3, []byte("bravo")),
+	}, ackedCell, Durable); err != nil {
+		t.Fatalf("seed append: %v", err)
+	}
+	if err := st.SetFloor(1, 1, []byte("floor-1")); err != nil {
+		t.Fatalf("seed setfloor: %v", err)
+	}
+	if err := st.Seal(2); err != nil {
+		t.Fatalf("seed seal: %v", err)
+	}
+
+	// Inject a flush failure on the next durable append so the store latches.
+	ffs.arm("datasync", func(string) error { return errInjected })
+	unackedCell := cellOf(9, 9, 9)
+	if err := st.Append(1, []Entry{ent(3, 4, []byte("unacked"))}, unackedCell, Durable); !errors.Is(err, errInjected) {
+		t.Fatalf("poisoning append = %v, want %v", err, errInjected)
+	}
+	ffs.arm("datasync", nil)
+
+	// Every read and write verb on the poisoned handle must surface errInjected,
+	// never ErrCompacted, ErrSealed, or nil.
+	if _, err := st.First(1); !errors.Is(err, errInjected) {
+		t.Fatalf("First on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, err := st.Last(1); !errors.Is(err, errInjected) {
+		t.Fatalf("Last on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, err := st.Epoch(1, 2); !errors.Is(err, errInjected) {
+		t.Fatalf("Epoch on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, err := st.Entries(1, 2, 3, math.MaxInt64); !errors.Is(err, errInjected) {
+		t.Fatalf("Entries on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, _, err := st.CellOf(1); !errors.Is(err, errInjected) {
+		t.Fatalf("CellOf on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, _, err := st.FloorMeta(1); !errors.Is(err, errInjected) {
+		t.Fatalf("FloorMeta on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, err := st.Sealed(2); !errors.Is(err, errInjected) {
+		t.Fatalf("Sealed on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, err := st.Streams(); !errors.Is(err, errInjected) {
+		t.Fatalf("Streams on poisoned store = %v, want %v", err, errInjected)
+	}
+	if err := st.ScanLive(func(uint64, []Entry) error { return nil }); !errors.Is(err, errInjected) {
+		t.Fatalf("ScanLive on poisoned store = %v, want %v", err, errInjected)
+	}
+	if _, _, err := st.ReclaimBlockers(nil); !errors.Is(err, errInjected) {
+		t.Fatalf("ReclaimBlockers on poisoned store = %v, want %v", err, errInjected)
+	}
+	if err := st.SetFloor(1, 1, nil); !errors.Is(err, errInjected) {
+		t.Fatalf("SetFloor(at floor) on poisoned store = %v, want %v", err, errInjected)
+	}
+	if err := st.Install(1, 1, 3, nil); !errors.Is(err, errInjected) {
+		t.Fatalf("Install(at floor) on poisoned store = %v, want %v", err, errInjected)
+	}
+	if err := st.Seal(2); !errors.Is(err, errInjected) {
+		t.Fatalf("Seal(already sealed) on poisoned store = %v, want %v", err, errInjected)
+	}
+	if err := st.Remove(1); !errors.Is(err, errInjected) {
+		t.Fatalf("Remove on poisoned store = %v, want %v", err, errInjected)
+	}
+	if err := st.Close(); !errors.Is(err, errInjected) {
+		t.Fatalf("Close on poisoned store = %v, want %v", err, errInjected)
+	}
+
+	// Reopening after the transient fault clears proves the poisoned reads did
+	// NOT mean data loss on disk: every acked durable record is intact.
+	st2, err := Open(dir, opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	if first, err := st2.First(1); err != nil || first != 2 {
+		t.Fatalf("reopened First(1) = (%d, %v), want 2", first, err)
+	}
+	last, err := st2.Last(1)
+	if err != nil || (last != 2 && last != 3) {
+		t.Fatalf("reopened Last(1) = (%d, %v), want 2 or 3 (in-flight write)", last, err)
+	}
+	ents, err := st2.Entries(1, 2, 3, math.MaxInt64)
+	if err != nil || len(ents) != 1 || string(ents[0].Payload) != "bravo" {
+		t.Fatalf("reopened Entries(1, 2, 3) = (%+v, %v), want bravo", ents, err)
+	}
+	meta, ok, err := st2.FloorMeta(1)
+	if err != nil || !ok || string(meta) != "floor-1" {
+		t.Fatalf("reopened FloorMeta(1) = (%q, %v, %v), want floor-1", meta, ok, err)
+	}
+	sealed, err := st2.Sealed(2)
+	if err != nil || !sealed {
+		t.Fatalf("reopened Sealed(2) = (%v, %v), want true", sealed, err)
+	}
+}
+
+// The poison latch reaches reads (docs/specs/wal.md §8,
+// REQ-wal-poison-latch): an unflushed published cell followed by a flush
+// fault could otherwise leave reads silently serving a value never
+// durably covered. Mutation pin: removing the read-side poison gate fails
+// the cell assertion.
+func TestPoisonedStoreFailsReads(t *testing.T) {
+	dir := testStoreDir(t)
+	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20}))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.Append(1, []Entry{ent(1, 1, []byte{1})}, cellOf(1, 1, 1), Durable); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	// Simulate the hazard window: an unflushed cell advance is published in
+	// memory, then a flush fault poisons the store.
+	st.cl.publish(1, Cell{Words: [5]uint64{9, 9, 1}}, 2)
+	st.seg.poison(os.ErrClosed)
+
+	if _, _, err := st.CellOf(1); err == nil {
+		t.Fatal("poisoned store served a cell (possibly phantom)")
+	}
+	if _, err := st.Last(1); err == nil {
+		t.Fatal("poisoned store served Last")
+	}
+	if _, err := st.Entries(1, 1, 2, math.MaxInt64); err == nil {
+		t.Fatal("poisoned store served Entries")
+	}
+}
+
+// REQ-wal-poison-latch, REQ-wal-error-reading & REQ-wal-close: exhaustive
+// Store method matrix verifying that (1) a poisoned store returns the original
+// latched error on every operational read, write, scrub, and close verb (even
+// on arguments that would otherwise return ErrSealed, ErrCompacted,
+// ErrRecordTooLarge, or no-op) while keeping the observability surface safe,
+// and (2) a closed store returns ErrClosed on every write verb and Scrub.
+func TestStorePoisonedAndClosedFullSurfaceMatrix(t *testing.T) {
+	t.Run("poisoned", func(t *testing.T) {
+		ffs := newFaultFS()
+		st := openFault(t, ffs, Options{SegmentSize: 4 << 10})
+
+		for idx := uint64(1); idx <= 3; idx++ {
+			if err := st.Append(1, []Entry{ent(idx, 1, make([]byte, 1500))}, cellOf(1, 1, idx), Durable); err != nil {
+				t.Fatalf("seed stream 1 idx %d: %v", idx, err)
+			}
+		}
+		if err := st.SetFloor(1, 1, []byte("f1")); err != nil {
+			t.Fatalf("seed floor 1: %v", err)
+		}
+		if err := st.Seal(2); err != nil {
+			t.Fatalf("seed seal 2: %v", err)
+		}
+		if err := st.Install(3, 10, 2, []byte("inst3")); err != nil {
+			t.Fatalf("seed install 3: %v", err)
+		}
+
+		ffs.arm("datasync", func(string) error { return errInjected })
+		if err := st.Append(1, []Entry{ent(4, 1, []byte("boom"))}, nil, Durable); !errors.Is(err, errInjected) {
+			t.Fatalf("poisoning append = %v, want %v", err, errInjected)
+		}
+		ffs.arm("datasync", nil)
+
+		// Observability surface remains safe and reports the latched cause.
+		if !st.Poisoned() {
+			t.Fatal("Poisoned() = false on latched store")
+		}
+		m := st.Metrics()
+		if !m.Poisoned || !errors.Is(m.PoisonCause, errInjected) {
+			t.Fatalf("Metrics() = %+v, want Poisoned with %v", m, errInjected)
+		}
+		_ = st.Stats()
+		_ = st.FlushEMA()
+		_ = st.DurableSeq()
+		_, _, _ = st.FlushSignal()
+
+		checks := []struct {
+			name string
+			fn   func() error
+		}{
+			{"First", func() error { _, err := st.First(1); return err }},
+			{"Last", func() error { _, err := st.Last(1); return err }},
+			{"Epoch", func() error { _, err := st.Epoch(1, 2); return err }},
+			{"Entries", func() error { _, err := st.Entries(1, 2, 4, math.MaxInt64); return err }},
+			{"CellOf", func() error { _, _, err := st.CellOf(1); return err }},
+			{"FloorMeta", func() error { _, _, err := st.FloorMeta(1); return err }},
+			{"Sealed", func() error { _, err := st.Sealed(2); return err }},
+			{"Streams", func() error { _, err := st.Streams(); return err }},
+			{"ScanLive", func() error { return st.ScanLive(func(uint64, []Entry) error { return nil }) }},
+			{"ReclaimBlockers", func() error { _, _, err := st.ReclaimBlockers(nil); return err }},
+			{"AppendDurableSealed", func() error { return st.Append(2, []Entry{ent(1, 1, []byte("x"))}, nil, Durable) }},
+			{"AppendLazyCell", func() error { return st.Append(1, nil, cellOf(1, 1, 9), Lazy) }},
+			{"AppendOversized", func() error { return st.Append(1, []Entry{ent(5, 1, make([]byte, 8<<10))}, nil, Durable) }},
+			{"AppendAsyncDurable", func() error { _, _, err := st.AppendAsync(1, []Entry{ent(5, 1, []byte("x"))}, nil, Durable); return err }},
+			{"AppendAsyncLazy", func() error { _, _, err := st.AppendAsync(1, nil, cellOf(1, 1, 9), Lazy); return err }},
+			{"SetFloorCompacted", func() error { return st.SetFloor(1, 1, nil) }},
+			{"InstallCompacted", func() error { return st.Install(3, 5, 2, nil) }},
+			{"SealAlreadySealed", func() error { return st.Seal(2) }},
+			{"Remove", func() error { return st.Remove(1) }},
+			{"Scrub", func() error { _, err := st.Scrub(); return err }},
+			{"Close", func() error { return st.Close() }},
+		}
+		for _, tc := range checks {
+			if err := tc.fn(); !errors.Is(err, errInjected) {
+				t.Fatalf("poisoned %s = %v, want %v", tc.name, err, errInjected)
+			}
+		}
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		dir := testStoreDir(t)
+		st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if err := st.Append(1, []Entry{ent(1, 1, []byte("a")), ent(2, 1, []byte("b"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetFloor(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Seal(2); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Install(3, 10, 2, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("idempotent second Close: %v", err)
+		}
+
+		checks := []struct {
+			name string
+			fn   func() error
+		}{
+			{"AppendDurable", func() error { return st.Append(1, []Entry{ent(3, 1, []byte("x"))}, nil, Durable) }},
+			{"AppendLazySealed", func() error { return st.Append(2, nil, cellOf(1, 1, 1), Lazy) }},
+			{"AppendAsyncDurable", func() error { _, _, err := st.AppendAsync(1, []Entry{ent(3, 1, []byte("x"))}, nil, Durable); return err }},
+			{"AppendAsyncLazy", func() error { _, _, err := st.AppendAsync(1, nil, cellOf(1, 1, 1), Lazy); return err }},
+			{"SetFloorCompacted", func() error { return st.SetFloor(1, 1, nil) }},
+			{"InstallCompacted", func() error { return st.Install(3, 5, 2, nil) }},
+			{"SealAlreadySealed", func() error { return st.Seal(2) }},
+			{"Remove", func() error { return st.Remove(1) }},
+			{"Scrub", func() error { _, err := st.Scrub(); return err }},
+		}
+		for _, tc := range checks {
+			if err := tc.fn(); !errors.Is(err, ErrClosed) {
+				t.Fatalf("closed %s = %v, want %v", tc.name, err, ErrClosed)
+			}
+		}
+	})
 }

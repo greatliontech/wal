@@ -3,7 +3,7 @@
 package wal
 
 // The DPOR schedule-exploration sweeps: the complementary leg to the
-// forced-seam pins (closestraddle_test.go, refreshrace_test.go). The
+// forced-seam pins (append_test.go, reclaim_test.go). The
 // seam tests drive each hardened window deterministically; these sweeps
 // run DPOR over the UNFORCED store and verify the windows' guards
 // across every interleaving a fixed-seed budget reaches. Build of
@@ -186,7 +186,7 @@ func TestDSTExploreCloseSweep(t *testing.T) {
 // pin — racing the cell's real advance to rev 2. The refreshGate seam
 // OBSERVES the read-done/write-pending window (never parks): a gate
 // hit before the advance completes is the stale-snapshot-read class
-// the forced tests (refreshrace_test.go) drive deterministically; the
+// the forced tests (reclaim_test.go) drive deterministically; the
 // advance-first order fires no refresh at all (the live pin already
 // points past A); a third order — the gate firing only after the
 // advance landed — is tracked (refresh-after-advance) but not

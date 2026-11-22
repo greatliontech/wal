@@ -8,7 +8,7 @@ package wal
 // goroutine scheduling is a deterministic function of the seed and
 // CrashHost tears the filesystem to its fsync'd durable image
 // (optionally page-torn under CrashTear). This explores what the
-// seam-level crash harness (crashsched_test.go) cannot: the product
+// seam-level crash harness (crash_test.go) cannot: the product
 // space of GOROUTINE SCHEDULES × crash points — a crash landing inside a
 // specific interleaving of wave leaders, the pipe flusher, the spare
 // creator, rotation, and cross-stream reclamation.

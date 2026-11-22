@@ -5,9 +5,82 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	syncpkg "sync"
 	"testing"
 	"time"
 )
+
+// The in-flight flush instrument: a flush stalled inside its syscall
+// is visible through FlushSignal (and the metrics gauge) WHILE it
+// stalls — completion-fed instruments cannot see it — and clears
+// when the flush completes.
+func TestFlushSignalSeesInFlightStall(t *testing.T) {
+	ffs := newFaultFS()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	// Arm only after Open: the store's own opening flushes must not
+	// hit the wedge.
+	st := openFault(t, ffs, Options{SegmentSize: 1 << 20})
+	if _, _, stalled := st.FlushSignal(); stalled != 0 {
+		t.Fatalf("stalled = %v before any flush", stalled)
+	}
+	var once syncpkg.Once
+	ffs.arm("datasync", func(string) error {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return nil
+	})
+	done := make(chan error, 1)
+	go func() {
+		done <- st.Append(1, []Entry{ent(1, 1, []byte{1})}, nil, Durable)
+	}()
+	<-entered
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, _, stalled := st.FlushSignal(); stalled > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a flush wedged inside its syscall never showed in the signal")
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	for {
+		if _, _, stalled := st.FlushSignal(); stalled == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the in-flight age never cleared after completion")
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+// The no-progress clock resets on every completion that leaves work
+// outstanding: a busy period of continuously overlapping flushes
+// reads as progress, never as an unbounded stall — only a true
+// no-completion wedge grows the age.
+func TestFlushInFlightAgeResetsOnCompletionUnderOverlap(t *testing.T) {
+	st := openFault(t, newFaultFS(), Options{SegmentSize: 1 << 20})
+	s := st.seg
+	s.flushBegin()
+	time.Sleep(60 * time.Millisecond)
+	s.flushBegin() // overlap
+	s.flushEnd()   // one completes; work still outstanding — progress
+	if _, _, stalled := st.FlushSignal(); stalled > 30*time.Millisecond {
+		t.Fatalf("stalled = %v after a completion with work outstanding — the busy period's start leaked", stalled)
+	}
+	s.flushEnd()
+	if _, _, stalled := st.FlushSignal(); stalled != 0 {
+		t.Fatalf("stalled = %v after the busy period ended, want 0", stalled)
+	}
+}
 
 // The surface's wiring is pinned by relations, not by >0 checks alone: a
 // counter wired to the wrong source breaks an identity even when both

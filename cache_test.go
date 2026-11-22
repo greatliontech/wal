@@ -3,6 +3,12 @@ package wal
 import (
 	"bytes"
 	"container/list"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -312,5 +318,313 @@ func TestCacheFloorDropKeepsContainer(t *testing.T) {
 	c.mu.Unlock()
 	if still || used != 0 {
 		t.Fatalf("drop left container=%v used=%d", still, used)
+	}
+}
+
+// Multi-chunk streaming walkSealed and scanFinal (>16 MiB records and segments
+// across >5 4 MiB chunks), 16 MiB Scrub buffer retention cap, 1 MiB s.scratch
+// retention cap after multi-MB writes, and peer-stream cache preservation
+// under both moderate (admitLimit < cost <= budget) and >budget batch bypasses.
+func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
+	for _, encKey := range []*[32]byte{nil, testEncKey(0x3c)} {
+		name := "plain"
+		if encKey != nil {
+			name = "encrypted"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			const (
+				segSize    = 24 << 20 // > maxRetainedScanBuf (16 MiB)
+				cacheBytes = 1 << 20  // admitLimit = 128 KiB
+				midSize    = 256 << 10
+				bigSize    = 2 << 20  // > maxRetainedScratch (1 MiB) and > cacheBytes (1 MiB)
+				hugeSize   = 18 << 20 // > maxRetainedScanBuf (16 MiB) and > replayChunk (4 MiB)
+			)
+			opts := testOptions(Options{
+				SegmentSize:   segSize,
+				CacheBytes:    cacheBytes,
+				EncryptionKey: encKey,
+			})
+			st, err := Open(dir, opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			// 1. Seed peer stream 1 with hot small entries in entryCache.
+			for i := uint64(1); i <= 16; i++ {
+				if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 256))}, nil, Durable); err != nil {
+					t.Fatalf("seed s1/%d: %v", i, err)
+				}
+			}
+			if err := st.Append(2, []Entry{ent(1, 1, []byte("small-head"))}, nil, Durable); err != nil {
+				t.Fatalf("s2 head: %v", err)
+			}
+			// Exercise admitLimit < batchCost <= budget (256 KiB in 1 MiB cache):
+			// without the budget/8 guard this fits inside budget and evicts peers.
+			midBuf := bytes.Repeat([]byte{0x5c}, midSize)
+			if err := st.Append(2, []Entry{ent(2, 1, midBuf)}, nil, Durable); err != nil {
+				t.Fatalf("s2 mid: %v", err)
+			}
+			if _, _, ok := st.ix.cache.window(2); ok {
+				t.Fatal("stream 2 cache window remained populated after >admitLimit batch")
+			}
+			scansMid := st.Metrics().ColdScans
+			if s1Mid, merr := st.Entries(1, 1, 17, math.MaxInt64); merr != nil || len(s1Mid) != 16 || st.Metrics().ColdScans != scansMid {
+				t.Fatalf("256 KiB batch evicted peer stream 1 (err=%v len=%d coldDelta=%d)", merr, len(s1Mid), st.Metrics().ColdScans-scansMid)
+			}
+
+			// Append 10 x 2 MiB batches (~20.25 MiB in segment 1), then an 18 MiB
+			// single record (rotates into segment 2), then a second 18 MiB single
+			// record (rotates into active segment 3, sealing segment 2 with an
+			// >16 MiB single record!).
+			bigBuf := make([]byte, bigSize)
+			for i := range bigBuf {
+				bigBuf[i] = byte(i*29 + 7)
+			}
+			for idx := uint64(3); idx <= 12; idx++ {
+				binary.LittleEndian.PutUint64(bigBuf[0:8], idx)
+				if err := st.Append(2, []Entry{ent(idx, 1, bigBuf)}, nil, Durable); err != nil {
+					t.Fatalf("s2 big %d: %v", idx, err)
+				}
+			}
+			hugeBuf := make([]byte, hugeSize)
+			for i := range hugeBuf {
+				hugeBuf[i] = byte(i*13 + 3)
+			}
+			for _, idx := range []uint64{13, 14} {
+				binary.LittleEndian.PutUint64(hugeBuf[0:8], idx)
+				if err := st.Append(2, []Entry{ent(idx, 1, hugeBuf)}, nil, Durable); err != nil {
+					t.Fatalf("s2 huge %d: %v", idx, err)
+				}
+			}
+
+			// Verify s.scratch did NOT retain the multi-MiB transient frame buffer!
+			st.seg.mu.Lock()
+			scratchCap := cap(st.seg.scratch)
+			sealedCount := len(st.seg.sealed)
+			st.seg.mu.Unlock()
+			if scratchCap > maxRetainedScratch {
+				t.Fatalf("s.scratch retained %d bytes > maxRetainedScratch (%d)", scratchCap, maxRetainedScratch)
+			}
+			if sealedCount < 2 {
+				t.Fatalf("expected >= 2 sealed 24 MiB segments, got %d", sealedCount)
+			}
+
+			// Verify peer stream 1's hot tail was NOT evicted by stream 2's multi-MiB writes!
+			scansBefore := st.Metrics().ColdScans
+			s1Ents, err := st.Entries(1, 1, 17, math.MaxInt64)
+			if err != nil || len(s1Ents) != 16 {
+				t.Fatalf("Entries(1) = (%d, %v), want 16", len(s1Ents), err)
+			}
+			if gotScans := st.Metrics().ColdScans; gotScans != scansBefore {
+				t.Fatalf("peer stream 1 went cold (%d scans): oversized batches on stream 2 wiped peer cache", gotScans-scansBefore)
+			}
+
+			// Append a small tail entry on stream 2 in active segment 3: must start
+			// a fresh contiguous cached suffix [15, 15] while [1..14] stay cold.
+			if err := st.Append(2, []Entry{ent(15, 1, []byte("small-tail"))}, nil, Durable); err != nil {
+				t.Fatalf("s2 tail: %v", err)
+			}
+			if wlo, whi, ok := st.ix.cache.window(2); !ok || wlo != 15 || whi != 15 {
+				t.Fatalf("stream 2 cache window = [%d, %d] ok=%v, want [15, 15]", wlo, whi, ok)
+			}
+
+			// 2. Scrub the sealed segments (including segment 2's 18 MiB single
+			// record, which forces walkSealed's work buffer > maxRetainedScanBuf):
+			// must stream cleanly AND drop the >16 MiB buffer rather than retaining
+			// it in st.scrubBuf.
+			rep, err := st.Scrub()
+			if err != nil || rep.Segments < 2 || rep.Bytes < 38<<20 || len(rep.Findings) != 0 {
+				t.Fatalf("Scrub = (%+v, %v), want >= 38 MiB across >= 2 segments clean", rep, err)
+			}
+			st.scrubMu.Lock()
+			scrubCap := cap(st.scrubBuf)
+			st.scrubMu.Unlock()
+			if scrubCap > maxRetainedScanBuf {
+				t.Fatalf("st.scrubBuf retained %d bytes > maxRetainedScanBuf (%d)", scrubCap, maxRetainedScanBuf)
+			}
+
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+
+			// 3. Reopen: parallel streaming walkSealed + scanFinal (including
+			// active segment 3's 18 MiB single record > replayChunk) + admitLimit bypass.
+			st2, err := Open(dir, opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			if wlo, whi, ok := st2.ix.cache.window(2); !ok || wlo != 15 || whi != 15 {
+				_ = st2.Close()
+				t.Fatalf("reopened stream 2 cache window = [%d, %d] ok=%v, want [15, 15]", wlo, whi, ok)
+			}
+			all2, err := st2.Entries(2, 1, 16, math.MaxInt64)
+			if err != nil || len(all2) != 15 {
+				_ = st2.Close()
+				t.Fatalf("reopened Entries(2, 1, 16) = (%d, %v), want 15", len(all2), err)
+			}
+			if string(all2[0].Payload) != "small-head" || !bytes.Equal(all2[1].Payload, midBuf) || string(all2[14].Payload) != "small-tail" {
+				_ = st2.Close()
+				t.Fatal("head/mid/tail mismatch after multi-chunk replay")
+			}
+			for idx := uint64(3); idx <= 12; idx++ {
+				binary.LittleEndian.PutUint64(bigBuf[0:8], idx)
+				if !bytes.Equal(all2[idx-1].Payload, bigBuf) {
+					_ = st2.Close()
+					t.Fatalf("entry %d 2 MiB payload mismatch after multi-chunk replay", idx)
+				}
+			}
+			for _, idx := range []uint64{13, 14} {
+				binary.LittleEndian.PutUint64(hugeBuf[0:8], idx)
+				if !bytes.Equal(all2[idx-1].Payload, hugeBuf) {
+					_ = st2.Close()
+					t.Fatalf("entry %d 18 MiB payload mismatch after replay", idx)
+				}
+			}
+			if err := st2.Close(); err != nil {
+				t.Fatalf("close 2: %v", err)
+			}
+
+			// 4. Corrupt a byte deep inside chunk 3 (~10 MiB offset) of sealed segment 1:
+			// streaming walkSealed must refuse Open!
+			segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+			sort.Strings(segs)
+			f, err := os.OpenFile(segs[0], os.O_RDWR, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			corruptOff := int64(10 << 20)
+			var one [1]byte
+			if _, err := f.ReadAt(one[:], corruptOff); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			one[0] ^= 0xff
+			if _, err := f.WriteAt(one[:], corruptOff); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			_ = f.Close()
+			if _, err := Open(dir, opts); err == nil {
+				t.Fatal("streaming walkSealed accepted corruption at 10 MiB offset")
+			}
+		})
+	}
+}
+
+// A legal floor-straddling rewind (Append([3..10]) when floor == 5) must never
+// admit already-compacted [3..5] into entryCache or trigger dropRange's back-evict
+// branch on a subsequent SetFloor(6).
+func TestFloorStraddlingRewindPreservesHotTail(t *testing.T) {
+	dir := testStoreDir(t)
+	st, err := Open(dir, testOptions(Options{
+		SegmentSize: 64 << 10,
+		CacheBytes:  64 << 10,
+	}))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var initial []Entry
+	for i := uint64(1); i <= 10; i++ {
+		initial = append(initial, ent(i, 1, []byte(fmt.Sprintf("e1-%d", i))))
+	}
+	if err := st.Append(1, initial, nil, Durable); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := st.SetFloor(1, 5, nil); err != nil {
+		t.Fatalf("setfloor 5: %v", err)
+	}
+	if wlo, whi, ok := st.ix.cache.window(1); !ok || wlo != 6 || whi != 10 {
+		t.Fatalf("window after SetFloor(5) = [%d, %d] ok=%v, want [6, 10]", wlo, whi, ok)
+	}
+
+	// Floor-straddling rewind starting at 3 <= floor (5): [3..5] are already
+	// compacted and must NOT enter entryCache; [6..10] at epoch 2 must be hot.
+	var rw []Entry
+	for i := uint64(3); i <= 10; i++ {
+		rw = append(rw, ent(i, 2, []byte(fmt.Sprintf("e2-%d", i))))
+	}
+	if err := st.Append(1, rw, nil, Durable); err != nil {
+		t.Fatalf("straddling rewind: %v", err)
+	}
+	if wlo, whi, ok := st.ix.cache.window(1); !ok || wlo != 6 || whi != 10 {
+		t.Fatalf("window after straddling rewind = [%d, %d] ok=%v, want [6, 10]", wlo, whi, ok)
+	}
+
+	// Raise floor to 6: must popFront index 6 and keep [7..10] hot in cache!
+	if err := st.SetFloor(1, 6, nil); err != nil {
+		t.Fatalf("setfloor 6: %v", err)
+	}
+	if wlo, whi, ok := st.ix.cache.window(1); !ok || wlo != 7 || whi != 10 {
+		t.Fatalf("window after SetFloor(6) = [%d, %d] ok=%v, want [7, 10]", wlo, whi, ok)
+	}
+	scansBefore := st.Metrics().ColdScans
+	ents, err := st.Entries(1, 7, 11, math.MaxInt64)
+	if err != nil || len(ents) != 4 {
+		t.Fatalf("Entries(1, 7, 11) = (%d, %v), want 4", len(ents), err)
+	}
+	if st.Metrics().ColdScans != scansBefore {
+		t.Fatal("SetFloor(6) after straddling rewind evicted hot [7..10] tail")
+	}
+	for k, e := range ents {
+		wantIdx := uint64(7 + k)
+		if e.Index != wantIdx || e.Epoch != 2 || string(e.Payload) != fmt.Sprintf("e2-%d", wantIdx) {
+			t.Fatalf("entry %d = %+v", k, e)
+		}
+	}
+}
+
+// The cache honors its byte budget: with a tiny budget the head of the
+// log is evicted (reads fall through to the cold path and stay correct)
+// while accounting never exceeds the budget.
+func TestCacheBudget(t *testing.T) {
+	dir := testStoreDir(t)
+	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: 8 << 10}))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	const n = 64
+	for i := uint64(1); i <= n; i++ {
+		if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 512))}, cellOf(1, 1, i), Durable); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	c := st.ix.cache
+	c.mu.Lock()
+	used, budget := c.used, c.budget
+	c.mu.Unlock()
+	if used > budget {
+		t.Fatalf("cache over budget: %d > %d", used, budget)
+	}
+	if _, ok := c.get(1, 1); ok {
+		t.Fatalf("head entry survived a full budget of newer insertions")
+	}
+	if _, ok := c.get(1, n); !ok {
+		t.Fatalf("tail entry not resident")
+	}
+	// Head reads still correct via the cold path.
+	es, err := st.Entries(1, 1, 9, math.MaxInt64)
+	if err != nil || len(es) != 8 || es[0].Payload[0] != 1 {
+		t.Fatalf("cold fallback for evicted head: %d entries, err %v", len(es), err)
+	}
+
+	// A rewind reclaims the superseded tail's budget immediately: those
+	// entries are unreachable (reads stop at the new last; re-covering
+	// appends re-put), so leaving them charged would just crowd out live
+	// tail entries until FIFO eviction caught up.
+	c.mu.Lock()
+	usedBefore := c.used
+	c.mu.Unlock()
+	if err := st.Append(1, []Entry{ent(50, 2, []byte{9})}, cellOf(2, 1, 50), Durable); err != nil {
+		t.Fatalf("rewind: %v", err)
+	}
+	c.mu.Lock()
+	usedAfter := c.used
+	c.mu.Unlock()
+	if usedAfter >= usedBefore {
+		t.Fatalf("rewind did not reclaim superseded budget: %d -> %d", usedBefore, usedAfter)
 	}
 }

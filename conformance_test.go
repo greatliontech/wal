@@ -72,6 +72,7 @@ func (m *model) get(s uint64) *modelStream {
 }
 
 func (ms *modelStream) first() uint64 { return ms.floor + 1 }
+
 func (ms *modelStream) last() uint64 {
 	if len(ms.ents) == 0 {
 		return ms.floor
@@ -483,18 +484,6 @@ func compareProbe(t *rapid.T, st *Store, m *model, g uint64) {
 			t.Fatalf("s%d Entries(%d,%d,%d) entry %d: got %+v want %+v", g, lo, hi, maxBytes, i, ce[i], oe[i])
 		}
 	}
-}
-
-// entryEqual treats nil and empty payloads as equal (the codec does not
-// distinguish them: a zero-length payload round-trips as nil).
-func entryEqual(a, b Entry) bool {
-	if a.Index != b.Index || a.Epoch != b.Epoch || a.Tag != b.Tag {
-		return false
-	}
-	if len(a.Payload) == 0 && len(b.Payload) == 0 {
-		return true
-	}
-	return reflect.DeepEqual(a.Payload, b.Payload)
 }
 
 func compareStream(t *rapid.T, st *Store, m *model, g uint64) {

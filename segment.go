@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -255,6 +257,10 @@ type segments struct {
 	// between its fd capture and its flush — the window the flushRefs
 	// fence exists for.
 	flushGate func()
+
+	// reclaimGate is a test seam: called (when non-nil) in removeDeletable
+	// between Phase 1's sync(target) and Phase 2's reclaimMu acquisition.
+	reclaimGate func()
 
 	fsyncs    atomic.Int64
 	bytes     atomic.Int64
@@ -1092,6 +1098,12 @@ func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufSc
 			}
 			want := int(min(need-fileOff, int64(replayChunk)))
 			start := len(work)
+			// Fill remaining replayChunk window capacity when at least half a
+			// chunk is free (e.g. a small unconsumed record tail at work[:start])
+			// rather than doubling a 4 MiB buffer to 8 MiB on every boundary.
+			if spare := cap(work) - start; spare >= int(replayChunk)/2 && spare < want {
+				want = spare
+			}
 			if cap(work)-start < want {
 				newCap := max(cap(work)*2, start+want)
 				grown := make([]byte, start+want, newCap)
@@ -1145,17 +1157,21 @@ func scanSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, fill 
 			// allocating multi-MB payload clones during Open().
 			var ents []Entry
 			if len(r.ents) > 0 {
-				detachPayloads := fill && admitLimit > 0 && batchCacheCost(r.ents) <= admitLimit
-				if fill && !detachPayloads {
+				doDetach := fill && admitLimit > 0 && batchCacheCost(r.ents) <= admitLimit
+				if fill && !doDetach {
 					r.skipCache = true
 				}
 				base := len(sc.entsSlab)
 				sc.entsSlab = append(sc.entsSlab, r.ents...)
 				ents = sc.entsSlab[base : len(sc.entsSlab) : len(sc.entsSlab)]
-				for k := range ents {
-					if detachPayloads && len(ents[k].Payload) > 0 {
-						ents[k].Payload = append([]byte(nil), ents[k].Payload...)
-					} else {
+				if doDetach {
+					slabBytes := 0
+					for k := range ents {
+						slabBytes += len(ents[k].Payload)
+					}
+					detachPayloads(ents, slabBytes)
+				} else {
+					for k := range ents {
 						ents[k].Payload = nil
 					}
 				}
@@ -1215,11 +1231,11 @@ func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMet
 					if !detached {
 						ents = make([]Entry, len(r.ents))
 						copy(ents, r.ents)
+						slabBytes := 0
 						for k := range ents {
-							if len(ents[k].Payload) > 0 {
-								ents[k].Payload = append([]byte(nil), ents[k].Payload...)
-							}
+							slabBytes += len(ents[k].Payload)
 						}
+						detachPayloads(ents, slabBytes)
 					}
 					ix.noteAppend(r.stream, ents, loc, true)
 				}
@@ -1427,11 +1443,13 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 	// .seg before its replacement exists, and a pool file renamed back
 	// onto its own old seq would reuse its old epoch — the old life's
 	// chain would verify and resurrect reclaimed records.
+	prevPoolSeq := 0
 	for _, pp := range pool {
-		var pseq int
-		if _, err := fmt.Sscanf(filepath.Base(pp), "%d.pool", &pseq); err != nil {
+		pseq, perr := parseCanonicalSeqFile(pp, ".pool")
+		if perr != nil || pseq <= prevPoolSeq {
 			return nil, nil, nil, fmt.Errorf("wal: bad pool name %q", pp)
 		}
+		prevPoolSeq = pseq
 		if pseq > s.seq {
 			s.seq = pseq
 		}
@@ -1442,6 +1460,21 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 		return nil, nil, nil, err
 	}
 	sort.Strings(paths)
+
+	// Seq parse and watermark first: canonical %016d.seg refusals are
+	// deterministic, sort order matches strictly ascending seq order,
+	// and the recycled-pool watermark covers every segment.
+	seqs := make([]int, len(paths))
+	for i, p := range paths {
+		seq, serr := parseCanonicalSeqFile(p, ".seg")
+		if serr != nil || (i > 0 && seq <= seqs[i-1]) {
+			return nil, nil, nil, fmt.Errorf("wal: bad segment name %q", p)
+		}
+		seqs[i] = seq
+		if seq > s.seq {
+			s.seq = seq
+		}
+	}
 
 	cellsRS = map[uint64]replayCell{}
 	adopted := false
@@ -1466,25 +1499,12 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 				var hdr [headerLen]byte
 				hn, _ := readAtFull(pf, hdr[:], 0)
 				_ = pf.Close()
-				var pseq int
-				_, _ = fmt.Sscanf(filepath.Base(paths[n-1]), "%d.seg", &pseq)
-				if !headerSurvives(hdr[:hn], pseq) {
+				if !headerSurvives(hdr[:hn], seqs[n-1]) {
 					survivors--
 				}
 			}
 		}
 		fillFrom = survivors - int(cacheBytes/o.SegmentSize) - 1
-	}
-	// Seq parse and watermark first: name refusals are deterministic
-	// and the recycled-pool watermark must cover every segment.
-	seqs := make([]int, len(paths))
-	for i, p := range paths {
-		if _, err := fmt.Sscanf(filepath.Base(p), "%d.seg", &seqs[i]); err != nil {
-			return nil, nil, nil, fmt.Errorf("wal: bad segment name %q", p)
-		}
-		if seqs[i] > s.seq {
-			s.seq = seqs[i]
-		}
 	}
 
 	// Sealed segments scan in parallel — every chain is independently
@@ -2845,52 +2865,46 @@ type pinReport struct {
 	instStreams  []uint64
 }
 
-// removeDeletable reclaims the deletable prefix: snapshot the pins,
-// force-flush pending metadata, then rename reclaimed files into the
-// bounded recycle pool (overflow is removed) behind one directory fsync.
-// When the prefix scan is blocked by a segment whose floors are satisfied
-// but whose pins are stale, the report names the streams to refresh.
+// parseCanonicalSeqFile enforces the canonical %016d<suffix> directory naming
+// contract (REQ-wal-dir-layout): exactly 16 ASCII decimal digits followed by
+// suffix, representing a strictly positive segment seq in [1, math.MaxInt-1].
+func parseCanonicalSeqFile(path, suffix string) (int, error) {
+	base := filepath.Base(path)
+	if len(base) != 16+len(suffix) || !strings.HasSuffix(base, suffix) {
+		return 0, fmt.Errorf("non-canonical name %q", base)
+	}
+	digits := base[:16]
+	for i := 0; i < 16; i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, fmt.Errorf("non-decimal digit in %q", base)
+		}
+	}
+	u, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil || u == 0 || u > uint64(math.MaxInt-1) {
+		return 0, fmt.Errorf("seq out of range in %q", base)
+	}
+	return int(u), nil
+}
+
+// removeDeletable reclaims the deletable prefix: evaluate the deletable
+// sealed prefix at target, force-flush pending metadata up to target, then
+// rename reclaimed files into the bounded recycle pool (overflow is removed)
+// behind one directory fsync. When the prefix scan stops at a segment whose
+// floors are satisfied and only stale metadata pins remain, the report names
+// the streams to refresh.
 func (s *segments) removeDeletable() (int64, pinReport, error) {
 	s.mu.Lock()
 	target := s.writeSeq.Load()
-	// Value-copy snapshot narrowed to streams actually referenced by
-	// currently sealed segments: the force-flush below runs unlocked, and
-	// deletability must not see state written after target, while avoiding
-	// cloning thousands of unrelated idle streams when len(s.sealed) == 0
-	// or only a few active streams touched s.sealed.
-	var (
-		snap         map[uint64]streamState
-		maxTargetSeq int
-	)
+	// Evaluate the deletable prefix directly against s.streams at target
+	// before releasing s.mu for the durability flush: sealed segMetas are
+	// immutable and every record justifying deletability at target is made
+	// durable by s.sync(target), eliminating per-pass O(streams) map cloning.
+	hasWork := false
+	maxDelSeq := -1
 	if len(s.sealed) > 0 {
-		// Advance only through the deletable prefix plus the first blocking
-		// segment: the post-flush loop evaluates deletable(m, snap) against
-		// this immutable snapshot (and concurrent reclamation only trims
-		// prefixes of s.sealed), so s.sealed[horizon-1] is guaranteed to
-		// evaluate !deletable(m, snap) and stop the prefix scan.
-		horizon := 0
-		est := 0
-		for horizon < len(s.sealed) {
-			est += len(s.sealed[horizon].streams)
-			if !deletableLive(s.sealed[horizon], s.streams) {
-				horizon++
-				break
-			}
-			horizon++
-		}
-		maxTargetSeq = s.sealed[horizon-1].seq
-		snap = make(map[uint64]streamState, min(len(s.streams), est))
-		for _, m := range s.sealed[:horizon] {
-			for g := range m.streams {
-				if _, seen := snap[g]; seen {
-					continue
-				}
-				if st := s.streams[g]; st != nil {
-					snap[g] = *st
-				} else {
-					snap[g] = streamState{}
-				}
-			}
+		hasWork = true
+		for i := 0; i < len(s.sealed) && deletableLive(s.sealed[i], s.streams); i++ {
+			maxDelSeq = s.sealed[i].seq
 		}
 	}
 	s.mu.Unlock()
@@ -2906,8 +2920,11 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 	if err := s.sync(target); err != nil {
 		return 0, pinReport{}, err
 	}
-	if maxTargetSeq == 0 {
+	if !hasWork {
 		return 0, pinReport{}, nil
+	}
+	if s.reclaimGate != nil {
+		s.reclaimGate()
 	}
 
 	s.reclaimMu.Lock()
@@ -2921,36 +2938,35 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 	var report pinReport
 	victimCount := 0
 	for _, m := range s.sealed {
-		if m.seq > maxTargetSeq {
-			break
+		if m.seq <= maxDelSeq {
+			victimCount++
+			continue
 		}
-		if !deletable(m, snap) {
-			// Pin-refresh report: only when floors are satisfied (entries
-			// dead) and pins are the sole blockers, judged against LIVE
-			// pins (a snapshot-stale pin resolves itself next pass).
-			if floorsSatisfied(m, s.streams, snap) {
-				for g, ss := range m.streams {
-					live := s.streams[g]
-					if live == nil {
-						continue
-					}
-					if ss.cell && live.cellSeg == m.seq {
-						report.cellStreams = append(report.cellStreams, g)
-					}
-					if ss.floor && live.floorSeg == m.seq {
-						report.floorStreams = append(report.floorStreams, g)
-					}
-					if ss.seal && live.sealSeg == m.seq {
-						report.sealStreams = append(report.sealStreams, g)
-					}
-					if ss.install && live.instSeg == m.seq {
-						report.instStreams = append(report.instStreams, g)
-					}
+		// Pin-refresh report: only when floors are satisfied (entries dead)
+		// and pins are the sole blockers on the current head blocker past
+		// maxDelSeq, judged against LIVE state (a refresh never deletes m
+		// directly; the retry pass loads and syncs its own fresh target).
+		if floorsSatisfied(m, s.streams) {
+			for g, ss := range m.streams {
+				live := s.streams[g]
+				if live == nil {
+					continue
+				}
+				if ss.cell && live.cellSeg == m.seq {
+					report.cellStreams = append(report.cellStreams, g)
+				}
+				if ss.floor && live.floorSeg == m.seq {
+					report.floorStreams = append(report.floorStreams, g)
+				}
+				if ss.seal && live.sealSeg == m.seq {
+					report.sealStreams = append(report.sealStreams, g)
+				}
+				if ss.install && live.instSeg == m.seq {
+					report.instStreams = append(report.instStreams, g)
 				}
 			}
-			break
 		}
-		victimCount++
+		break
 	}
 	if victimCount == 0 {
 		return 0, report, nil
@@ -2958,7 +2974,8 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 	fenceSeq := s.sealed[victimCount-1].seq + 1
 	if !s.readPins.fenceAndCheckDrained(fenceSeq) {
 		// Wait for in-flight cold readers on the fenced prefix outside s.mu
-		// so concurrent appends are never blocked behind cold-read I/O.
+		// so concurrent appends are never blocked behind cold-read I/O;
+		// reclaimMu keeps s.sealed's prefix stable across the unlock window.
 		s.mu.Unlock()
 		s.readPins.waitDrained(fenceSeq)
 		s.mu.Lock()
@@ -3043,12 +3060,30 @@ func effectiveMaxIdx(maxIdx uint64, st streamState) uint64 {
 	return maxIdx
 }
 
-func streamBlocksSegment(seq int, ss *segStream, st streamState) bool {
-	if st.tombSeg > seq {
+func streamEntriesBlockSegment(seq int, ss *segStream, lp *streamState) bool {
+	if ss.maxIdx == 0 {
+		return false
+	}
+	var st streamState
+	if lp != nil {
+		if lp.tombSeg > seq {
+			return false
+		}
+		st = *lp
+	}
+	return st.floor < effectiveMaxIdx(ss.maxIdx, st)
+}
+
+func streamBlocksSegment(seq int, ss *segStream, lp *streamState) bool {
+	if lp != nil && lp.tombSeg > seq {
 		return false // a later tombstone killed every record here
 	}
-	if ss.maxIdx > 0 && st.floor < effectiveMaxIdx(ss.maxIdx, st) {
+	if streamEntriesBlockSegment(seq, ss, lp) {
 		return true
+	}
+	var st streamState
+	if lp != nil {
+		st = *lp
 	}
 	if ss.cell && st.cellSeg <= seq {
 		return true
@@ -3067,20 +3102,7 @@ func streamBlocksSegment(seq int, ss *segStream, st streamState) bool {
 
 func deletableLive(m *segMeta, live map[uint64]*streamState) bool {
 	for g, ss := range m.streams {
-		var st streamState
-		if lp := live[g]; lp != nil {
-			st = *lp
-		}
-		if streamBlocksSegment(m.seq, ss, st) {
-			return false
-		}
-	}
-	return true
-}
-
-func deletable(m *segMeta, snap map[uint64]streamState) bool {
-	for g, ss := range m.streams {
-		if streamBlocksSegment(m.seq, ss, snap[g]) {
+		if streamBlocksSegment(m.seq, ss, live[g]) {
 			return false
 		}
 	}
@@ -3090,22 +3112,10 @@ func deletable(m *segMeta, snap map[uint64]streamState) bool {
 // floorsSatisfied reports whether every stream's entries in m sit at or
 // below the live floors (after accounting for shrinking rewinds), or are
 // tombstone-dead (the entry-content half of deletability; the pin-refresh
-// report uses it to tell "blocked by pins alone" from "entries still
-// live"). Floors and lastIdx are judged LIVE; tombstones against the
-// snapshot, matching deletable's judgment.
-func floorsSatisfied(m *segMeta, live map[uint64]*streamState, snap map[uint64]streamState) bool {
+// report uses it to tell "blocked by pins alone" from "entries still live").
+func floorsSatisfied(m *segMeta, live map[uint64]*streamState) bool {
 	for g, ss := range m.streams {
-		if ss.maxIdx == 0 {
-			continue
-		}
-		if snap[g].tombSeg > m.seq {
-			continue
-		}
-		var st streamState
-		if lp := live[g]; lp != nil {
-			st = *lp
-		}
-		if st.floor < effectiveMaxIdx(ss.maxIdx, st) {
+		if streamEntriesBlockSegment(m.seq, ss, live[g]) {
 			return false
 		}
 	}
@@ -3130,17 +3140,7 @@ func (s *segments) reclaimBlockers(dst []uint64) ([]uint64, int, error) {
 	m := s.sealed[0]
 	out := dst[:0]
 	for g, ss := range m.streams {
-		if ss.maxIdx == 0 {
-			continue
-		}
-		var st streamState
-		if lp := s.streams[g]; lp != nil {
-			if lp.tombSeg > m.seq {
-				continue
-			}
-			st = *lp
-		}
-		if st.floor < effectiveMaxIdx(ss.maxIdx, st) {
+		if streamEntriesBlockSegment(m.seq, ss, s.streams[g]) {
 			out = append(out, g)
 		}
 	}

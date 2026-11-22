@@ -280,7 +280,7 @@ func benchAppendConcurrentStreams(b *testing.B, key *[32]byte) {
 func BenchmarkCellWrite(b *testing.B) {
 	run := func(b *testing.B, o Options, class Class) {
 		st := benchOpen(b, benchDir(b), o)
-		if err := st.Append(1, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
+		if err := st.Append(1, []Entry{{Index: 1, Epoch: 1, Payload: []byte{1}}}, nil, Durable); err != nil {
 			b.Fatal(err)
 		}
 		cell := Cell{Words: [5]uint64{1, 0, 0}}
@@ -422,8 +422,7 @@ func BenchmarkSetFloorReclaim(b *testing.B) {
 				b.Fatal(err)
 			}
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				if i > 0 && i%topUpWindow == 0 {
 					b.StopTimer()
 					appendBatches(topUpWindow / batch)
@@ -625,13 +624,12 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 		}
 
 		b.ReportAllocs()
-		b.StopTimer()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for i := 0; b.Loop(); i++ {
 			if i > 0 {
+				b.StopTimer()
 				resetForReplay()
+				b.StartTimer()
 			}
-			b.StartTimer()
 			st2, oerr := Open(absDir, Options{SegmentSize: segSize, EncryptionKey: key, FS: fs})
 			b.StopTimer()
 			if oerr != nil {
@@ -640,6 +638,7 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 			if cerr := st2.Close(); cerr != nil {
 				b.Fatal(cerr)
 			}
+			b.StartTimer()
 		}
 	}
 
@@ -659,7 +658,7 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 		payload := make([]byte, 4096)
 		next := uint64(1)
 		for len(mustGlob(b, tmpl)) < 6 {
-			if err := st.Append(1, []Entry{{Index: next, Epoch: 1, Payload: payload}}, cellOf(1, 0, next), Durable); err != nil {
+			if err := st.Append(1, []Entry{{Index: next, Epoch: 1, Payload: payload}}, &Cell{Words: [5]uint64{1, 0, next}}, Durable); err != nil {
 				b.Fatal(err)
 			}
 			next++
@@ -684,7 +683,7 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 					ents = append(ents, Entry{Index: next, Epoch: 1, Payload: payload})
 					next++
 				}
-				if err := st.Append(1, ents, cellOf(1, 0, next-1), Durable); err != nil {
+				if err := st.Append(1, ents, &Cell{Words: [5]uint64{1, 0, next - 1}}, Durable); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -830,7 +829,7 @@ func BenchmarkScrubInterference(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			if err := st.Append(2, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
+			if err := st.Append(2, []Entry{{Index: 1, Epoch: 1, Payload: []byte{1}}}, nil, Durable); err != nil {
 				b.Fatal(err)
 			}
 			stop := make(chan struct{})
@@ -1007,8 +1006,7 @@ func benchAppendOLAP(b *testing.B, key *[32]byte) {
 				entBuf[0] = Entry{Index: 1, Epoch: 1, Payload: payload}
 				b.SetBytes(recordBytes(b, st, 1, entBuf[:], nil))
 				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
+				for i := 0; b.Loop(); i++ {
 					idx := uint64(i + 2)
 					if i > 0 && i%sz.reclaimWindow == 0 {
 						b.StopTimer()
@@ -1199,7 +1197,6 @@ func BenchmarkEntriesColdInterleavedJump(b *testing.B) {
 			}
 			b.SetBytes(2 * entStoredSize(Entry{Payload: p4k}))
 			b.ReportAllocs()
-			b.ResetTimer()
 			for b.Loop() {
 				ents, err := st.Entries(1, 1, 3, math.MaxInt64)
 				if err != nil || len(ents) != 2 {
@@ -1255,7 +1252,6 @@ func BenchmarkScanLive(b *testing.B) {
 			}
 			b.SetBytes(int64(nStreams*livePerStr) * entStoredSize(Entry{Payload: pl}))
 			b.ReportAllocs()
-			b.ResetTimer()
 			for b.Loop() {
 				count := 0
 				if err := st.ScanLive(func(_ uint64, ents []Entry) error {
@@ -1312,8 +1308,7 @@ func BenchmarkSetFloorHighStreamCount(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for i := 0; b.Loop(); i++ {
 		if i > 0 && i%topUpWindow == 0 {
 			b.StopTimer()
 			appendBatches(topUpWindow / batch)
@@ -1323,4 +1318,149 @@ func BenchmarkSetFloorHighStreamCount(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// BenchmarkAppendBatch prices multi-entry batch appends across two workload
+// regimes: a 64x512B Raft Ready batch (~33 KiB inline scratch + cell) and a
+// 128x16KiB multi-buffer OLAP batch (~2 MiB across 257 iovecs, exercising
+// buildAppendIovs + sealVectoredFrame + scatter-gather Pwritev).
+//
+//gofresh:pure
+func BenchmarkAppendBatch(b *testing.B) {
+	benchAppendBatch(b, nil)
+}
+
+// BenchmarkAppendBatchEncrypted prices multi-entry batch appends under
+// XAES-256-GCM encryption-at-rest, matching BenchmarkAppendBatch 1:1.
+//
+//gofresh:pure
+func BenchmarkAppendBatchEncrypted(b *testing.B) {
+	benchAppendBatch(b, benchEncKey())
+}
+
+func benchAppendBatch(b *testing.B, key *[32]byte) {
+	shapes := []struct {
+		name          string
+		segSize       int64
+		count         int
+		entryBytes    int
+		withCell      bool
+		cacheBytes    int64
+		reclaimWindow int
+	}{
+		{"raft-64x512B", 8 << 20, 64, 512, true, 0, 512},
+		{"olap-128x16KiB", 64 << 20, 128, 16 << 10, false, -1, 64},
+	}
+	modes := []struct {
+		name   string
+		nosync bool
+	}{
+		{"pipe", false},
+		{"nosync", true},
+	}
+	for _, m := range modes {
+		for _, sh := range shapes {
+			b.Run(m.name+"/"+sh.name, func(b *testing.B) {
+				st := benchOpen(b, benchDir(b), Options{
+					SegmentSize:   sh.segSize,
+					Pipe:          true,
+					PoolDepth:     4,
+					CacheBytes:    sh.cacheBytes,
+					UnsafeNoFsync: m.nosync,
+					EncryptionKey: key,
+				})
+				payload := make([]byte, sh.entryBytes)
+				batch := make([]Entry, sh.count)
+				for j := range batch {
+					batch[j] = Entry{Index: uint64(j + 1), Epoch: 1, Payload: payload}
+				}
+				var cell Cell
+				var cellPtr *Cell
+				if sh.withCell {
+					cell = Cell{Words: [5]uint64{1, 1, uint64(sh.count)}}
+					cellPtr = &cell
+				}
+				b.SetBytes(recordBytes(b, st, 1, batch, cellPtr))
+				next := uint64(sh.count + 1)
+				b.ReportAllocs()
+				for i := 0; b.Loop(); i++ {
+					if i > 0 && i%sh.reclaimWindow == 0 {
+						b.StopTimer()
+						if err := st.SetFloor(1, next-1, nil); err != nil {
+							b.Fatal(err)
+						}
+						b.StartTimer()
+					}
+					for j := range batch {
+						batch[j].Index = next
+						next++
+					}
+					if cellPtr != nil {
+						cell.Words[2] = next - 1
+					}
+					if err := st.Append(1, batch, cellPtr, Durable); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkIntrospectionHighStreamCount prices Store.Streams and
+// Store.ReclaimBlockers when 2,000 live streams span sealed and active
+// segments (half holding uncompacted entries in the oldest sealed segment,
+// half holding metadata pins).
+//
+//gofresh:pure
+func BenchmarkIntrospectionHighStreamCount(b *testing.B) {
+	const totalStreams = 2000
+	st := benchOpen(b, benchDir(b), Options{
+		SegmentSize:   256 << 10,
+		UnsafeNoFsync: true,
+	})
+	pl := make([]byte, 128)
+	for g := uint64(1); g <= totalStreams; g++ {
+		if g%2 == 0 {
+			if err := st.Append(g, []Entry{{Index: 1, Epoch: 1, Payload: pl}}, nil, Durable); err != nil {
+				b.Fatal(err)
+			}
+		} else {
+			if err := st.Append(g, nil, &Cell{Words: [5]uint64{1, g}}, Durable); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	// Force at least one rotation so s.sealed[0] holds the populated streams.
+	pad := make([]byte, 16<<10)
+	for idx := uint64(2); idx <= 24; idx++ {
+		if err := st.Append(2, []Entry{{Index: idx, Epoch: 1, Payload: pad}}, nil, Durable); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.Run("streams-2000", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			ids, err := st.Streams()
+			if err != nil || len(ids) != totalStreams {
+				b.Fatalf("Streams = (%d, %v)", len(ids), err)
+			}
+		}
+	})
+
+	b.Run("reclaim-blockers-2000", func(b *testing.B) {
+		dst := make([]uint64, 0, totalStreams)
+		b.ReportAllocs()
+		for b.Loop() {
+			var (
+				sealedN int
+				err     error
+			)
+			dst, sealedN, err = st.ReclaimBlockers(dst[:0])
+			if err != nil || sealedN == 0 || len(dst) != totalStreams/2 {
+				b.Fatalf("ReclaimBlockers = (len=%d, sealed=%d, err=%v)", len(dst), sealedN, err)
+			}
+		}
+	})
 }
