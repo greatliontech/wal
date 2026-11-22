@@ -1,0 +1,531 @@
+package wal
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	iofs "io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"pgregory.net/rapid"
+)
+
+// scrubStore opens a small-segment store and appends enough payload
+// to seal at least two segments, returning the store and its dir.
+func scrubStore(t *testing.T, o Options) (*Store, string) {
+	t.Helper()
+	dir := testStoreDir(t)
+	if o.SegmentSize == 0 {
+		o.SegmentSize = 4096
+	}
+	w, err := Open(dir, testOptions(o))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	payload := make([]byte, 512)
+	for i := uint64(1); i <= 24; i++ {
+		if err := w.Append(7, []Entry{{Index: i, Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w, dir
+}
+
+// sealedSegPaths lists the in-service sealed segment files (every
+// .seg except the highest seq — the active one), ascending.
+func sealedSegPaths(t *testing.T, dir string) []string {
+	t.Helper()
+	des, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var segs []string
+	for _, de := range des {
+		if strings.HasSuffix(de.Name(), ".seg") {
+			segs = append(segs, filepath.Join(dir, de.Name()))
+		}
+	}
+	sort.Strings(segs)
+	if len(segs) < 2 {
+		t.Fatalf("want >=2 segments, have %d", len(segs))
+	}
+	return segs[:len(segs)-1]
+}
+
+// flipRecordByte corrupts one payload byte of the segment's first
+// record — inside the record area, below the seal point — refuting
+// the digest chain exactly as latent media rot would.
+func flipRecordByte(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	off := int64(headerLen + recHdrLen)
+	b := make([]byte, 1)
+	if _, err := f.ReadAt(b, off); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0xFF
+	if _, err := f.WriteAt(b, off); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestScrubCleanPassIsPure pins REQ-wal-scrub's healthy-path shape:
+// a pass over intact sealed segments verifies every one, changes no
+// served state, latches nothing, and reports through the metrics
+// surface alone.
+func TestScrubCleanPassIsPure(t *testing.T) {
+	w, dir := scrubStore(t, Options{})
+	sealed := sealedSegPaths(t, dir)
+	rep, err := w.Scrub()
+	if err != nil {
+		t.Fatalf("clean scrub: %v", err)
+	}
+	if rep.Segments != len(sealed) || len(rep.Findings) != 0 || len(rep.Errors) != 0 {
+		t.Fatalf("clean scrub report: %+v, want %d clean segments and nothing else", rep, len(sealed))
+	}
+	if rep.Bytes == 0 {
+		t.Fatal("clean scrub verified zero bytes over sealed segments")
+	}
+	if w.Poisoned() {
+		t.Fatal("clean scrub latched the store")
+	}
+	// Served state unchanged: the whole live window still reads.
+	ents, err := w.Entries(7, 1, 25, 1<<20)
+	if err != nil || len(ents) != 24 {
+		t.Fatalf("post-scrub read: %d entries, %v", len(ents), err)
+	}
+	m := w.Metrics()
+	if m.Scrubs != 1 || m.ScrubBytes != rep.Bytes || m.ScrubFindings != 0 {
+		t.Fatalf("scrub metrics: %+v", m)
+	}
+	// And writes still land.
+	if err := w.Append(7, []Entry{{Index: 25, Epoch: 1, Payload: []byte("x")}}, nil, Durable); err != nil {
+		t.Fatalf("post-scrub append: %v", err)
+	}
+}
+
+// TestScrubRefutationOnLoadBearingSegmentPoisons pins the verdict's
+// latching half (REQ-wal-scrub-verdict): rot under a sealed segment
+// still holding live entries refutes the durable backing of served
+// state — the pass latches the store with the finding, and every
+// subsequent operation fails with that original error.
+func TestScrubRefutationOnLoadBearingSegmentPoisons(t *testing.T) {
+	w, dir := scrubStore(t, Options{})
+	sealed := sealedSegPaths(t, dir)
+	flipRecordByte(t, sealed[0])
+	rep, err := w.Scrub()
+	if err == nil {
+		t.Fatalf("scrub over rotted live segment: nil error, report %+v", rep)
+	}
+	var refutation *refutationError
+	if !errors.As(err, &refutation) {
+		t.Fatalf("scrub error is not a refutation: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Dead {
+		t.Fatalf("findings: %+v, want one load-bearing finding", rep.Findings)
+	}
+	if !w.Poisoned() {
+		t.Fatal("load-bearing refutation did not latch")
+	}
+	// The latch carries the ORIGINAL error to every operation.
+	if aerr := w.Append(7, []Entry{{Index: 25, Epoch: 1, Payload: []byte("x")}}, nil, Durable); !errors.Is(aerr, err) && aerr.Error() != err.Error() {
+		t.Fatalf("post-latch append error %v, want the finding %v", aerr, err)
+	}
+	if _, rerr := w.Scrub(); rerr == nil || rerr.Error() != err.Error() {
+		t.Fatalf("post-latch scrub error %v, want the finding %v", rerr, err)
+	}
+	if m := w.Metrics(); !m.Poisoned || m.ScrubFindings != 1 {
+		t.Fatalf("post-latch metrics: %+v", m)
+	}
+}
+
+// TestScrubRefutationOnDeadSegmentReportsWithoutLatch pins the
+// verdict's other half: a refuted segment nothing served depends on
+// (tombstone-dead, present only because its reclamation rename
+// failed and is awaiting retry) reports the finding and latches
+// nothing — the same discrimination that keeps cold reads latch-free.
+func TestScrubRefutationOnDeadSegmentReportsWithoutLatch(t *testing.T) {
+	dir := testStoreDir(t)
+	ffs := newFaultFS()
+	w, err := Open(dir, Options{SegmentSize: 4096, FS: ffs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	payload := make([]byte, 512)
+	for i := uint64(1); i <= 24; i++ {
+		if err := w.Append(7, []Entry{{Index: i, Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A second, live stream keeps the STORE busy while stream 7 dies:
+	// the dead segments must be judged per-segment, not per-store.
+	if err := w.Append(9, []Entry{{Index: 1, Epoch: 1, Payload: []byte("live")}}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	sealed := sealedSegPaths(t, dir)
+	// Block reclamation's pool rename: the removal's reclaim errors
+	// (retried later, latching nothing, REQ-wal-poison-latch) and the
+	// dead segments stay on disk.
+	ffs.arm("rename", func(name string) error {
+		if strings.HasSuffix(name, ".pool") {
+			return fmt.Errorf("injected: no pool rename")
+		}
+		return nil
+	})
+	// Remove's tombstone lands durably; the blocked reclaim's error is
+	// RETURNED (retried on a later pass, latching nothing) — exactly
+	// the state that leaves a dead segment on disk.
+	if err := w.Remove(7); err != nil && !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("remove: %v", err)
+	}
+	if w.Poisoned() {
+		t.Fatal("a failed reclamation rename latched the store")
+	}
+	flipRecordByte(t, sealed[0])
+	rep, err := w.Scrub()
+	if err != nil {
+		t.Fatalf("scrub with dead rot: %v (report %+v)", err, rep)
+	}
+	if len(rep.Findings) != 1 || !rep.Findings[0].Dead {
+		t.Fatalf("findings: %+v, want one dead finding", rep.Findings)
+	}
+	if w.Poisoned() {
+		t.Fatal("dead-segment refutation latched the store")
+	}
+	// The store still serves and accepts writes.
+	if ents, rerr := w.Entries(9, 1, 2, 1<<20); rerr != nil || len(ents) != 1 {
+		t.Fatalf("post-finding read: %d entries, %v", len(ents), rerr)
+	}
+	if err := w.Append(9, []Entry{{Index: 2, Epoch: 1, Payload: []byte("x")}}, nil, Durable); err != nil {
+		t.Fatalf("post-finding append: %v", err)
+	}
+	if m := w.Metrics(); m.ScrubFindings != 1 || m.Poisoned {
+		t.Fatalf("metrics: %+v", m)
+	}
+}
+
+// TestScrubRefusesRegressedStampLikeOpen pins the judgment-equality
+// clause (REQ-wal-scrub): the scrub runs open's BOTH-direction
+// seal-point verdict, so a stamp regressed onto an earlier record
+// boundary — hiding records that verified at seal time — refutes,
+// exactly as the next open would refuse it. A chain-only scrub would
+// pass this segment.
+func TestScrubRefusesRegressedStampLikeOpen(t *testing.T) {
+	w, dir := scrubStore(t, Options{})
+	sealed := sealedSegPaths(t, dir)
+	f, err := os.OpenFile(sealed[0], os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// The first record's end is a legal earlier boundary: regress the
+	// stamp onto it, leaving verifying records past the stamp.
+	hdr := make([]byte, recHdrLen)
+	if _, err := f.ReadAt(hdr, int64(headerLen)); err != nil {
+		t.Fatal(err)
+	}
+	firstEnd := uint64(headerLen + recHdrLen + int(binary.LittleEndian.Uint32(hdr)))
+	stamp := make([]byte, 8)
+	binary.LittleEndian.PutUint64(stamp, firstEnd)
+	if _, err := f.WriteAt(stamp, sealOff); err != nil {
+		t.Fatal(err)
+	}
+	rep, serr := w.Scrub()
+	if serr == nil {
+		t.Fatalf("scrub over regressed stamp: nil error, report %+v", rep)
+	}
+	if !strings.Contains(serr.Error(), "past its seal point") {
+		t.Fatalf("refutation cause: %v, want the regression verdict", serr)
+	}
+	if !w.Poisoned() {
+		t.Fatal("regressed stamp on a live segment did not latch")
+	}
+}
+
+// TestScrubBackgroundCadence pins the configured loop
+// (Options.ScrubEvery): passes run without a caller, and Close stops
+// the loop cleanly.
+func TestScrubBackgroundCadence(t *testing.T) {
+	dir := testStoreDir(t)
+	w, err := Open(dir, testOptions(Options{SegmentSize: 4096, ScrubEvery: 2 * time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 512)
+	for i := uint64(1); i <= 24; i++ {
+		if err := w.Append(7, []Entry{{Index: i, Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for w.Metrics().Scrubs < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("background scrub never ran twice: %+v", w.Metrics())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close with scrub loop: %v", err)
+	}
+	// Idempotent close with the loop already stopped.
+	_ = w.Close()
+}
+
+// TestScrubReadFailureReportsAndNeverLatches pins the discrimination
+// between a verified refutation and a failure to read
+// (REQ-wal-scrub-verdict, §8): an injected read error on a sealed
+// segment lands in the report's Errors — retried next pass — and
+// neither latches nor counts as a finding, whatever the segment
+// backs.
+func TestScrubReadFailureReportsAndNeverLatches(t *testing.T) {
+	dir := testStoreDir(t)
+	ffs := newFaultFS()
+	w, err := Open(dir, Options{SegmentSize: 4096, FS: ffs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	payload := make([]byte, 512)
+	for i := uint64(1); i <= 24; i++ {
+		if err := w.Append(7, []Entry{{Index: i, Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sealed := sealedSegPaths(t, dir)
+	ffs.arm("openread", func(name string) error {
+		if name == sealed[0] {
+			return fmt.Errorf("injected: unreadable segment")
+		}
+		return nil
+	})
+	rep, err := w.Scrub()
+	if err != nil {
+		t.Fatalf("scrub with unreadable segment: %v", err)
+	}
+	if len(rep.Errors) != 1 || len(rep.Findings) != 0 {
+		t.Fatalf("report: %+v, want one read error and no findings", rep)
+	}
+	if w.Poisoned() {
+		t.Fatal("a read failure latched the store")
+	}
+	if m := w.Metrics(); m.ScrubFindings != 0 {
+		t.Fatalf("a read failure counted as a finding: %+v", m)
+	}
+}
+
+// TestScrubSkipsVanishedSegment pins the reclaimed-mid-pass clause's
+// read side (REQ-wal-scrub: judged by neither side): a target whose
+// file is gone by the time the pass reads it — reclamation renamed
+// it away — is skipped silently: no finding, no error, no latch.
+func TestScrubSkipsVanishedSegment(t *testing.T) {
+	dir := testStoreDir(t)
+	ffs := newFaultFS()
+	w, err := Open(dir, Options{SegmentSize: 4096, FS: ffs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	payload := make([]byte, 512)
+	for i := uint64(1); i <= 24; i++ {
+		if err := w.Append(7, []Entry{{Index: i, Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sealed := sealedSegPaths(t, dir)
+	ffs.arm("openread", func(name string) error {
+		if name == sealed[0] {
+			return fmt.Errorf("%w: reclaimed under the pass", iofs.ErrNotExist)
+		}
+		return nil
+	})
+	rep, err := w.Scrub()
+	if err != nil {
+		t.Fatalf("scrub with vanished segment: %v", err)
+	}
+	if len(rep.Findings) != 0 || len(rep.Errors) != 0 {
+		t.Fatalf("report: %+v, want the vanished segment judged by neither side", rep)
+	}
+	if rep.Segments != len(sealed)-1 {
+		t.Fatalf("segments verified: %d, want %d (the vanished one skipped)", rep.Segments, len(sealed)-1)
+	}
+	if w.Poisoned() {
+		t.Fatal("a vanished segment latched the store")
+	}
+}
+
+// TestScrubRefutationOnSegmentReclaimedBeforeVerdict pins the
+// clause's verdict side: a refutation whose segment leaves service
+// before the verdict runs (reclamation won the race — the shape a
+// recycled file's fresh seq makes ordinary) is moot: no finding, no
+// latch, and deletable is never consulted against a retired meta.
+func TestScrubRefutationOnSegmentReclaimedBeforeVerdict(t *testing.T) {
+	w, dir := scrubStore(t, Options{})
+	sealed := sealedSegPaths(t, dir)
+	flipRecordByte(t, sealed[0])
+	w.scrubVerdictGate = func(path string) {
+		if path != sealed[0] {
+			return
+		}
+		// The stream dies in the gate: the tombstone lands and
+		// reclamation retires every sealed segment before the
+		// verdict re-checks the list.
+		if err := w.Remove(7); err != nil {
+			t.Errorf("gate remove: %v", err)
+		}
+	}
+	rep, err := w.Scrub()
+	if err != nil {
+		t.Fatalf("scrub racing reclamation: %v (report %+v)", err, rep)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("findings: %+v, want the retired segment's refutation judged moot", rep.Findings)
+	}
+	if w.Poisoned() {
+		t.Fatal("a retired segment's refutation latched the store")
+	}
+	if m := w.Metrics(); m.ScrubFindings != 0 {
+		t.Fatalf("a moot refutation counted as a finding: %+v", m)
+	}
+}
+
+// TestScrubVerdictProperty is the scrub verdict's property driver
+// (REQ-wal-scrub-verdict, for-all form): across generated worlds —
+// rot position within the sealed corpus, the refuted segment's
+// liveness (live entries, tombstone-dead awaiting a blocked
+// reclaim, or clean), and the error class (verified refutation vs
+// injected read failure) — the pass's verdict always matches the
+// spec's table: latch iff a VERIFIED refutation hits a segment
+// still backing served state; dead refutations report without
+// latching; read failures report as errors, never findings, never
+// latching; clean worlds verify everything and touch nothing.
+func TestScrubVerdictProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		dir := t.TempDir()
+		ffs := newFaultFS()
+		w, err := Open(dir, Options{SegmentSize: 4096, FS: ffs})
+		if err != nil {
+			rt.Fatal(err)
+		}
+		defer w.Close()
+		payload := make([]byte, 512)
+		n := rapid.IntRange(12, 40).Draw(rt, "appends")
+		for i := 1; i <= n; i++ {
+			if err := w.Append(7, []Entry{{Index: uint64(i), Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+				rt.Fatal(err)
+			}
+		}
+		// A second stream so a dead-7 world still serves something.
+		if err := w.Append(9, []Entry{{Index: 1, Epoch: 1, Payload: []byte("live")}}, nil, Durable); err != nil {
+			rt.Fatal(err)
+		}
+		des, _ := os.ReadDir(dir)
+		var segs []string
+		for _, de := range des {
+			if strings.HasSuffix(de.Name(), ".seg") {
+				segs = append(segs, filepath.Join(dir, de.Name()))
+			}
+		}
+		sort.Strings(segs)
+		sealed := segs[:len(segs)-1]
+		if len(sealed) == 0 {
+			rt.Skip("no sealed segment this draw")
+		}
+
+		world := rapid.SampledFrom([]string{"clean", "rot-live", "rot-dead", "read-fail"}).Draw(rt, "world")
+		target := rapid.SampledFrom(sealed).Draw(rt, "target")
+		switch world {
+		case "rot-live", "rot-dead":
+			if world == "rot-dead" {
+				// Stream 7 dies with reclamation blocked: the rotted
+				// segment stays on disk, tombstone-dead.
+				ffs.arm("rename", func(name string) error {
+					if strings.HasSuffix(name, ".pool") {
+						return fmt.Errorf("injected: no pool rename")
+					}
+					return nil
+				})
+				if err := w.Remove(7); err != nil && !strings.Contains(err.Error(), "injected") {
+					rt.Fatal(err)
+				}
+			}
+			// Rot at a generated record-area position: any byte flip
+			// below the seal point refutes the chain at or before it.
+			f, err := os.OpenFile(target, os.O_RDWR, 0)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			hdr := make([]byte, 8)
+			if _, err := f.ReadAt(hdr, sealOff); err != nil {
+				f.Close()
+				rt.Fatal(err)
+			}
+			sealPt := int64(binary.LittleEndian.Uint64(hdr))
+			off := rapid.Int64Range(int64(headerLen), sealPt-1).Draw(rt, "rotoff")
+			b := make([]byte, 1)
+			if _, err := f.ReadAt(b, off); err != nil {
+				f.Close()
+				rt.Fatal(err)
+			}
+			flip := byte(rapid.IntRange(1, 255).Draw(rt, "flip"))
+			b[0] ^= flip
+			if _, err := f.WriteAt(b, off); err != nil {
+				f.Close()
+				rt.Fatal(err)
+			}
+			f.Close()
+		case "read-fail":
+			ffs.arm("openread", func(name string) error {
+				if name == target {
+					return fmt.Errorf("injected: unreadable")
+				}
+				return nil
+			})
+		}
+
+		rep, serr := w.Scrub()
+		switch world {
+		case "clean":
+			if serr != nil || len(rep.Findings) != 0 || len(rep.Errors) != 0 || w.Poisoned() {
+				rt.Fatalf("clean world: rep=%+v err=%v poisoned=%v", rep, serr, w.Poisoned())
+			}
+			if rep.Segments != len(sealed) {
+				rt.Fatalf("clean world verified %d of %d", rep.Segments, len(sealed))
+			}
+		case "rot-live":
+			// A flip may leave the chain verifying (a payload byte
+			// flip always refutes, but header-area or dead-record
+			// bytes can be absorbed only if the digest still matches
+			// — with XXH3 over the payload a flip below the seal
+			// always refutes SOME frame). The verdict: latched with
+			// the finding.
+			if serr == nil || !w.Poisoned() || len(rep.Findings) != 1 || rep.Findings[0].Dead {
+				rt.Fatalf("live rot: rep=%+v err=%v poisoned=%v", rep, serr, w.Poisoned())
+			}
+		case "rot-dead":
+			if serr != nil || w.Poisoned() {
+				rt.Fatalf("dead rot latched or errored: rep=%+v err=%v", rep, serr)
+			}
+			if len(rep.Findings) != 1 || !rep.Findings[0].Dead {
+				rt.Fatalf("dead rot findings: %+v", rep.Findings)
+			}
+		case "read-fail":
+			if serr != nil || w.Poisoned() || len(rep.Findings) != 0 {
+				rt.Fatalf("read failure judged: rep=%+v err=%v poisoned=%v", rep, serr, w.Poisoned())
+			}
+			if len(rep.Errors) != 1 {
+				rt.Fatalf("read failure errors: %+v", rep.Errors)
+			}
+		}
+	})
+}

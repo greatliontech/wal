@@ -1,0 +1,77 @@
+# proto-file: proto/stipulator/v1/policy.proto
+# proto-message: stipulator.v1.TestPolicy
+
+invocations {
+  name: "dst-race"
+  timeout {
+    seconds: 3600
+  }
+  go {
+    packages: "./..."
+    tags: "dst"
+    race: true
+    args: "-test.timeout=30m"
+    # "/" is opened by the WAL's parent-directory fsync durability walk
+    # (segment.go) as a write-side barrier that reads no listing;
+    # "/wal" is the deterministic-simulation virtual filesystem root
+    # inside the godst bubble whose bytes derive solely from the seed.
+    excluded_paths: "/"
+    excluded_paths: "/wal"
+    # Reviewed dynamic-state vouches: xxh3's fixed secret constants,
+    # x/sys/unix's Mmap/Munmap/Mremap mapping registry (unreferenced across
+    # wal), and rapid's init-populated generator/lookup singletons and
+    # pure deterministic memo caches.
+    dynamic_state_vouches {
+      package: "github.com/zeebo/xxh3"
+      variable: "key"
+    }
+    dynamic_state_vouches {
+      package: "golang.org/x/sys/unix"
+      variable: "mapper"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "charClassGens"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "compiledRegexps"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "expandedTables"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "regexpNames"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "visTmpl"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "anyRuneGen"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "anyRuneGenNoNL"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "defaultRunes"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "defaultTables"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "visBitSetColor"
+    }
+    dynamic_state_vouches {
+      package: "pgregory.net/rapid"
+      variable: "visBitUnsetColor"
+    }
+  }
+}

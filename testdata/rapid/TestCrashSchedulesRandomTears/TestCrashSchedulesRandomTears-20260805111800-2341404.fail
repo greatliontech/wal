@@ -1,0 +1,15 @@
+# 2026/08/05 11:18:00.281581 [TestCrashSchedulesRandomTears] [rapid] draw crashpoint: 110
+# 2026/08/05 11:18:00.281603 [TestCrashSchedulesRandomTears] [rapid] draw pendprefix: 0
+# 2026/08/05 11:18:00.281609 [TestCrashSchedulesRandomTears] [rapid] draw tear0: 0
+# 2026/08/05 11:18:00.281925 [TestCrashSchedulesRandomTears] crash op 110: recovered state diverges from acked: s1 bounds (1,6) want (5,6)
+# 
+v0.4.8#7680847091718352243
+0x0
+0x10078b7dde0000
+0x6d
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0

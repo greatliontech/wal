@@ -1,0 +1,900 @@
+package wal
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"math"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	"github.com/zeebo/xxh3"
+)
+
+// index is the store's read-side state: entries live in the segments and
+// are read back on demand; memory holds only (a) provider ranges — the
+// authoritative map from index ranges to the record runs that provide
+// them — with sparse offset samples, and (b) the byte-bounded cache of
+// recently appended entries. Memory is bounded metadata: O(ranges +
+// samples + cache budget + per-stream scalars) — ranges grow with segment
+// and rewind counts, samples with retained bytes / sampleEvery.
+//
+// The fold problem a cold read must solve: a record containing index i is
+// not necessarily authoritative — a later rewind record may supersede it.
+// Resolving that at read time would mean scanning forward indefinitely, so
+// the fold is resolved at WRITE time instead: every append cuts the ranges
+// it supersedes, and a rewind always starts a NEW range even within the
+// same segment — so the records inside one range carry strictly ascending,
+// non-overlapping index runs, and a scan from the nearest sample meets
+// exactly one record containing i. Samples carry the digest-chain seed and
+// per-segment record ordinal at their offset, so a cold read verifies the
+// chain (and AEAD AAD when encrypted) from the sample forward without
+// replaying the segment from its epoch.
+//
+// Read/write concurrency (REQ-wal-concurrency, REQ-wal-reads): same-stream
+// writes are caller-serialized, while reads are fully concurrent with all
+// operations on the same stream and on other streams:
+//   - index.mu coordinates atomic transitions across streamIdx, entryCache,
+//     cells, and stream seals (lock order: index.mu -> {entryCache.mu,
+//     cells.mu, segReadPins.mu}).
+//   - Each stream carries a store-wide monotone generation (streamIdx.gen)
+//     advanced on creation, rewind, Install, and Remove so multi-step
+//     hybrid cold+cached reads detect concurrent log replacement and retry
+//     against a fresh consistent snapshot rather than splicing entries
+//     across a rewind or recreation boundary.
+//   - Cold reads plan their provider spans and pin every referenced segment
+//     (segReadPins.tryAcquire) before releasing index.mu.RLock(); prefix
+//     reclamation (removeDeletable) fences and drains pinned cold readers
+//     before renaming or deleting any .seg file.
+
+// streamIdx is one stream's whole index state: a single map lookup
+// per operation where the one-map-per-field shape cost six to eight.
+type streamIdx struct {
+	prov       []provRange
+	gen        uint64 // monotone stream generation (creation, rewind, install)
+	floor      uint64 // the epoch-carrying floor index
+	floorEpoch uint64
+	last       uint64
+	lastEpoch  uint64 // epoch at last — consumers probe it constantly; without the scalar every post-restart probe is a cold scan
+	metaIdx    uint64 // index of the floor metadata below — the fold's order-independence key
+	metaEpoch  uint64 // that record's own epoch (refresh re-emits the original triple, not current bounds)
+	meta       []byte // newest floor metadata — the recovery summary at the floor, carried by every floor-raising record (floor and install alike); copied, never borrowed
+	metaSet    bool   // meta presence: an EMPTY summary is present, not absent
+}
+
+type coldScratch struct {
+	buf  []byte
+	ents []Entry
+}
+
+type coldSpan struct {
+	seg    int
+	sample provSample
+	lo, hi uint64 // [lo, hi)
+}
+
+type index struct {
+	mu      sync.RWMutex
+	nextGen uint64
+	streams map[uint64]*streamIdx
+	sealed  map[uint64]struct{}
+
+	dir       string
+	fs        FS
+	seg       *segments
+	cl        *cells
+	cipher    *xaesCipher
+	cache     *entryCache
+	coldScans atomic.Int64
+	// coldBufs amortizes cold-read scan buffers and entry parse slices:
+	// the index's own state, its lifetime the store's.
+	coldBufs sync.Pool
+}
+
+// stream returns the stream's state, creating it (mu held for write).
+// Membership invariant: every creation path sets last before release,
+// so presence in the map means a live bounds triple.
+func (ix *index) stream(stream uint64) (st *streamIdx, existed bool) {
+	st, existed = ix.streams[stream]
+	if !existed {
+		ix.nextGen++
+		st = &streamIdx{gen: ix.nextGen}
+		ix.streams[stream] = st
+	}
+	return st, existed
+}
+
+// sampleEvery bounds a cold read's scan span: a new offset sample is taken
+// once the current one is this many bytes behind.
+const sampleEvery = 32 << 10
+
+type provSample struct {
+	idx    uint64 // first entry index of the record at off
+	off    int64  // record offset in the segment file
+	seed   uint64 // digest-chain value seeding the record at off
+	recSeq uint64 // 0-based record ordinal within seg at off
+}
+
+type provRange struct {
+	seg     int
+	lo, hi  uint64 // inclusive index range this range provides
+	samples []provSample
+}
+
+// recLoc names a just-written record's location (segment, offset, chain
+// seed, and 0-based segment record ordinal) — what noteAppend needs to
+// index it.
+type recLoc struct {
+	seg    int
+	off    int64
+	seed   uint64
+	recSeq uint64
+}
+
+func newIndex(dir string, cacheBytes int64, fs FS) *index {
+	ix := &index{
+		streams: map[uint64]*streamIdx{},
+		sealed:  map[uint64]struct{}{},
+		dir:     filepath.Clean(dir),
+		fs:      fs,
+		cache:   newEntryCache(cacheBytes),
+	}
+	ix.coldBufs.New = func() any {
+		// Sized for a catch-up batch plus the worst-case
+		// sample-to-target lead-in, so the common scans never grow.
+		return &coldScratch{
+			buf:  make([]byte, 0, sampleEvery+(512<<10)),
+			ents: make([]Entry, 0, 64),
+		}
+	}
+	return ix
+}
+
+func segFilePath(dir string, seq int) string {
+	var tmp [20]byte // "%016d.seg" = 20 bytes
+	u := uint64(seq)
+	for i := 15; i >= 0; i-- {
+		tmp[i] = byte('0' + u%10)
+		u /= 10
+	}
+	copy(tmp[16:], ".seg")
+	if dir == "" || dir == "." {
+		return string(tmp[:])
+	}
+	if dir[len(dir)-1] == '/' {
+		return dir + string(tmp[:])
+	}
+	out := make([]byte, len(dir)+1+len(tmp))
+	copy(out, dir)
+	out[len(dir)] = '/'
+	copy(out[len(dir)+1:], tmp[:])
+	return string(out)
+}
+
+func (ix *index) foldAppendLocked(stream uint64, ents []Entry, loc recLoc) (had bool, cut bool, prevLast uint64) {
+	lo := ents[0].Index
+	hi := ents[len(ents)-1].Index
+	st, existed := ix.stream(stream)
+	had = existed
+	prevLast = st.last
+	rs := st.prov
+	for n := len(rs); n > 0; n = len(rs) {
+		r := &rs[n-1]
+		if r.lo >= lo {
+			rs = rs[:n-1]
+			cut = true
+			continue
+		}
+		if r.hi >= lo {
+			r.hi = lo - 1
+			cut = true
+		}
+		break
+	}
+	if had && lo <= prevLast {
+		cut = true
+	}
+	if cut && had {
+		ix.nextGen++
+		st.gen = ix.nextGen
+	}
+	if n := len(rs); !cut && n > 0 && rs[n-1].seg == loc.seg && rs[n-1].hi == lo-1 {
+		r := &rs[n-1]
+		if loc.off-r.samples[len(r.samples)-1].off >= sampleEvery {
+			r.samples = append(r.samples, provSample{idx: lo, off: loc.off, seed: loc.seed, recSeq: loc.recSeq})
+		}
+		r.hi = hi
+	} else {
+		// A rewind (cut) never extends the prior range: within one range
+		// every index must resolve to a unique record, or the sample-
+		// forward scan could return a superseded entry.
+		rs = append(rs, provRange{
+			seg: loc.seg, lo: lo, hi: hi,
+			samples: []provSample{{idx: lo, off: loc.off, seed: loc.seed, recSeq: loc.recSeq}},
+		})
+	}
+	st.prov = rs
+	st.last = hi
+	st.lastEpoch = ents[len(ents)-1].Epoch
+	return had, cut, prevLast
+}
+
+// commitAppend atomically publishes a persisted append record's entries and
+// optional state cell into the index, entry cache, and cell registry under
+// ix.mu so concurrent readers never observe entries without their cell, a
+// cell without its entries, or displaced pre-rewind cache slots.
+//
+// A gap (lo > last+1) is TOLERATED here during replay, deliberately: replay
+// order is not final state — a floor record in a LATER segment can
+// legitimize the reclamation that removed the missing entries, so the §5.3
+// contradiction cannot be judged per record. The judgment is validate(),
+// run once after the whole replay; the live path is guarded by checkAppend
+// before the record is ever written.
+func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cell, rev uint64, cacheFill bool) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if len(ents) > 0 {
+		lo := ents[0].Index
+		had, cut, prevLast := ix.foldAppendLocked(stream, ents, loc)
+		if cut && had && prevLast >= lo {
+			ix.cache.dropRange(stream, lo, prevLast)
+		}
+		if cacheFill {
+			putEnts := ents
+			if st := ix.streams[stream]; st != nil && st.floor >= lo {
+				// Floor-straddling or wholly-compacted replay record: never
+				// admit already-compacted entries [lo..floor] into entryCache.
+				if st.floor >= ents[len(ents)-1].Index {
+					putEnts = nil
+				} else {
+					putEnts = ents[st.floor-lo+1:]
+				}
+			}
+			if len(putEnts) > 0 {
+				ix.cache.put(stream, putEnts)
+			}
+		}
+	}
+	if cell != nil && ix.cl != nil {
+		ix.cl.publish(stream, *cell, rev)
+	}
+}
+
+func (ix *index) noteAppend(stream uint64, ents []Entry, loc recLoc, cacheFill bool) {
+	ix.commitAppend(stream, ents, loc, nil, 0, cacheFill)
+}
+
+// noteAppendSkipCache folds an oversized replay append record into the
+// provider index while clearing any prior resident cache window for stream,
+// preserving the contiguous-suffix cache invariant without allocating
+// detached multi-MB payloads during Open().
+func (ix *index) noteAppendSkipCache(stream uint64, ents []Entry, loc recLoc) {
+	if len(ents) == 0 {
+		return
+	}
+	ix.mu.Lock()
+	ix.foldAppendLocked(stream, ents, loc)
+	ix.cache.clearWindow(stream)
+	ix.mu.Unlock()
+}
+
+// validate is the post-replay §5.3 contradiction judgment
+// (docs/specs/wal.md): after every segment has folded, each stream's
+// live window [floor+1, last] must be contiguously provided. A hole
+// means a segment lost records out from under live entries — chain-
+// stopped bytes in a recycled file whose loss a later floor never
+// legitimized — and the open refuses. Wholly-below-floor residue ranges
+// (a post-floor straddling rewind strands them) are skipped: reads never
+// dereference below the floor.
+func (ix *index) validate() error {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	for stream, st := range ix.streams {
+		last, floor := st.last, st.floor
+		if last < floor {
+			return fmt.Errorf("wal: stream %d last index %d regressed below floor %d", stream, last, floor)
+		}
+		if last == floor {
+			continue // the floor is the whole live window
+		}
+		next := floor + 1
+		for _, r := range st.prov {
+			if r.hi <= floor {
+				continue // stranded below-floor residue
+			}
+			if r.lo > next {
+				return fmt.Errorf("wal: stream %d has no provider for [%d, %d) — a segment lost records out from under live entries", stream, next, r.lo)
+			}
+			if r.hi+1 > next {
+				next = r.hi + 1
+			}
+		}
+		if next <= last {
+			return fmt.Errorf("wal: stream %d has no provider for [%d, %d] — a segment lost records out from under live entries", stream, next, last)
+		}
+	}
+	return nil
+}
+
+// noteFloor applies a floor-raising record: ranges wholly below it are
+// pruned; a straddling range is kept and gated by the floor at read time.
+// The record's metadata folds by its own monotone index (copied: record
+// payloads are borrowed), so a re-emitted or stale-ordered record can
+// never displace a newer summary, whatever file order replay meets.
+func (ix *index) noteFloor(stream, idx, epoch uint64, meta []byte) {
+	ix.noteFloorKind(stream, idx, epoch, meta, false)
+}
+
+func (ix *index) noteInstall(stream, idx, epoch uint64, meta []byte) {
+	ix.noteFloorKind(stream, idx, epoch, meta, true)
+}
+
+func (ix *index) noteFloorKind(stream, idx, epoch uint64, meta []byte, isInstall bool) {
+	ix.mu.Lock()
+	st, existed := ix.stream(stream)
+	prevFloor := st.floor
+	if idx > prevFloor {
+		st.floor = idx
+		st.floorEpoch = epoch
+	}
+	if idx >= st.metaIdx {
+		st.metaIdx = idx
+		st.metaEpoch = epoch
+		st.meta = append([]byte(nil), meta...)
+		st.metaSet = true
+	}
+	if !existed || st.last < idx {
+		// Floor beyond the last known entry (install past last, or replay
+		// of a floor record whose entries' segments are gone): the floor
+		// IS the last.
+		st.last = idx
+		st.lastEpoch = epoch
+		if existed {
+			ix.nextGen++
+			st.gen = ix.nextGen
+		}
+	} else if isInstall && existed {
+		ix.nextGen++
+		st.gen = ix.nextGen
+	}
+	rs := st.prov
+	n := 0
+	for n < len(rs) && rs[n].hi <= st.floor {
+		n++
+	}
+	if n > 0 {
+		st.prov = append([]provRange(nil), rs[n:]...)
+	}
+	floor := st.floor
+	if floor > prevFloor {
+		ix.cache.dropRange(stream, 0, floor)
+	}
+	ix.mu.Unlock()
+}
+
+// floorMeta serves the newest floor metadata as one atomic triple
+// (the refresh re-emits exactly this — never a torn pairing of a new
+// floor with old metadata). The meta is a copy.
+func (ix *index) floorMeta(stream uint64) (idx, epoch uint64, meta []byte, ok bool) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	st, ok := ix.streams[stream]
+	if !ok || !st.metaSet {
+		return 0, 0, nil, false
+	}
+	return st.metaIdx, st.metaEpoch, append([]byte(nil), st.meta...), true
+}
+
+func (ix *index) cellOf(stream uint64) (Cell, bool) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	if ix.cl == nil {
+		return Cell{}, false
+	}
+	return ix.cl.get(stream)
+}
+
+func (ix *index) noteSeal(stream uint64) {
+	ix.mu.Lock()
+	ix.sealed[stream] = struct{}{}
+	ix.mu.Unlock()
+}
+
+func (ix *index) isSealed(stream uint64) bool {
+	ix.mu.RLock()
+	_, ok := ix.sealed[stream]
+	ix.mu.RUnlock()
+	return ok
+}
+
+func (ix *index) removeStream(stream uint64) {
+	ix.mu.Lock()
+	delete(ix.streams, stream)
+	delete(ix.sealed, stream)
+	ix.nextGen++
+	ix.cache.drop(stream)
+	if ix.cl != nil {
+		ix.cl.remove(stream)
+	}
+	ix.mu.Unlock()
+}
+
+func (ix *index) bounds(stream uint64) (floor, floorEpoch, last uint64) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	if st, ok := ix.streams[stream]; ok {
+		return st.floor, st.floorEpoch, st.last
+	}
+	return 0, 0, 0
+}
+
+func (ix *index) firstIndex(stream uint64) uint64 {
+	floor, _, _ := ix.bounds(stream)
+	return floor + 1
+}
+
+func (ix *index) lastIndex(stream uint64) uint64 {
+	_, _, last := ix.bounds(stream)
+	return last
+}
+
+// checkAppend rejects an append outside the store contract: non-contiguous
+// or out-of-domain ([1, math.MaxUint64)) entries, entries falling wholly at
+// or below the floor, or opening a gap above last (docs/specs/wal.md §2).
+func (ix *index) checkAppend(stream uint64, ents []Entry) error {
+	if len(ents) == 0 {
+		return nil
+	}
+	if ents[0].Index == 0 {
+		return fmt.Errorf("wal: append entry index must be nonzero")
+	}
+	for k := 1; k < len(ents); k++ {
+		if ents[k-1].Index == math.MaxUint64 || ents[k].Index != ents[k-1].Index+1 {
+			return fmt.Errorf("wal: non-contiguous append entries at %d -> %d", ents[k-1].Index, ents[k].Index)
+		}
+	}
+	if ents[len(ents)-1].Index == math.MaxUint64 {
+		return fmt.Errorf("wal: append entry index must be less than math.MaxUint64")
+	}
+	floor, _, last := ix.bounds(stream)
+	if ents[len(ents)-1].Index <= floor {
+		return fmt.Errorf("wal: append wholly below first index %d", floor+1)
+	}
+	if ents[0].Index-1 > last {
+		return fmt.Errorf("wal: append gap: first %d > last+1 %d", ents[0].Index, last+1)
+	}
+	return nil
+}
+
+// planAndPinColdLocked resolves provider spans for [lo, hi) from st.prov
+// and pins every referenced segment against reclamation before ix.mu is
+// released. If a segment has already been fenced for reclamation by a
+// concurrent SetFloor/Install/Remove, already-acquired pins are released
+// and pinFailSeg names the fenced segment. Caller holds ix.mu.RLock().
+func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint64, dst []coldSpan) (spans []coldSpan, pinFailSeg int, err error) {
+	spans = dst
+	var rs []provRange
+	if st != nil {
+		rs = st.prov
+	}
+	for cur := lo; cur < hi; {
+		ri := sort.Search(len(rs), func(k int) bool { return rs[k].hi >= cur })
+		if ri == len(rs) || rs[ri].lo > cur {
+			ix.releaseColdSpans(spans)
+			return nil, 0, fmt.Errorf("wal: no provider for stream %d index %d", stream, cur)
+		}
+		r := rs[ri]
+		si := sort.Search(len(r.samples), func(k int) bool { return r.samples[k].idx > cur }) - 1
+		spanHi := hi
+		if r.hi+1 < spanHi {
+			spanHi = r.hi + 1
+		}
+		if ix.seg != nil && !ix.seg.readPins.tryAcquire(r.seg) {
+			ix.releaseColdSpans(spans)
+			return nil, r.seg, nil
+		}
+		spans = append(spans, coldSpan{
+			seg:    r.seg,
+			sample: r.samples[si],
+			lo:     cur,
+			hi:     spanHi,
+		})
+		cur = spanHi
+	}
+	return spans, 0, nil
+}
+
+func (ix *index) releaseColdSpans(spans []coldSpan) {
+	if ix.seg == nil {
+		return
+	}
+	for _, sp := range spans {
+		ix.seg.readPins.release(sp.seg)
+	}
+}
+
+// epoch serves Epoch(stream, i): the floor answers with the floor
+// record's epoch; below it is compacted, above last is unavailable.
+func (ix *index) epoch(stream, i uint64) (uint64, error) {
+retry:
+	ix.mu.RLock()
+	var floor, floorEpoch, last, lastEpoch uint64
+	st, ok := ix.streams[stream]
+	if ok {
+		floor, floorEpoch, last, lastEpoch = st.floor, st.floorEpoch, st.last, st.lastEpoch
+	}
+	switch {
+	case i < floor:
+		ix.mu.RUnlock()
+		return 0, ErrCompacted
+	case i == floor:
+		ix.mu.RUnlock()
+		return floorEpoch, nil
+	case i > last:
+		ix.mu.RUnlock()
+		return 0, ErrUnavailable
+	case i == last:
+		// Consumers probe the last entry's epoch on hot paths; the scalar
+		// keeps it off the cold path even right after a restart.
+		ix.mu.RUnlock()
+		return lastEpoch, nil
+	}
+	if e, hit := ix.cache.get(stream, i); hit {
+		ix.mu.RUnlock()
+		return e.Epoch, nil
+	}
+	var spanBuf [1]coldSpan
+	spans, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, i, i+1, spanBuf[:0])
+	ix.mu.RUnlock()
+	if pinFailSeg != 0 {
+		// A concurrent SetFloor/Install/Remove updated s.streams and fenced
+		// pinFailSeg just before updating ix under ix.mu.Lock(). Yield so
+		// the writer commits its ix update and retry against authoritative
+		// ix state (handling i == floor -> floorEpoch and Remove/recreate).
+		if err := ix.seg.poisonErr(); err != nil {
+			return 0, err
+		}
+		runtime.Gosched()
+		goto retry
+	}
+	if perr != nil {
+		return 0, perr
+	}
+	defer ix.releaseColdSpans(spans)
+
+	sp := spans[0]
+	var gotEpoch uint64
+	found := false
+	_, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, i, i+1, func(r appendRec, next *uint64) (bool, error) {
+		first := r.ents[0].Index
+		for _, e := range r.ents {
+			if e.Index < *next || e.Index >= i+1 {
+				continue
+			}
+			if e.Index > *next {
+				return false, fmt.Errorf("wal: cold read gap: want %d got %d (record first %d, stream %d)", *next, e.Index, first, stream)
+			}
+			gotEpoch = e.Epoch
+			found = true
+			*next++
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, fmt.Errorf("wal: cold read missing index %d of stream %d", i, stream)
+	}
+	return gotEpoch, nil
+}
+
+// entries serves Entries(stream, lo, hi, maxBytes) as a linearizable
+// logical snapshot (REQ-wal-reads, REQ-wal-concurrency): caller-local
+// lo > hi panics; lo <= floor reports ErrCompacted; an empty stream or
+// hi > last+1 reports ErrUnavailable; maxBytes is honored with the first
+// entry always included (accounted at the entry's persisted size).
+func (ix *index) entries(stream, lo, hi uint64, maxBytes int64) ([]Entry, error) {
+	if lo > hi {
+		panic(fmt.Sprintf("wal: entries' lo(%d) > hi(%d)", lo, hi))
+	}
+	var (
+		out     []Entry
+		spanBuf [4]coldSpan
+	)
+retry:
+	ix.mu.RLock()
+	var floor, last, snapGen uint64
+	st, ok := ix.streams[stream]
+	if ok {
+		floor, last, snapGen = st.floor, st.last, st.gen
+	}
+	if lo <= floor {
+		ix.mu.RUnlock()
+		return nil, ErrCompacted
+	}
+	if last == floor || hi-1 > last {
+		ix.mu.RUnlock()
+		return nil, ErrUnavailable
+	}
+	if lo == hi {
+		ix.mu.RUnlock()
+		return nil, nil
+	}
+	if out == nil {
+		capHint := hi - lo
+		if maxBytes < math.MaxInt64 {
+			budgetCap := uint64(max(maxBytes/entHeaderLen, 0)) + 1
+			if budgetCap < capHint {
+				capHint = budgetCap
+			}
+		}
+		if capHint > 1024 {
+			capHint = 1024
+		}
+		out = make([]Entry, 0, capHint)
+	} else {
+		clear(out)
+		out = out[:0]
+	}
+	var size int64
+	take := func(e Entry) bool {
+		s := entStoredSize(e)
+		if len(out) != 0 && size+s > maxBytes {
+			return false
+		}
+		out = append(out, e)
+		size += s
+		return true
+	}
+	for cur := lo; cur < hi; {
+		next, stopped := ix.cache.serveRange(stream, cur, hi, take)
+		if stopped {
+			ix.mu.RUnlock()
+			return out, nil
+		}
+		cur = next
+		if cur >= hi {
+			ix.mu.RUnlock()
+			return out, nil
+		}
+		// Cold run: read forward from cur to the cached window's start
+		// (the window is a contiguous suffix), or hi.
+		runHi := hi
+		if wlo, _, cok := ix.cache.window(stream); cok && wlo > cur && wlo < hi {
+			runHi = wlo
+		}
+		spans, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, cur, runHi, spanBuf[:0])
+		ix.mu.RUnlock()
+		if pinFailSeg != 0 {
+			if err := ix.seg.poisonErr(); err != nil {
+				return nil, err
+			}
+			runtime.Gosched()
+			goto retry
+		}
+		if perr != nil {
+			return nil, perr
+		}
+		completed, rerr := ix.readColdSpans(stream, spans, maxBytes, &size, &out)
+		ix.releaseColdSpans(spans)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if !completed {
+			return out, nil // maxBytes stopped the collection
+		}
+		cur = runHi
+		if cur >= hi {
+			return out, nil
+		}
+		// Re-acquire ix.mu.RLock() before continuing across the cold-to-hot
+		// boundary: if a concurrent rewind, Install, or Remove changed the
+		// stream's generation, restart on the new consistent snapshot.
+		ix.mu.RLock()
+		st, ok = ix.streams[stream]
+		if !ok || st.gen != snapGen {
+			ix.mu.RUnlock()
+			goto retry
+		}
+		if st.floor >= cur {
+			ix.mu.RUnlock()
+			return nil, ErrCompacted
+		}
+	}
+	ix.mu.RUnlock()
+	return out, nil
+}
+
+// readColdSpans reads pinned cold provider spans directly into *out,
+// detaching all accepted payloads of each record into a single contiguous
+// slab allocation. Returns false when maxBytes stopped collection early.
+func (ix *index) readColdSpans(stream uint64, spans []coldSpan, maxBytes int64, size *int64, out *[]Entry) (bool, error) {
+	for _, sp := range spans {
+		spanHi := sp.hi
+		completed, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, sp.lo, spanHi, func(r appendRec, next *uint64) (bool, error) {
+			first := r.ents[0].Index
+			recStart := len(*out)
+			slabBytes := 0
+			stopped := false
+			for _, e := range r.ents {
+				idx := e.Index
+				if idx < *next || idx >= spanHi {
+					continue
+				}
+				if idx > *next {
+					return false, fmt.Errorf("wal: cold read gap: want %d got %d (record first %d, stream %d)", *next, idx, first, stream)
+				}
+				s := entStoredSize(e)
+				if len(*out) != 0 && *size+s > maxBytes {
+					stopped = true
+					break
+				}
+				slabBytes += len(e.Payload)
+				*out = append(*out, e)
+				*size += s
+				*next++
+			}
+			accepted := (*out)[recStart:]
+			if slabBytes > 0 {
+				slab := make([]byte, slabBytes)
+				pos := 0
+				for k := range accepted {
+					if n := len(accepted[k].Payload); n > 0 {
+						copy(slab[pos:pos+n], accepted[k].Payload)
+						accepted[k].Payload = slab[pos : pos+n : pos+n]
+						pos += n
+					} else {
+						accepted[k].Payload = nil
+					}
+				}
+			} else {
+				for k := range accepted {
+					accepted[k].Payload = nil
+				}
+			}
+			return !stopped, nil
+		})
+		if err != nil {
+			return false, err
+		}
+		if !completed {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// scanRangeRecords walks one segment from a sample, chain-verifying (and AEAD
+// authenticating when encrypted) each record, and invokes visitRec on target
+// append records for stream until [lo, spanHi) is satisfied or visitRec returns
+// keepGoing == false.
+func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, lo, spanHi uint64, visitRec func(r appendRec, next *uint64) (bool, error)) (bool, error) {
+	ix.coldScans.Add(1)
+	path := segFilePath(ix.dir, seg)
+	f, err := ix.fs.OpenRead(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	sc := ix.coldBufs.Get().(*coldScratch)
+	defer ix.coldBufs.Put(sc)
+	buf := sc.buf[:0]
+	defer func() {
+		if cap(buf) <= maxRetainedScanBuf {
+			sc.buf = buf[:0]
+		} else {
+			sc.buf = nil
+		}
+	}()
+	bufBase := sample.off // file offset of buf[0]
+
+	// Read steps start at 64 KiB (the common short span avoids over-read)
+	// and double up to replayChunk (4 MiB) only as actual file bytes arrive,
+	// so a rotted untrusted u32 plen hits EOF without sizing an allocation.
+	fill := func(need int) error {
+		step := 64 << 10
+		for len(buf) < need {
+			want := need - len(buf)
+			if want < 64<<10 {
+				want = 64 << 10
+			}
+			if want > step {
+				want = step
+			}
+			if len(buf)+want > cap(buf) {
+				grow := max(cap(buf)*2, len(buf)+want)
+				grow = min(grow, max(need+(64<<10), len(buf)+want))
+				nb := make([]byte, len(buf), grow)
+				copy(nb, buf)
+				buf = nb
+			}
+			n, err := f.ReadAt(buf[len(buf):len(buf)+want], bufBase+int64(len(buf)))
+			buf = buf[:len(buf)+n]
+			if len(buf) >= need {
+				return nil
+			}
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if n == 0 {
+				return fmt.Errorf("wal: cold read past end of segment %d", seg)
+			}
+			if step < replayChunk {
+				step *= 2
+			}
+		}
+		return nil
+	}
+
+	seed := sample.seed
+	recSeq := sample.recSeq
+	off := 0
+	next := lo
+	for next < spanHi {
+		if err := fill(off + recHdrLen); err != nil {
+			return false, err
+		}
+		rawPlen := uint64(binary.LittleEndian.Uint32(buf[off:]))
+		if rawPlen == 0 {
+			return false, fmt.Errorf("wal: cold read hit end-of-log before index %d of stream %d", next, stream)
+		}
+		if rawPlen > uint64(math.MaxInt-recHdrLen-off) {
+			return false, fmt.Errorf("wal: cold read past end of segment %d", seg)
+		}
+		plen := int(rawPlen)
+		d := binary.LittleEndian.Uint64(buf[off+4:])
+		if err := fill(off + recHdrLen + plen); err != nil {
+			return false, err
+		}
+		recFileOff := bufBase + int64(off)
+		payload := buf[off+recHdrLen : off+recHdrLen+plen]
+		if xxh3.HashSeed(payload, seed) != d {
+			return false, fmt.Errorf("wal: cold read chain break in segment %d at offset %d", seg, recFileOff)
+		}
+		if ix.cipher != nil {
+			plain, aerr := ix.cipher.openRecord(payload[:0], payload, uint64(seg), recSeq)
+			if aerr != nil {
+				return false, fmt.Errorf("wal: cold read authentication failed in segment %d at offset %d: %w", seg, recFileOff, aerr)
+			}
+			payload = plain
+		}
+		seed = d
+		recSeq++
+		off += recHdrLen + plen
+
+		// Skip-scan: chain-verified records that can't contain the next
+		// wanted index are stepped over without building their entries.
+		// A record BEYOND the target (next < pfirst) is not skipped — it
+		// falls through to the parse path's gap error.
+		if ps, pfirst, pcount, ok := peekAppend(payload); ok &&
+			(ps != stream || next >= pfirst+uint64(pcount)) {
+			continue
+		}
+		keepGoing := true
+		var perr error
+		sc.ents, perr = parsePayloadInto(payload, sc.ents,
+			func(r appendRec) error {
+				if r.stream != stream || len(r.ents) == 0 {
+					return nil
+				}
+				var verr error
+				keepGoing, verr = visitRec(r, &next)
+				return verr
+			},
+			nil, nil, nil, nil,
+		)
+		if perr != nil {
+			return false, perr
+		}
+		if !keepGoing {
+			return false, nil
+		}
+	}
+	return true, nil
+}

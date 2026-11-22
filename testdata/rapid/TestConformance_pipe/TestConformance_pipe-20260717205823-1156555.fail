@@ -1,0 +1,1049 @@
+# 2026/07/17 20:58:23.117245 [TestConformance/pipe] [rapid] draw ops: 29
+# 2026/07/17 20:58:23.117267 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117273 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.117279 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.117281 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.117284 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.117286 [TestConformance/pipe] [rapid] draw withcell: true
+# 2026/07/17 20:58:23.117288 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.117289 [TestConformance/pipe] [rapid] draw commit: 0x0
+# 2026/07/17 20:58:23.117328 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.117330 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.117331 [TestConformance/pipe] [rapid] draw pcap: true
+# 2026/07/17 20:58:23.117334 [TestConformance/pipe] [rapid] draw pmax: 0
+# 2026/07/17 20:58:23.117338 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117339 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.117340 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.117341 [TestConformance/pipe] [rapid] draw cnt: 2
+# 2026/07/17 20:58:23.117342 [TestConformance/pipe] [rapid] draw dlen: 15
+# 2026/07/17 20:58:23.117355 [TestConformance/pipe] [rapid] draw data: []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}
+# 2026/07/17 20:58:23.117359 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.117360 [TestConformance/pipe] [rapid] draw withcell: true
+# 2026/07/17 20:58:23.117361 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.117362 [TestConformance/pipe] [rapid] draw commit: 0x0
+# 2026/07/17 20:58:23.117379 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.117381 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.117381 [TestConformance/pipe] [rapid] draw pcap: true
+# 2026/07/17 20:58:23.117383 [TestConformance/pipe] [rapid] draw pmax: 0
+# 2026/07/17 20:58:23.117384 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117385 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.117387 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.117388 [TestConformance/pipe] [rapid] draw cnt: 3
+# 2026/07/17 20:58:23.117389 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.117390 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.117391 [TestConformance/pipe] [rapid] draw dlen: 1
+# 2026/07/17 20:58:23.117394 [TestConformance/pipe] [rapid] draw data: []byte{0x0}
+# 2026/07/17 20:58:23.117394 [TestConformance/pipe] [rapid] draw withcell: true
+# 2026/07/17 20:58:23.117395 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.117401 [TestConformance/pipe] [rapid] draw commit: 0x0
+# 2026/07/17 20:58:23.117411 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.117412 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.117413 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.117414 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117415 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.117417 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.117418 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.117419 [TestConformance/pipe] [rapid] draw dlen: 10
+# 2026/07/17 20:58:23.117422 [TestConformance/pipe] [rapid] draw data: []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}
+# 2026/07/17 20:58:23.117423 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.117431 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.117433 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.117433 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.117435 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117436 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.117437 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.117438 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.117439 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.117439 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.117445 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.117446 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.117447 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.117448 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117449 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.117450 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.117450 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.117454 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.117454 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.117462 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.117463 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.117464 [TestConformance/pipe] [rapid] draw pcap: true
+# 2026/07/17 20:58:23.117465 [TestConformance/pipe] [rapid] draw pmax: 0
+# 2026/07/17 20:58:23.117466 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117469 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.117470 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.117475 [TestConformance/pipe] [rapid] draw cnt: 3
+# 2026/07/17 20:58:23.117476 [TestConformance/pipe] [rapid] draw dlen: 11
+# 2026/07/17 20:58:23.117480 [TestConformance/pipe] [rapid] draw data: []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}
+# 2026/07/17 20:58:23.117482 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.117482 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.117483 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.117491 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.117492 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.117493 [TestConformance/pipe] [rapid] draw pcap: true
+# 2026/07/17 20:58:23.117494 [TestConformance/pipe] [rapid] draw pmax: 0
+# 2026/07/17 20:58:23.117495 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117496 [TestConformance/pipe] [rapid] draw op: 9
+# 2026/07/17 20:58:23.117979 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.117985 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.117986 [TestConformance/pipe] [rapid] draw pcap: true
+# 2026/07/17 20:58:23.117989 [TestConformance/pipe] [rapid] draw pmax: 0
+# 2026/07/17 20:58:23.117991 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.117994 [TestConformance/pipe] [rapid] draw op: 5
+# 2026/07/17 20:58:23.117995 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.117996 [TestConformance/pipe] [rapid] draw commit: 0x0
+# 2026/07/17 20:58:23.118864 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.118890 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.118893 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.118897 [TestConformance/pipe] [rapid] draw g: 0x2
+# 2026/07/17 20:58:23.118912 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.118914 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.118915 [TestConformance/pipe] [rapid] draw cnt: 2
+# 2026/07/17 20:58:23.118917 [TestConformance/pipe] [rapid] draw dlen: 3
+# 2026/07/17 20:58:23.118926 [TestConformance/pipe] [rapid] draw data: []byte{0x0, 0x0, 0x0}
+# 2026/07/17 20:58:23.118928 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.118929 [TestConformance/pipe] [rapid] draw withcell: true
+# 2026/07/17 20:58:23.118931 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.118937 [TestConformance/pipe] [rapid] draw commit: 0x0
+# 2026/07/17 20:58:23.118977 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.118979 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.118980 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.118981 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.118983 [TestConformance/pipe] [rapid] draw op: 5
+# 2026/07/17 20:58:23.118984 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.118985 [TestConformance/pipe] [rapid] draw commit: 0x0
+# 2026/07/17 20:58:23.119028 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.119030 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.119031 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.119032 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.119033 [TestConformance/pipe] [rapid] draw op: 7
+# 2026/07/17 20:58:23.119034 [TestConformance/pipe] [rapid] draw fidx: 0x2
+# 2026/07/17 20:58:23.119197 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.119205 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.119206 [TestConformance/pipe] [rapid] draw pcap: true
+# 2026/07/17 20:58:23.119209 [TestConformance/pipe] [rapid] draw pmax: 0
+# 2026/07/17 20:58:23.119211 [TestConformance/pipe] [rapid] draw g: 0x2
+# 2026/07/17 20:58:23.119213 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.119214 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.119221 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.119223 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.119224 [TestConformance/pipe] [rapid] draw withcell: true
+# 2026/07/17 20:58:23.119225 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.119226 [TestConformance/pipe] [rapid] draw commit: 0x0
+# 2026/07/17 20:58:23.119377 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.119384 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.119386 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.119391 [TestConformance/pipe] [rapid] draw g: 0x2
+# 2026/07/17 20:58:23.119393 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.119395 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.119396 [TestConformance/pipe] [rapid] draw cnt: 3
+# 2026/07/17 20:58:23.119398 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.119399 [TestConformance/pipe] [rapid] draw dlen: 6
+# 2026/07/17 20:58:23.119409 [TestConformance/pipe] [rapid] draw data: []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0}
+# 2026/07/17 20:58:23.119412 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.119413 [TestConformance/pipe] [rapid] draw withcell: true
+# 2026/07/17 20:58:23.119414 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.119415 [TestConformance/pipe] [rapid] draw commit: 0x0
+# 2026/07/17 20:58:23.119517 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.119519 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.119520 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.119531 [TestConformance/pipe] [rapid] draw g: 0x2
+# 2026/07/17 20:58:23.119533 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.119534 [TestConformance/pipe] [rapid] draw start: 0x1
+# 2026/07/17 20:58:23.119535 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.119536 [TestConformance/pipe] [rapid] draw dlen: 1
+# 2026/07/17 20:58:23.119538 [TestConformance/pipe] [rapid] draw data: []byte{0x0}
+# 2026/07/17 20:58:23.119539 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.119552 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.119554 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.119555 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.119556 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.119557 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.119558 [TestConformance/pipe] [rapid] draw start: 0x4
+# 2026/07/17 20:58:23.119559 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.119560 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.119561 [TestConformance/pipe] [rapid] draw withcell: true
+# 2026/07/17 20:58:23.119562 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.119562 [TestConformance/pipe] [rapid] draw commit: 0x2
+# 2026/07/17 20:58:23.119627 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.119629 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.119630 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.119632 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.119633 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.119634 [TestConformance/pipe] [rapid] draw start: 0x3
+# 2026/07/17 20:58:23.119635 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.119636 [TestConformance/pipe] [rapid] draw dlen: 1
+# 2026/07/17 20:58:23.119638 [TestConformance/pipe] [rapid] draw data: []byte{0x0}
+# 2026/07/17 20:58:23.119640 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.119658 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.119660 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.119661 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.119662 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.119665 [TestConformance/pipe] [rapid] draw op: 9
+# 2026/07/17 20:58:23.120168 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.120173 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.120175 [TestConformance/pipe] [rapid] draw pcap: true
+# 2026/07/17 20:58:23.120178 [TestConformance/pipe] [rapid] draw pmax: 0
+# 2026/07/17 20:58:23.120181 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120182 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.120184 [TestConformance/pipe] [rapid] draw start: 0x3
+# 2026/07/17 20:58:23.120185 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.120186 [TestConformance/pipe] [rapid] draw dlen: 3
+# 2026/07/17 20:58:23.120191 [TestConformance/pipe] [rapid] draw data: []byte{0x0, 0x0, 0x0}
+# 2026/07/17 20:58:23.120192 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.120295 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.120306 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.120308 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120310 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120312 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.120313 [TestConformance/pipe] [rapid] draw start: 0x3
+# 2026/07/17 20:58:23.120314 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.120316 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.120316 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.120344 [TestConformance/pipe] [rapid] draw plo: 0x3
+# 2026/07/17 20:58:23.120345 [TestConformance/pipe] [rapid] draw phi: 0x3
+# 2026/07/17 20:58:23.120346 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120347 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120349 [TestConformance/pipe] [rapid] draw op: 5
+# 2026/07/17 20:58:23.120350 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.120351 [TestConformance/pipe] [rapid] draw commit: 0x2
+# 2026/07/17 20:58:23.120361 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.120362 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.120363 [TestConformance/pipe] [rapid] draw pcap: true
+# 2026/07/17 20:58:23.120364 [TestConformance/pipe] [rapid] draw pmax: 0
+# 2026/07/17 20:58:23.120365 [TestConformance/pipe] [rapid] draw g: 0x2
+# 2026/07/17 20:58:23.120367 [TestConformance/pipe] [rapid] draw op: 10
+# 2026/07/17 20:58:23.120380 [TestConformance/pipe] [rapid] draw plo: 0x0
+# 2026/07/17 20:58:23.120381 [TestConformance/pipe] [rapid] draw phi: 0x0
+# 2026/07/17 20:58:23.120382 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120383 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120384 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.120385 [TestConformance/pipe] [rapid] draw start: 0x3
+# 2026/07/17 20:58:23.120386 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.120387 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.120388 [TestConformance/pipe] [rapid] draw withcell: true
+# 2026/07/17 20:58:23.120389 [TestConformance/pipe] [rapid] draw vote: 0x0
+# 2026/07/17 20:58:23.120390 [TestConformance/pipe] [rapid] draw commit: 0x2
+# 2026/07/17 20:58:23.120398 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.120399 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.120399 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120400 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120402 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.120403 [TestConformance/pipe] [rapid] draw start: 0x3
+# 2026/07/17 20:58:23.120404 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.120405 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.120405 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.120411 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.120412 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.120413 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120414 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120415 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.120416 [TestConformance/pipe] [rapid] draw start: 0x3
+# 2026/07/17 20:58:23.120417 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.120418 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.120418 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.120424 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.120425 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.120425 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120426 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120427 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.120428 [TestConformance/pipe] [rapid] draw start: 0x4
+# 2026/07/17 20:58:23.120429 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.120430 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.120431 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.120438 [TestConformance/pipe] [rapid] draw plo: 0x3
+# 2026/07/17 20:58:23.120438 [TestConformance/pipe] [rapid] draw phi: 0x3
+# 2026/07/17 20:58:23.120439 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120440 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120441 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.120442 [TestConformance/pipe] [rapid] draw start: 0x3
+# 2026/07/17 20:58:23.120443 [TestConformance/pipe] [rapid] draw cnt: 2
+# 2026/07/17 20:58:23.120444 [TestConformance/pipe] [rapid] draw dlen: 7
+# 2026/07/17 20:58:23.120449 [TestConformance/pipe] [rapid] draw data: []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}
+# 2026/07/17 20:58:23.120451 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.120451 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.120458 [TestConformance/pipe] [rapid] draw plo: 0x3
+# 2026/07/17 20:58:23.120459 [TestConformance/pipe] [rapid] draw phi: 0x3
+# 2026/07/17 20:58:23.120460 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120461 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120462 [TestConformance/pipe] [rapid] draw op: 0
+# 2026/07/17 20:58:23.120463 [TestConformance/pipe] [rapid] draw start: 0x3
+# 2026/07/17 20:58:23.120464 [TestConformance/pipe] [rapid] draw cnt: 1
+# 2026/07/17 20:58:23.120465 [TestConformance/pipe] [rapid] draw dlen: 0
+# 2026/07/17 20:58:23.120466 [TestConformance/pipe] [rapid] draw withcell: false
+# 2026/07/17 20:58:23.120471 [TestConformance/pipe] [rapid] draw plo: 0x2
+# 2026/07/17 20:58:23.120472 [TestConformance/pipe] [rapid] draw phi: 0x2
+# 2026/07/17 20:58:23.120473 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.120474 [TestConformance/pipe] [rapid] draw g: 0x1
+# 2026/07/17 20:58:23.120474 [TestConformance/pipe] [rapid] draw op: 7
+# 2026/07/17 20:58:23.120476 [TestConformance/pipe] [rapid] draw fidx: 0x3
+# 2026/07/17 20:58:23.120521 [TestConformance/pipe] [rapid] draw plo: 0x3
+# 2026/07/17 20:58:23.120523 [TestConformance/pipe] [rapid] draw phi: 0x3
+# 2026/07/17 20:58:23.120524 [TestConformance/pipe] [rapid] draw pcap: false
+# 2026/07/17 20:58:23.122611 [TestConformance/pipe] final reopen: wal: entries for stream 1 resume at 4 after a gap above 2 — a segment lost records out from under live entries
+# 
+v0.4.8#13766719666730915086
+0x0
+0xc05c654ab866b
+0x1c
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x38e38e38e38e4
+0x1
+0x0
+0x9867f1f40f739
+0xf
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x38e38e38e38e4
+0x2
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x9867f1f40f739
+0xa
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x38e38e38e38e4
+0x2
+0x0
+0x9867f1f40f739
+0xb
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x9867f1f40f739
+0x9
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x5
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x38e38e38e38e4
+0x3
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x5
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x7
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x38e38e38e38e4
+0x2
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x6
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x38e38e38e38e4
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x9867f1f40f739
+0x9
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x3
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x5
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x1f2b5a0e61c3a6
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x6b74f03291620
+0x7
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x7
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0

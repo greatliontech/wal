@@ -1,0 +1,141 @@
+# 2026/07/31 20:09:44.024683 [TestConformance/cold] [rapid] draw ops: 6
+# 2026/07/31 20:09:44.024689 [TestConformance/cold] [rapid] draw g: 0x2
+# 2026/07/31 20:09:44.024690 [TestConformance/cold] [rapid] draw op: 12
+# 2026/07/31 20:09:44.024690 [TestConformance/cold] [rapid] draw iidx: 0x1
+# 2026/07/31 20:09:44.024691 [TestConformance/cold] [rapid] draw iepoch: 0x0
+# 2026/07/31 20:09:44.024691 [TestConformance/cold] [rapid] draw imlen: 1
+# 2026/07/31 20:09:44.024692 [TestConformance/cold] [rapid] draw imeta: []byte{0x0}
+# 2026/07/31 20:09:44.024695 [TestConformance/cold] [rapid] draw plo: 0x1
+# 2026/07/31 20:09:44.024696 [TestConformance/cold] [rapid] draw phi: 0x1
+# 2026/07/31 20:09:44.024696 [TestConformance/cold] [rapid] draw pcap: false
+# 2026/07/31 20:09:44.024697 [TestConformance/cold] [rapid] draw g: 0x1
+# 2026/07/31 20:09:44.024697 [TestConformance/cold] [rapid] draw op: 0
+# 2026/07/31 20:09:44.024697 [TestConformance/cold] [rapid] draw start: 0x1
+# 2026/07/31 20:09:44.024698 [TestConformance/cold] [rapid] draw cnt: 1
+# 2026/07/31 20:09:44.024698 [TestConformance/cold] [rapid] draw dlen: 0
+# 2026/07/31 20:09:44.024698 [TestConformance/cold] [rapid] draw tag: 0
+# 2026/07/31 20:09:44.024698 [TestConformance/cold] [rapid] draw withcell: false
+# 2026/07/31 20:09:44.024702 [TestConformance/cold] [rapid] draw plo: 0x0
+# 2026/07/31 20:09:44.024704 [TestConformance/cold] [rapid] draw phi: 0x0
+# 2026/07/31 20:09:44.024704 [TestConformance/cold] [rapid] draw pcap: false
+# 2026/07/31 20:09:44.024704 [TestConformance/cold] [rapid] draw g: 0x1
+# 2026/07/31 20:09:44.024705 [TestConformance/cold] [rapid] draw op: 9
+# 2026/07/31 20:09:44.024764 [TestConformance/cold] [rapid] draw plo: 0x0
+# 2026/07/31 20:09:44.024765 [TestConformance/cold] [rapid] draw phi: 0x0
+# 2026/07/31 20:09:44.024765 [TestConformance/cold] [rapid] draw pcap: false
+# 2026/07/31 20:09:44.024765 [TestConformance/cold] [rapid] draw g: 0x2
+# 2026/07/31 20:09:44.024765 [TestConformance/cold] [rapid] draw op: 0
+# 2026/07/31 20:09:44.024766 [TestConformance/cold] [rapid] draw start: 0x2
+# 2026/07/31 20:09:44.024766 [TestConformance/cold] [rapid] draw cnt: 1
+# 2026/07/31 20:09:44.024766 [TestConformance/cold] [rapid] draw dlen: 0
+# 2026/07/31 20:09:44.024766 [TestConformance/cold] [rapid] draw tag: 0
+# 2026/07/31 20:09:44.024767 [TestConformance/cold] [rapid] draw withcell: false
+# 2026/07/31 20:09:44.024772 [TestConformance/cold] [rapid] draw plo: 0x1
+# 2026/07/31 20:09:44.024772 [TestConformance/cold] [rapid] draw phi: 0x1
+# 2026/07/31 20:09:44.024772 [TestConformance/cold] [rapid] draw pcap: false
+# 2026/07/31 20:09:44.024772 [TestConformance/cold] [rapid] draw g: 0x1
+# 2026/07/31 20:09:44.024773 [TestConformance/cold] [rapid] draw op: 7
+# 2026/07/31 20:09:44.024773 [TestConformance/cold] [rapid] draw fidx: 0x1
+# 2026/07/31 20:09:44.024780 [TestConformance/cold] [rapid] draw plo: 0x1
+# 2026/07/31 20:09:44.024780 [TestConformance/cold] [rapid] draw phi: 0x1
+# 2026/07/31 20:09:44.024780 [TestConformance/cold] [rapid] draw pcap: false
+# 2026/07/31 20:09:44.024781 [TestConformance/cold] [rapid] draw g: 0x2
+# 2026/07/31 20:09:44.024781 [TestConformance/cold] [rapid] draw op: 9
+# 2026/07/31 20:09:44.024807 [TestConformance/cold] s2 Last: got (1,<nil>) want 2
+# 
+v0.4.8#379738729441009841
+0x0
+0x6b74f03291620
+0x5
+0x0
+0x1
+0x0
+0x9867f1f40f739
+0xc
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x9867f1f40f739
+0x9
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x7
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x9867f1f40f739
+0x9

@@ -1,0 +1,13 @@
+# 2026/08/07 15:43:55.498355 [TestCrashSchedulesRandomTears] [rapid] draw crashpoint: 201
+# 2026/08/07 15:43:55.498399 [TestCrashSchedulesRandomTears] [rapid] draw pendprefix: 0
+# 2026/08/07 15:43:55.498954 [TestCrashSchedulesRandomTears] crash op 201: recovered matches neither candidate:
+#  acked: s2 floor meta ([],false) want ([],true)
+#  inflight: s2 bounds (7,7) want (7,8)
+# 
+v0.4.8#4664626971566205121
+0x0
+0x11c6b83c19b800
+0xc8
+0x0
+0x0
+0x0
