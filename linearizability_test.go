@@ -752,6 +752,7 @@ func TestColdReadPinFenceRetriesLinearizably(t *testing.T) {
 
 		errCh := make(chan error, 8)
 		var wg sync.WaitGroup
+		var stepMu sync.RWMutex
 		var target atomic.Uint64
 		target.Store(1)
 		stop := make(chan struct{})
@@ -766,8 +767,10 @@ func TestColdReadPinFenceRetriesLinearizably(t *testing.T) {
 						return
 					default:
 					}
+					stepMu.RLock()
 					k := target.Load()
 					ep, eerr := st.Epoch(1, k)
+					stepMu.RUnlock()
 					if eerr != nil || ep != 7 {
 						select {
 						case errCh <- fmt.Errorf("Epoch(1, %d) = (%d, %v), want (7, nil)", k, ep, eerr):
@@ -780,7 +783,13 @@ func TestColdReadPinFenceRetriesLinearizably(t *testing.T) {
 		}
 
 		for k := uint64(1); k <= steps; k++ {
+			// Drain any in-flight Epoch(1, k-1) calls before step k+1's floor
+			// advances past k-1; SetFloor(1, k) itself runs outside stepMu so
+			// all 4 readers hammer Epoch(1, k) concurrently across its write,
+			// ix.noteFloor, and segment-reclamation fence.
+			stepMu.Lock()
 			target.Store(k)
+			stepMu.Unlock()
 			runtime.Gosched()
 			// Raise floor to k, making k == floor (Epoch(1, k) remains valid!).
 			if err := st.SetFloor(1, k, []byte("m")); err != nil {

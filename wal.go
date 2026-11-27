@@ -72,8 +72,11 @@ var (
 	// ErrClosed is returned by writes against a store Close has released
 	// (REQ-wal-close): a released store refuses loudly, never undefined.
 	ErrClosed = errors.New("wal: store is closed")
-	// ErrInvalidKey is returned by Open on an encrypted/unencrypted mode
-	// mismatch or a wrong Options.EncryptionKey against the store's header
+	// ErrLocked is returned by Open when another opener already holds the
+	// directory's exclusive lock (REQ-wal-single-opener).
+	ErrLocked = errors.New("wal: store is locked by another opener")
+	// ErrInvalidKey is returned by Open and Inspect on an encrypted/unencrypted
+	// mode mismatch or a wrong Options.EncryptionKey against the store's header
 	// key commitment (REQ-wal-encryption), distinguished from corruption.
 	ErrInvalidKey = errors.New("wal: invalid encryption key")
 	// ErrRecordTooLarge is returned by Append, AppendAsync, SetFloor, and
@@ -83,6 +86,36 @@ var (
 	// does not poison the store.
 	ErrRecordTooLarge = errors.New("wal: record exceeds maximum segment payload size")
 )
+
+// StreamSummary is the read-only replayed metadata summary of one live
+// (non-tombstoned) stream reported by Inspect (docs/specs/wal.md §5.1,
+// REQ-wal-inspect).
+type StreamSummary struct {
+	Last    uint64
+	Floor   uint64
+	Sealed  bool
+	Cell    Cell
+	HasCell bool
+}
+
+// Summary is the read-only directory replay summary returned by Inspect
+// (docs/specs/wal.md §5.1, REQ-wal-inspect).
+type Summary struct {
+	// Streams maps every live (non-tombstoned) stream ID holding entries, a
+	// floor or installation, a published state cell, or an active/preemptive
+	// seal to its recovered metadata summary (empty when no surviving segments
+	// or live streams exist).
+	Streams map[uint64]StreamSummary
+	// TornTail reports whether replay ended at an uncleaned rotation-crash
+	// residue segment or a non-zero chain stop in the final segment rather
+	// than EOF or the zeroed-tail sentinel. On fresh, never-torn segments
+	// TornTail is false after a clean Close and true iff a tail write tore;
+	// recycled or previously torn-and-adopted segments retain unzeroed bytes
+	// past the chain stop by design (REQ-wal-prealloc, REQ-wal-chain,
+	// REQ-wal-final-tail), so TornTail is true whenever such bytes sit at the
+	// stop while Streams still holds the exact authoritative recovered state.
+	TornTail bool
+}
 
 // Stats is the coarse accounting surface (Metrics is the full one).
 // BytesWritten counts logical record bytes handed to the log, not device

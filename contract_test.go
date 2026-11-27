@@ -177,9 +177,11 @@ func TestSecondOpenerRefused(t *testing.T) {
 	if err := st.Append(1, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
 		t.Fatalf("append: %v", err)
 	}
-	if st2, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10})); err == nil {
-		_ = st2.Close()
-		t.Fatal("second opener admitted on a live directory")
+	if st2, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10})); !errors.Is(err, ErrLocked) {
+		if st2 != nil {
+			_ = st2.Close()
+		}
+		t.Fatalf("second opener on live directory: err = %v, want ErrLocked", err)
 	}
 	// The refused open mutated nothing the first opener misses.
 	if err := st.Append(1, []Entry{ent(2, 1, []byte{2})}, nil, Durable); err != nil {

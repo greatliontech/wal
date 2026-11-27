@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/greatliontech/xaes"
@@ -662,4 +663,172 @@ func TestPropXAESAADDomainSeparation(t *testing.T) {
 			rt.Fatalf("wrong walID accepted: %v", err)
 		}
 	})
+}
+
+// TestEncryptedCipherZeroingLifecycle verifies that xaesCipher schedules and
+// key commitments are wiped on Close (both clean and poisoned), on
+// key-commitment mismatch in establishCipherFromHeader, and on post-Close
+// Store operations (which continue to fail cleanly with ErrClosed).
+func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
+	var nilCipher *xaesCipher
+	nilCipher.zero() // nil receiver must be a safe no-op
+
+	keyA := testEncKey(0x91)
+	keyB := testEncKey(0x92)
+
+	// 1. Clean Open -> cold reads -> Scrub -> Close wipes xaesCipher.
+	dir := testStoreDir(t)
+	callerKey := *keyA
+	st, err := Open(dir, testOptions(Options{
+		SegmentSize:   1024,
+		CacheBytes:    -1,
+		EncryptionKey: &callerKey,
+	}))
+	if err != nil {
+		t.Fatalf("Open encrypted: %v", err)
+	}
+	if callerKey != *keyA {
+		t.Fatal("Open mutated caller's EncryptionKey array")
+	}
+	for i := uint64(1); i <= 6; i++ {
+		if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 120))}, cellOf(1, i, 0), Durable); err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+	}
+	if _, err := st.Entries(1, 1, 7, math.MaxInt64); err != nil {
+		t.Fatalf("cold Entries: %v", err)
+	}
+	if _, err := st.Scrub(); err != nil {
+		t.Fatalf("Scrub: %v", err)
+	}
+
+	ciph := st.seg.cipher
+	if ciph == nil || ciph.keyCheck == ([xaesKeyCheckSize]byte{}) {
+		t.Fatal("expected active non-zero xaesCipher before Close")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if ciph.keyCheck != ([xaesKeyCheckSize]byte{}) {
+		t.Fatalf("Close left non-zero keyCheck: %x", ciph.keyCheck)
+	}
+	if _, err := ciph.aead.SealAppendNonce(nil, []byte("probe"), nil, nil); !errors.Is(err, xaes.ErrZeroed) {
+		t.Fatalf("zeroed aead SealAppendNonce err = %v, want xaes.ErrZeroed", err)
+	}
+	// Idempotent second Close and post-Close refusal surface on encrypted store.
+	if err := st.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if err := st.Append(1, []Entry{ent(7, 1, []byte("after"))}, nil, Durable); !errors.Is(err, ErrClosed) {
+		t.Fatalf("post-Close Append err = %v, want ErrClosed", err)
+	}
+	if err := st.Remove(1); !errors.Is(err, ErrClosed) {
+		t.Fatalf("post-Close Remove err = %v, want ErrClosed", err)
+	}
+	if _, err := st.Scrub(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("post-Close Scrub err = %v, want ErrClosed", err)
+	}
+
+	// 2. Key-check mismatch in establishCipherFromHeader returns ErrInvalidKey
+	// without mutating caller's key buffer.
+	segs, err := filepath.Glob(filepath.Join(dir, "*.seg"))
+	if err != nil || len(segs) == 0 {
+		t.Fatalf("Glob segs: %v (%v)", segs, err)
+	}
+	sort.Strings(segs)
+	hdr0, err := os.ReadFile(segs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongCopy := *keyB
+	if gotCiph, err := establishCipherFromHeader(hdr0[:headerLen], true, wrongCopy, segs[0]); !errors.Is(err, ErrInvalidKey) || gotCiph != nil {
+		t.Fatalf("establishCipherFromHeader wrong key = (%v, %v), want (nil, ErrInvalidKey)", gotCiph, err)
+	}
+	if wrongCopy != *keyB {
+		t.Fatal("establishCipherFromHeader mutated caller value copy")
+	}
+
+	// 3. Poisoned Close also wipes xaesCipher while returning the latched error.
+	ffs := newFaultFS()
+	stPoison := openFault(t, ffs, Options{
+		SegmentSize:   1024,
+		EncryptionKey: keyA,
+	})
+	ciphPoison := stPoison.seg.cipher
+	ffs.arm("datasync", func(string) error { return errInjected })
+	if err := stPoison.Append(1, []Entry{ent(1, 1, []byte("boom"))}, nil, Durable); !errors.Is(err, errInjected) {
+		t.Fatalf("poisoning Append = %v, want %v", err, errInjected)
+	}
+	ffs.arm("datasync", nil)
+	if err := stPoison.Close(); !errors.Is(err, errInjected) {
+		t.Fatalf("poisoned Close = %v, want %v", err, errInjected)
+	}
+	if ciphPoison.keyCheck != ([xaesKeyCheckSize]byte{}) {
+		t.Fatalf("poisoned Close left non-zero keyCheck: %x", ciphPoison.keyCheck)
+	}
+	if _, err := ciphPoison.aead.SealAppendNonce(nil, []byte("probe"), nil, nil); !errors.Is(err, xaes.ErrZeroed) {
+		t.Fatalf("poisoned zeroed aead SealAppendNonce err = %v, want xaes.ErrZeroed", err)
+	}
+
+	// 4. Inspect (both clean and mid-replay failure) and Open failure after
+	// establishing s.cipher on segment 0 execute their deferred zeroing cleanly.
+	if sum, err := Inspect(dir, Options{EncryptionKey: keyA}); err != nil || sum.Streams[1].Last != 6 {
+		t.Fatalf("Inspect encrypted dir = (%+v, %v), want Last=6", sum, err)
+	}
+	errAfterCiphDir := testStoreDir(t)
+	copyDirContents(t, dir, errAfterCiphDir)
+	errSegs, _ := filepath.Glob(filepath.Join(errAfterCiphDir, "*.seg"))
+	sort.Strings(errSegs)
+	// Corrupt final segment's wal_id so segment 0 establishes s.cipher and the
+	// final segment triggers verifyHeaderCipher refusal in both Inspect and Open.
+	rawFinal, err := os.ReadFile(errSegs[len(errSegs)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawFinal[walIDOff] ^= 0x01
+	if err := os.WriteFile(errSegs[len(errSegs)-1], rawFinal, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(errAfterCiphDir, Options{EncryptionKey: keyA}); err == nil || errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("Inspect post-cipher failure = %v, want corruption refusal", err)
+	}
+	if stBad, err := Open(errAfterCiphDir, testOptions(Options{SegmentSize: 1024, EncryptionKey: keyA})); err == nil || errors.Is(err, ErrInvalidKey) {
+		if stBad != nil {
+			_ = stBad.Close()
+		}
+		t.Fatalf("Open post-cipher failure = %v, want corruption refusal", err)
+	}
+
+	// 5. Straddling manual Scrub() racing Close() (§7 caller breach) serializes
+	// cleanly on scrubMu without data-racing on ciph.keyCheck zeroization.
+	for trial := 0; trial < 12; trial++ {
+		raceDir := testStoreDir(t)
+		copyDirContents(t, dir, raceDir)
+		stRace, err := Open(raceDir, testOptions(Options{
+			SegmentSize:   1024,
+			CacheBytes:    -1,
+			EncryptionKey: keyA,
+		}))
+		if err != nil {
+			t.Fatalf("Open stRace %d: %v", trial, err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < 3; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = stRace.Scrub()
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = stRace.Close()
+		}()
+		close(start)
+		wg.Wait()
+	}
 }

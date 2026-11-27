@@ -262,7 +262,7 @@ func FuzzWalkSealedAndScanFinal(f *testing.F) {
 			mf := &memReadFile{r: bytes.NewReader(img)}
 			initCap := min(len(img)-headerLen, 256)
 			initial := bytes.Clone(img[headerLen : headerLen+initCap])
-			_, _, _, err := scanFinal(mf, 1, 1, nil, initial, headerLen+initCap >= len(img),
+			_, _, _, _, err := scanFinal(mf, 1, 1, nil, initial, headerLen+initCap >= len(img),
 				func(appendRec, int64, uint64, uint64) error { return nil },
 				func(floorRec) error { return nil },
 				func(uint64) error { return nil },
@@ -397,11 +397,23 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 		if (mode & 8) != 0 {
 			cacheBytes = 64 << 10
 		}
+		sum, ierr := Inspect(dir, testOptions(Options{
+			EncryptionKey: encKey,
+		}))
 		st, err := Open(dir, testOptions(Options{
 			SegmentSize:   segSize,
 			CacheBytes:    cacheBytes,
 			EncryptionKey: encKey,
 		}))
+		if (ierr == nil) != (err == nil) {
+			if st != nil {
+				_ = st.Close()
+			}
+			t.Fatalf("Inspect err (%v) != Open err (%v)", ierr, err)
+		}
+		if ierr != nil && errors.Is(ierr, ErrInvalidKey) != wantInvalidKey {
+			t.Fatalf("Inspect err = %v (isInvalidKey=%v), wantInvalidKey=%v", ierr, errors.Is(ierr, ErrInvalidKey), wantInvalidKey)
+		}
 		if err != nil {
 			if errors.Is(err, ErrInvalidKey) != wantInvalidKey {
 				t.Fatalf("Open err = %v (isInvalidKey=%v), wantInvalidKey=%v", err, errors.Is(err, ErrInvalidKey), wantInvalidKey)
@@ -413,6 +425,24 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 			t.Fatal("Open succeeded when ErrInvalidKey was required")
 		}
 		defer func() { _ = st.Close() }()
+		gotIDs, serr := st.Streams()
+		if serr != nil || len(gotIDs) != len(sum.Streams) {
+			t.Fatalf("Streams (%v, %v) != Summary.Streams (%v)", gotIDs, serr, sum.Streams)
+		}
+		for _, id := range gotIDs {
+			ss, ok := sum.Streams[id]
+			if !ok {
+				t.Fatalf("missing stream %d in Summary.Streams", id)
+			}
+			last, _ := st.Last(id)
+			first, _ := st.First(id)
+			sealed, _ := st.Sealed(id)
+			cell, hasCell, _ := st.CellOf(id)
+			if ss.Last != last || ss.Floor != first-1 || ss.Sealed != sealed || ss.HasCell != hasCell || ss.Cell != cell {
+				t.Fatalf("stream %d mismatch: summary=%+v store=(last=%d floor=%d sealed=%v cell=%+v hasCell=%v)",
+					id, ss, last, first-1, sealed, cell, hasCell)
+			}
+		}
 		_, _ = st.Scrub()
 		if last, err := st.Last(1); err == nil {
 			if first, ferr := st.First(1); ferr == nil && last >= first {

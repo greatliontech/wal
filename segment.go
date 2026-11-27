@@ -612,6 +612,7 @@ func headerSurvives(hdr []byte, seq int) bool {
 }
 
 func establishCipherFromHeader(hdr []byte, hasKey bool, keyVal [xaesKeySize]byte, path string) (*xaesCipher, error) {
+	defer clear(keyVal[:])
 	encrypted := hdr[11] == 1
 	switch {
 	case !encrypted && hasKey:
@@ -626,6 +627,7 @@ func establishCipherFromHeader(hdr []byte, hasKey bool, keyVal [xaesKeySize]byte
 		return nil, err
 	}
 	if !ciph.verifyKeyCheck(hdr[keyCheckOff : keyCheckOff+xaesKeyCheckSize]) {
+		ciph.zero()
 		return nil, fmt.Errorf("%w: key commitment mismatch in segment %q", ErrInvalidKey, path)
 	}
 	return ciph, nil
@@ -657,11 +659,13 @@ func verifyHeaderCipher(hdr []byte, ciph *xaesCipher, path string) error {
 // when the buffered bytes themselves refute continuation — the zero
 // sentinel, or a fully buffered frame that failed the digest — or the
 // file is exhausted; a stop at the buffer's edge only means the frame
-// needs more bytes. The consumed prefix slides in place as it folds —
+// needs more bytes. tornTail reports whether unconsumed non-zero bytes
+// remain at the stop rather than EOF or an all-zero frame header
+// sentinel. The consumed prefix slides in place as it folds —
 // replay callbacks detach anything they retain (the tail cache fill
 // copies its payloads) — so scan memory rides at one chunk plus one
 // partial frame, with retained bytes charged to the cache budget.
-func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, eof bool, onAppend func(appendRec, int64, uint64, uint64) error, onFloor func(floorRec) error, onTombstone, onSeal func(uint64) error, onInstall func(installRec) error) (int, uint64, uint64, error) {
+func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, eof bool, onAppend func(appendRec, int64, uint64, uint64) error, onFloor func(floorRec) error, onTombstone, onSeal func(uint64) error, onInstall func(installRec) error) (int, uint64, uint64, bool, error) {
 	var (
 		buf    = initial
 		base   int64 // record-area offset of buf[0]
@@ -673,7 +677,7 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 		adj := func(r appendRec, o int64, sd, rseq uint64) error { return onAppend(r, off+o, sd, rseq) }
 		valid, sd, nextSeq, err := scan(buf, segEpoch, recSeq, seed, ciph, adj, onFloor, onTombstone, onSeal, onInstall)
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, false, err
 		}
 		seed = sd
 		recSeq = nextSeq
@@ -684,10 +688,10 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 			plen := int64(binary.LittleEndian.Uint32(buf))
 			if plen == 0 || int64(len(buf)-recHdrLen) >= plen {
 				// Sentinel, or a fully present frame the chain refused.
-				return int(base), seed, recSeq, nil
+				return int(base), seed, recSeq, !isAllZero(buf[:recHdrLen]), nil
 			}
 			if eof {
-				return int(base), seed, recSeq, nil
+				return int(base), seed, recSeq, true, nil
 			}
 			// Guard against stale previous-life bytes at the chain stop of a
 			// recycled active segment (whose random u32 plen is > replayChunk
@@ -695,16 +699,16 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 			// in replayChunk steps before allocating a multi-MB frame buffer.
 			if plen > int64(chunk) {
 				if int64(headerLen)+base > math.MaxInt64-recHdrLen-plen {
-					return int(base), seed, recSeq, nil
+					return int(base), seed, recSeq, true, nil
 				}
 				bodyOff := int64(headerLen) + base + recHdrLen
 				var tailProbe [1]byte
 				pgot, perr := readAtFull(f, tailProbe[:], bodyOff+plen-1)
 				if perr != nil {
-					return 0, 0, 0, perr
+					return 0, 0, 0, false, perr
 				}
 				if pgot == 0 {
-					return int(base), seed, recSeq, nil
+					return int(base), seed, recSeq, true, nil
 				}
 				d := binary.LittleEndian.Uint64(buf[4:])
 				var h xxh3.Hasher
@@ -720,38 +724,38 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 					step := int(min(plen-read, int64(len(stepBuf))))
 					got, rerr := readAtFull(f, stepBuf[:step], bodyOff+read)
 					if rerr != nil {
-						return 0, 0, 0, rerr
+						return 0, 0, 0, false, rerr
 					}
 					if got < step {
-						return int(base), seed, recSeq, nil
+						return int(base), seed, recSeq, true, nil
 					}
 					_, _ = h.Write(stepBuf[:got])
 					read += int64(got)
 				}
 				if h.Sum64() != d {
-					return int(base), seed, recSeq, nil
+					return int(base), seed, recSeq, true, nil
 				}
 				// Verified oversized frame in the active segment: read, parse,
 				// and fold it in a transient slice so buf stays <= replayChunk.
 				if recHdrLen+plen > int64(math.MaxInt) {
-					return int(base), seed, recSeq, nil
+					return int(base), seed, recSeq, true, nil
 				}
 				bigFrame := make([]byte, int(recHdrLen+plen))
 				gotBig, rerr := readAtFull(f, bigFrame, int64(headerLen)+base)
 				if rerr != nil {
-					return 0, 0, 0, rerr
+					return 0, 0, 0, false, rerr
 				}
 				if gotBig < len(bigFrame) {
-					return int(base), seed, recSeq, nil
+					return int(base), seed, recSeq, true, nil
 				}
 				offBig := base
 				adjBig := func(r appendRec, o int64, sd, rseq uint64) error { return onAppend(r, offBig+o, sd, rseq) }
 				vBig, sdBig, nextSeqBig, serr := scan(bigFrame, segEpoch, recSeq, seed, ciph, adjBig, onFloor, onTombstone, onSeal, onInstall)
 				if serr != nil {
-					return 0, 0, 0, serr
+					return 0, 0, 0, false, serr
 				}
 				if vBig != len(bigFrame) {
-					return int(base), seed, recSeq, nil
+					return int(base), seed, recSeq, true, nil
 				}
 				seed = sdBig
 				recSeq = nextSeqBig
@@ -760,7 +764,7 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 			}
 		}
 		if eof {
-			return int(base), seed, recSeq, nil
+			return int(base), seed, recSeq, !isAllZero(buf), nil
 		}
 		start := len(buf)
 		if cap(buf)-start < chunk {
@@ -774,7 +778,7 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 		got, rerr := readAtFull(f, buf[start:start+chunk], int64(headerLen)+base+int64(start))
 		buf = buf[:start+got]
 		if rerr != nil {
-			return 0, 0, 0, rerr
+			return 0, 0, 0, false, rerr
 		}
 		if got < chunk {
 			eof = true
@@ -1374,6 +1378,11 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 		unsafeNoFsync: o.UnsafeNoFsync,
 		streams:       map[uint64]*streamState{},
 	}
+	defer func() {
+		if err != nil && s.cipher != nil {
+			s.cipher.zero()
+		}
+	}()
 	s.readPins.init()
 	s.warmBufs.New = func() any {
 		b := make([]byte, 1<<20)
@@ -1432,363 +1441,8 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 		}
 	}
 
-	pool, err := o.FS.Glob(filepath.Join(dir, "*.pool"))
+	cellsRS, adopted, cipherEstablished, _, err := s.replay(ix, cacheBytes, hasKey, keyVal, false)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-	sort.Strings(pool)
-	s.pool = pool
-	// The seq watermark MUST cover pool origins, not just .seg files: a
-	// crash after the crash-residue discard durably removes the highest
-	// .seg before its replacement exists, and a pool file renamed back
-	// onto its own old seq would reuse its old epoch — the old life's
-	// chain would verify and resurrect reclaimed records.
-	prevPoolSeq := 0
-	for _, pp := range pool {
-		pseq, perr := parseCanonicalSeqFile(pp, ".pool")
-		if perr != nil || pseq <= prevPoolSeq {
-			return nil, nil, nil, fmt.Errorf("wal: bad pool name %q", pp)
-		}
-		prevPoolSeq = pseq
-		if pseq > s.seq {
-			s.seq = pseq
-		}
-	}
-
-	paths, err := o.FS.Glob(filepath.Join(dir, "*.seg"))
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	sort.Strings(paths)
-
-	// Seq parse and watermark first: canonical %016d.seg refusals are
-	// deterministic, sort order matches strictly ascending seq order,
-	// and the recycled-pool watermark covers every segment.
-	seqs := make([]int, len(paths))
-	for i, p := range paths {
-		seq, serr := parseCanonicalSeqFile(p, ".seg")
-		if serr != nil || (i > 0 && seq <= seqs[i-1]) {
-			return nil, nil, nil, fmt.Errorf("wal: bad segment name %q", p)
-		}
-		seqs[i] = seq
-		if seq > s.seq {
-			s.seq = seq
-		}
-	}
-
-	cellsRS = map[uint64]replayCell{}
-	adopted := false
-	// Replay-time cache fill, bounded to the tail the budget can keep:
-	// the catch-up scan that follows recovery reads exactly the bytes
-	// replay just verified, and without the fill every stream's cold
-	// scan re-reads and re-hashes the whole interleaved tail — total
-	// work streams x bytes. Only the last budget-worth of segments
-	// fill; fallocated size bounds live size, so the window over-
-	// admits up to one segment's worth and FIFO eviction trims —
-	// transient copy churn is bounded by the window plus one segment,
-	// never the log. The window counts only segments that will
-	// survive the residue judgment: a final segment about to be
-	// discarded (§5.2) must not occupy the tail slot, or the crash
-	// that discarded it would also leave the catch-up cold — one
-	// header peek decides.
-	fillFrom := 0
-	if cacheBytes > 0 {
-		survivors := len(paths)
-		if n := len(paths); n > 0 {
-			if pf, perr := o.FS.OpenRead(paths[n-1]); perr == nil {
-				var hdr [headerLen]byte
-				hn, _ := readAtFull(pf, hdr[:], 0)
-				_ = pf.Close()
-				if !headerSurvives(hdr[:hn], seqs[n-1]) {
-					survivors--
-				}
-			}
-		}
-		fillFrom = survivors - int(cacheBytes/o.SegmentSize) - 1
-	}
-
-	// Sealed segments scan in parallel — every chain is independently
-	// seeded by its seq, so verification needs nothing from its
-	// neighbors; workers only read and buffer. Admission is WINDOWED:
-	// a worker launches only when fewer than GOMAXPROCS segments sit
-	// buffered ahead of the applier, and the applier folds each
-	// segment's ops the moment its turn arrives — memory rides at a
-	// window of segments' fold ops plus the running workers' read
-	// buffers, never the whole log's. Folds still apply strictly in
-	// seq order (REQ-wal-replay) and the lowest-seq refusal wins
-	// regardless of completion order. A worker panic (a parser bug —
-	// none is reachable today) translates to that segment's refusal:
-	// corruption never panics the open (REQ-wal-corruption-refusal).
-	cipherEstablished := false
-	nSealed := max(len(paths)-1, 0)
-	if nSealed > 0 {
-		sf0, oerr := o.FS.OpenRead(paths[0])
-		if oerr != nil {
-			return nil, nil, nil, oerr
-		}
-		var hdr0 [headerLen]byte
-		hn0, rerr := readAtFull(sf0, hdr0[:], 0)
-		_ = sf0.Close()
-		if rerr != nil {
-			return nil, nil, nil, rerr
-		}
-		if hn0 >= headerLen && binary.LittleEndian.Uint64(hdr0[:]) == segMagic {
-			if v := binary.LittleEndian.Uint16(hdr0[8:]); v != formatVer && v != 0 {
-				return nil, nil, nil, refutedf("wal: segment %q carries unknown format version %d", paths[0], v)
-			}
-		}
-		if !headerSurvives(hdr0[:hn0], seqs[0]) {
-			return nil, nil, nil, refutedf("wal: bad header in sealed segment %q", paths[0])
-		}
-		ciph, cerr := establishCipherFromHeader(hdr0[:], hasKey, keyVal, paths[0])
-		if cerr != nil {
-			return nil, nil, nil, cerr
-		}
-		s.cipher = ciph
-		ix.cipher = ciph
-		cipherEstablished = true
-	}
-	admitLimit := cacheAdmitLimit(cacheBytes)
-	scans := make([]*segScan, nSealed)
-	done := make([]chan struct{}, nSealed)
-	for i := range done {
-		done[i] = make(chan struct{})
-	}
-	workers := max(runtime.GOMAXPROCS(0), 1)
-	if byBytes := int(maxReplayBufferBytes / s.maxSize); byBytes < workers {
-		workers = max(byBytes, 1)
-	}
-	window := make(chan struct{}, workers)
-	cancel := make(chan struct{})
-	defer close(cancel)
-	var scanBufPool sync.Pool
-	scanBufPool.New = func() any {
-		b := make([]byte, 0, min(s.maxSize, replayChunk))
-		return &b
-	}
-	go func() { // dispatcher: admission only; workers write their own slot
-		for i := 0; i < nSealed; i++ {
-			select {
-			case window <- struct{}{}:
-			case <-cancel:
-				return
-			}
-			go func(i int) {
-				defer close(done[i])
-				defer func() {
-					if r := recover(); r != nil {
-						scans[i] = &segScan{err: fmt.Errorf("wal: segment %q replay panic: %v", paths[i], r)}
-					}
-				}()
-				bp := scanBufPool.Get().(*[]byte)
-				fillSeg := cacheBytes > 0 && i >= fillFrom
-				scans[i] = scanSealed(o.FS, paths[i], seqs[i], s.maxSize, s.cipher, fillSeg, admitLimit, bp)
-				if cap(*bp) <= maxRetainedScanBuf {
-					*bp = (*bp)[:0]
-					scanBufPool.Put(bp)
-				}
-			}(i)
-		}
-	}()
-	for i := 0; i < nSealed; i++ {
-		<-done[i]
-		sc := scans[i]
-		if sc.err != nil {
-			return nil, nil, nil, sc.err
-		}
-		meta := newSegMeta(seqs[i], paths[i])
-		fill := cacheBytes > 0 && i >= fillFrom
-		for _, op := range sc.ops {
-			applyOp(s, ix, cellsRS, meta, seqs[i], fill, admitLimit, true, op)
-		}
-		meta.size = int64(headerLen + sc.valid)
-		s.liveBytes.Add(meta.size)
-		s.sealed = append(s.sealed, meta)
-		scans[i] = nil // free the ops before admitting the next worker
-		<-window
-	}
-
-	// The final segment runs sequentially: its judgment can mutate the
-	// directory (residue discard) and its adoption takes the write
-	// handle.
-	if n := len(paths); n > 0 {
-		i, p, seq := n-1, paths[n-1], seqs[n-1]
-		fillCache := cacheBytes > 0 && i >= fillFrom
-		sf, err := o.FS.OpenRead(p)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		// One speculative read serves header, prefix, and — for
-		// segments up to replayChunk — the whole record area in a
-		// single syscall.
-		spec := make([]byte, min(s.maxSize, replayChunk))
-		sn, err := readAtFull(sf, spec, 0)
-		if err != nil {
-			_ = sf.Close()
-			return nil, nil, nil, err
-		}
-		specEOF := sn < len(spec)
-		spec = spec[:sn]
-		magicOK := sn >= headerLen && binary.LittleEndian.Uint64(spec) == segMagic
-		if magicOK {
-			// A newer format's segment refuses at ANY position, final
-			// included — the magic is version-invariant, so destroying it
-			// could erase the very records whose refusal semantics the
-			// version bump protects. Version 0 is the one exception:
-			// reserved-invalid in EVERY generation (versions start at 1),
-			// it is producible only by a header write torn at exactly the
-			// magic/version boundary — rotation residue under any format,
-			// never acked — so it falls to the residue rules below
-			// (docs/specs/wal.md §5.2).
-			if v := binary.LittleEndian.Uint16(spec[8:]); v != formatVer && v != 0 {
-				_ = sf.Close()
-				return nil, nil, nil, fmt.Errorf("wal: segment %q carries unknown format version %d", p, v)
-			}
-		}
-		if !headerSurvives(spec[:min(sn, headerLen)], seq) {
-			// Rotation-crash residue: discard (REQ-wal-residue-discard).
-			_ = sf.Close()
-			if err := o.FS.Remove(p); err != nil {
-				return nil, nil, nil, err
-			}
-			if err := s.syncDir(dirf); err != nil {
-				return nil, nil, nil, err
-			}
-		} else {
-			if !cipherEstablished {
-				ciph, cerr := establishCipherFromHeader(spec[:headerLen], hasKey, keyVal, p)
-				if cerr != nil {
-					_ = sf.Close()
-					return nil, nil, nil, cerr
-				}
-				s.cipher = ciph
-				ix.cipher = ciph
-				cipherEstablished = true
-			} else if verr := verifyHeaderCipher(spec[:headerLen], s.cipher, p); verr != nil {
-				_ = sf.Close()
-				return nil, nil, nil, verr
-			}
-			meta := newSegMeta(seq, p)
-			mkFold := func(op segOp) error {
-				applyOp(s, ix, cellsRS, meta, seq, fillCache, admitLimit, false, op)
-				return nil
-			}
-			var chain, recCount uint64
-			var valid int
-			valid, chain, recCount, err = scanFinal(sf, uint64(seq), uint64(seq), s.cipher, spec[headerLen:], specEOF,
-				func(r appendRec, off int64, seed, recSeq uint64) error {
-					return mkFold(segOp{kind: 'a', app: r, off: off, seed: seed, recSeq: recSeq})
-				},
-				func(c floorRec) error { return mkFold(segOp{kind: 'f', flr: c}) },
-				func(stream uint64) error { return mkFold(segOp{kind: 't', stream: stream}) },
-				func(stream uint64) error { return mkFold(segOp{kind: 's', stream: stream}) },
-				func(r installRec) error { return mkFold(segOp{kind: 'i', inst: r}) })
-			if err != nil {
-				_ = sf.Close()
-				return nil, nil, nil, err
-			}
-			// Adoption (REQ-wal-final-tail): the final segment IS the
-			// active segment — appends resume at the chain stop under
-			// the replayed chain value. Bytes above the stop were never
-			// acked; the adoption mark below is what makes them dead
-			// (same chain root, same offsets — without the divergence a
-			// byte-identical backfill could revalidate them). The
-			// segment seals once, at its eventual rotation; its stamp
-			// stays untrusted until then (REQ-wal-seal-point). The
-			// replayed meta carries the segment's stream footprints,
-			// exactly as live writes would have accrued them.
-			wf, werr := o.FS.OpenWrite(p)
-			if werr != nil {
-				_ = sf.Close()
-				return nil, nil, nil, werr
-			}
-			s.setActiveFileLocked(wf)
-			s.size = int64(headerLen + valid)
-			s.chain = chain
-			s.recCount = recCount
-			s.active = meta
-			adopted = true
-			// The adoption mark: a fresh nonce diverges the digest
-			// chain from every value the previous life could produce,
-			// so first-life bytes above the stop can never revalidate —
-			// a byte-identical re-append (the raft backfill shape)
-			// chains through the mark and lands on different digests at
-			// every offset. The open never flushes it: the first ack's
-			// flush covers it (same file, one barrier), and a torn or
-			// vanished mark simply re-adopts under a new nonce. A
-			// segment without room for the mark seals now instead —
-			// rotation's fresh chain root breaks the reuse the same
-			// way.
-			var nb [8]byte
-			if _, rerr := rand.Read(nb[:]); rerr != nil {
-				_ = sf.Close()
-				_ = s.f.Close()
-				s.setActiveFileLocked(nil)
-				return nil, nil, nil, fmt.Errorf("wal: adoption nonce: %w", rerr)
-			}
-			markCap := recHdrLen + 9
-			if s.cipher != nil {
-				markCap += xaesOverhead
-			}
-			markBuf := adoptPayload(make([]byte, recHdrLen, markCap), binary.LittleEndian.Uint64(nb[:]))
-			if s.cipher != nil {
-				var serr error
-				markBuf, serr = s.cipher.sealRecord(markBuf[:recHdrLen], markBuf[recHdrLen:], uint64(seq), s.recCount)
-				if serr != nil {
-					_ = sf.Close()
-					_ = s.f.Close()
-					s.setActiveFileLocked(nil)
-					return nil, nil, nil, serr
-				}
-			}
-			mark, d := sealFrame(markBuf, 0, s.chain)
-			if s.size+int64(len(mark)) > s.maxSize {
-				// No room for the mark: seal now, exactly as rotation
-				// would — stamp, flush, close — and fall through to
-				// fresh provisioning; the successor's dirent fsync
-				// happens strictly after this flush (rotation order).
-				var stamp [8]byte
-				binary.LittleEndian.PutUint64(stamp[:], uint64(s.size))
-				_, werr := s.f.WriteAt(stamp[:], sealOff)
-				if werr == nil {
-					werr = s.syncFile(s.f)
-				}
-				cerr := s.f.Close()
-				s.setActiveFileLocked(nil)
-				if werr == nil {
-					werr = cerr
-				}
-				if werr != nil {
-					_ = sf.Close()
-					return nil, nil, nil, werr
-				}
-				s.sealed = append(s.sealed, meta)
-				adopted = false
-			} else {
-				if _, werr := s.f.WriteAt(mark, s.size); werr != nil {
-					_ = sf.Close()
-					_ = s.f.Close()
-					s.setActiveFileLocked(nil)
-					return nil, nil, nil, werr
-				}
-				s.size += int64(len(mark))
-				s.chain = d
-				s.recCount++
-				s.liveBytes.Add(int64(len(mark)))
-			}
-			_ = sf.Close()
-			meta.size = int64(headerLen + valid)
-			s.liveBytes.Add(meta.size)
-		}
-	}
-
-	// The §5.3 contradiction judgment, after the whole replay: every
-	// stream's live window must be contiguously provided.
-	if err := ix.validate(); err != nil {
-		if s.f != nil {
-			_ = s.f.Close() // the adopted active segment's write handle
-			s.setActiveFileLocked(nil)
-		}
 		return nil, nil, nil, err
 	}
 
@@ -1821,6 +1475,490 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 		go s.spareLoop()
 	}
 	return s, cellsRS, ix, nil
+}
+
+// probeDir verifies that dir can be opened as a directory without mutating,
+// locking, or flushing it.
+func probeDir(fsys FS, dir string) error {
+	df, err := fsys.OpenDir(dir)
+	if err != nil {
+		return err
+	}
+	return df.Close()
+}
+
+// inspect runs the pure read-only replay fold over dir without creating
+// directories, acquiring exclusive locks, opening files writable, removing
+// residue or spare files, or issuing device flushes (REQ-wal-inspect).
+func inspect(dir string, o Options) (Summary, error) {
+	var keyVal [xaesKeySize]byte
+	hasKey := o.EncryptionKey != nil
+	if hasKey {
+		keyVal = *o.EncryptionKey
+		defer clear(keyVal[:])
+	}
+	minSegSize := int64(headerLen + controlWireLen(hasKey))
+	if o.SegmentSize != 0 && o.SegmentSize < minSegSize {
+		return Summary{}, fmt.Errorf("wal: Options.SegmentSize (%d) must be 0 or at least %d bytes (header + control record)", o.SegmentSize, minSegSize)
+	}
+	fsys := o.FS
+	if fsys == nil {
+		fsys = osFS{}
+	}
+	scanMaxSize := o.SegmentSize
+	if scanMaxSize == 0 {
+		scanMaxSize = replayChunk
+	}
+	ix := newIndex(dir, 0, fsys)
+	s := &segments{
+		fs:      fsys,
+		dir:     dir,
+		maxSize: scanMaxSize,
+		streams: map[uint64]*streamState{},
+	}
+	if err := probeDir(s.fs, dir); err != nil {
+		return Summary{}, err
+	}
+	defer func() {
+		if s.cipher != nil {
+			s.cipher.zero()
+		}
+	}()
+	cellsRS, _, _, tornTail, err := s.replay(ix, 0, hasKey, keyVal, true)
+	if err != nil {
+		return Summary{}, err
+	}
+	streams := make(map[uint64]StreamSummary, len(ix.streams)+len(ix.sealed)+len(cellsRS))
+	for id, st := range ix.streams {
+		ss := StreamSummary{
+			Last:  st.last,
+			Floor: st.floor,
+		}
+		if _, ok := ix.sealed[id]; ok {
+			ss.Sealed = true
+		}
+		if rc, ok := cellsRS[id]; ok {
+			ss.Cell = rc.cell
+			ss.HasCell = true
+		}
+		streams[id] = ss
+	}
+	for id := range ix.sealed {
+		if _, exists := streams[id]; exists {
+			continue
+		}
+		ss := StreamSummary{Sealed: true}
+		if rc, ok := cellsRS[id]; ok {
+			ss.Cell = rc.cell
+			ss.HasCell = true
+		}
+		streams[id] = ss
+	}
+	for id, rc := range cellsRS {
+		if _, exists := streams[id]; exists {
+			continue
+		}
+		streams[id] = StreamSummary{
+			Cell:    rc.cell,
+			HasCell: true,
+		}
+	}
+	return Summary{
+		Streams:  streams,
+		TornTail: tornTail,
+	}, nil
+}
+
+// replay scans and folds existing segments in s.dir into s, ix, and cellsRS.
+// When readOnly is true (Inspect), replay performs only Glob and OpenRead
+// operations — never removing residue files, opening segment write handles,
+// writing adoption marks, sealing segments, or syncing directory handles.
+func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaesKeySize]byte, readOnly bool) (cellsRS map[uint64]replayCell, adopted, cipherEstablished, tornTail bool, err error) {
+	defer clear(keyVal[:])
+	pool, err := s.fs.Glob(filepath.Join(s.dir, "*.pool"))
+	if err != nil {
+		return nil, false, false, false, err
+	}
+	sort.Strings(pool)
+	s.pool = pool
+	// The seq watermark MUST cover pool origins, not just .seg files: a
+	// crash after the crash-residue discard durably removes the highest
+	// .seg before its replacement exists, and a pool file renamed back
+	// onto its own old seq would reuse its old epoch — the old life's
+	// chain would verify and resurrect reclaimed records.
+	prevPoolSeq := 0
+	for _, pp := range pool {
+		pseq, perr := parseCanonicalSeqFile(pp, ".pool")
+		if perr != nil || pseq <= prevPoolSeq {
+			return nil, false, false, false, fmt.Errorf("wal: bad pool name %q", pp)
+		}
+		prevPoolSeq = pseq
+		if pseq > s.seq {
+			s.seq = pseq
+		}
+	}
+
+	paths, err := s.fs.Glob(filepath.Join(s.dir, "*.seg"))
+	if err != nil {
+		return nil, false, false, false, err
+	}
+	sort.Strings(paths)
+
+	// Seq parse and watermark first: canonical %016d.seg refusals are
+	// deterministic, sort order matches strictly ascending seq order,
+	// and the recycled-pool watermark covers every segment.
+	seqs := make([]int, len(paths))
+	for i, p := range paths {
+		seq, serr := parseCanonicalSeqFile(p, ".seg")
+		if serr != nil || (i > 0 && seq <= seqs[i-1]) {
+			return nil, false, false, false, fmt.Errorf("wal: bad segment name %q", p)
+		}
+		seqs[i] = seq
+		if seq > s.seq {
+			s.seq = seq
+		}
+	}
+
+	cellsRS = map[uint64]replayCell{}
+	// Replay-time cache fill, bounded to the tail the budget can keep:
+	// the catch-up scan that follows recovery reads exactly the bytes
+	// replay just verified, and without the fill every stream's cold
+	// scan re-reads and re-hashes the whole interleaved tail — total
+	// work streams x bytes. Only the last budget-worth of segments
+	// fill; fallocated size bounds live size, so the window over-
+	// admits up to one segment's worth and FIFO eviction trims —
+	// transient copy churn is bounded by the window plus one segment,
+	// never the log. The window counts only segments that will
+	// survive the residue judgment: a final segment about to be
+	// discarded (§5.2) must not occupy the tail slot, or the crash
+	// that discarded it would also leave the catch-up cold — one
+	// header peek decides.
+	fillFrom := 0
+	if cacheBytes > 0 {
+		survivors := len(paths)
+		if n := len(paths); n > 0 {
+			if pf, perr := s.fs.OpenRead(paths[n-1]); perr == nil {
+				var hdr [headerLen]byte
+				hn, _ := readAtFull(pf, hdr[:], 0)
+				_ = pf.Close()
+				if !headerSurvives(hdr[:hn], seqs[n-1]) {
+					survivors--
+				}
+			}
+		}
+		fillFrom = survivors - int(cacheBytes/s.maxSize) - 1
+	}
+
+	// Sealed segments scan in parallel — every chain is independently
+	// seeded by its seq, so verification needs nothing from its
+	// neighbors; workers only read and buffer. Admission is WINDOWED:
+	// a worker launches only when fewer than GOMAXPROCS segments sit
+	// buffered ahead of the applier, and the applier folds each
+	// segment's ops the moment its turn arrives — memory rides at a
+	// window of segments' fold ops plus the running workers' read
+	// buffers, never the whole log's. Folds still apply strictly in
+	// seq order (REQ-wal-replay) and the lowest-seq refusal wins
+	// regardless of completion order. A worker panic (a parser bug —
+	// none is reachable today) translates to that segment's refusal:
+	// corruption never panics the open (REQ-wal-corruption-refusal).
+	nSealed := max(len(paths)-1, 0)
+	if nSealed > 0 {
+		sf0, oerr := s.fs.OpenRead(paths[0])
+		if oerr != nil {
+			return nil, false, false, false, oerr
+		}
+		var hdr0 [headerLen]byte
+		hn0, rerr := readAtFull(sf0, hdr0[:], 0)
+		_ = sf0.Close()
+		if rerr != nil {
+			return nil, false, false, false, rerr
+		}
+		if hn0 >= headerLen && binary.LittleEndian.Uint64(hdr0[:]) == segMagic {
+			if v := binary.LittleEndian.Uint16(hdr0[8:]); v != formatVer && v != 0 {
+				return nil, false, false, false, refutedf("wal: segment %q carries unknown format version %d", paths[0], v)
+			}
+		}
+		if !headerSurvives(hdr0[:hn0], seqs[0]) {
+			return nil, false, false, false, refutedf("wal: bad header in sealed segment %q", paths[0])
+		}
+		ciph, cerr := establishCipherFromHeader(hdr0[:], hasKey, keyVal, paths[0])
+		if cerr != nil {
+			return nil, false, false, false, cerr
+		}
+		s.cipher = ciph
+		ix.cipher = ciph
+		cipherEstablished = true
+	}
+	admitLimit := cacheAdmitLimit(cacheBytes)
+	if nSealed > 0 {
+		scans := make([]*segScan, nSealed)
+		done := make([]chan struct{}, nSealed)
+		for i := range done {
+			done[i] = make(chan struct{})
+		}
+		workers := max(runtime.GOMAXPROCS(0), 1)
+		if byBytes := int(maxReplayBufferBytes / s.maxSize); byBytes < workers {
+			workers = max(byBytes, 1)
+		}
+		window := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		cancel := make(chan struct{})
+		defer close(cancel)
+		var scanBufPool sync.Pool
+		scanBufPool.New = func() any {
+			b := make([]byte, 0, min(s.maxSize, replayChunk))
+			return &b
+		}
+		wg.Add(1)
+		go func() { // dispatcher: admission only; workers write their own slot
+			defer wg.Done()
+			for i := 0; i < nSealed; i++ {
+				select {
+				case <-cancel:
+					return
+				default:
+				}
+				select {
+				case window <- struct{}{}:
+				case <-cancel:
+					return
+				}
+				select {
+				case <-cancel:
+					return
+				default:
+				}
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					defer close(done[i])
+					defer func() {
+						if r := recover(); r != nil {
+							scans[i] = &segScan{err: fmt.Errorf("wal: segment %q replay panic: %v", paths[i], r)}
+						}
+					}()
+					bp := scanBufPool.Get().(*[]byte)
+					fillSeg := cacheBytes > 0 && i >= fillFrom
+					scans[i] = scanSealed(s.fs, paths[i], seqs[i], s.maxSize, s.cipher, fillSeg, admitLimit, bp)
+					if cap(*bp) <= maxRetainedScanBuf {
+						*bp = (*bp)[:0]
+						scanBufPool.Put(bp)
+					}
+				}(i)
+			}
+		}()
+		for i := 0; i < nSealed; i++ {
+			<-done[i]
+			sc := scans[i]
+			if sc.err != nil {
+				return nil, false, false, false, sc.err
+			}
+			meta := newSegMeta(seqs[i], paths[i])
+			fill := cacheBytes > 0 && i >= fillFrom
+			for _, op := range sc.ops {
+				applyOp(s, ix, cellsRS, meta, seqs[i], fill, admitLimit, true, op)
+			}
+			meta.size = int64(headerLen + sc.valid)
+			s.liveBytes.Add(meta.size)
+			s.sealed = append(s.sealed, meta)
+			scans[i] = nil // free the ops before admitting the next worker
+			<-window
+		}
+	}
+
+	// The final segment runs sequentially: its judgment can mutate the
+	// directory (residue discard) and its adoption takes the write
+	// handle (unless readOnly is true).
+	if n := len(paths); n > 0 {
+		i, p, seq := n-1, paths[n-1], seqs[n-1]
+		fillCache := cacheBytes > 0 && i >= fillFrom
+		sf, err := s.fs.OpenRead(p)
+		if err != nil {
+			return nil, false, false, false, err
+		}
+		// One speculative read serves header, prefix, and — for
+		// segments up to replayChunk — the whole record area in a
+		// single syscall.
+		spec := make([]byte, min(s.maxSize, replayChunk))
+		sn, err := readAtFull(sf, spec, 0)
+		if err != nil {
+			_ = sf.Close()
+			return nil, false, false, false, err
+		}
+		specEOF := sn < len(spec)
+		spec = spec[:sn]
+		magicOK := sn >= headerLen && binary.LittleEndian.Uint64(spec) == segMagic
+		if magicOK {
+			// A newer format's segment refuses at ANY position, final
+			// included — the magic is version-invariant, so destroying it
+			// could erase the very records whose refusal semantics the
+			// version bump protects. Version 0 is the one exception:
+			// reserved-invalid in EVERY generation (versions start at 1),
+			// it is producible only by a header write torn at exactly the
+			// magic/version boundary — rotation residue under any format,
+			// never acked — so it falls to the residue rules below
+			// (docs/specs/wal.md §5.2).
+			if v := binary.LittleEndian.Uint16(spec[8:]); v != formatVer && v != 0 {
+				_ = sf.Close()
+				return nil, false, false, false, fmt.Errorf("wal: segment %q carries unknown format version %d", p, v)
+			}
+		}
+		if !headerSurvives(spec[:min(sn, headerLen)], seq) {
+			// Rotation-crash residue: discard on Open (REQ-wal-residue-discard),
+			// or ignore zero-write with TornTail=true on Inspect (REQ-wal-inspect).
+			_ = sf.Close()
+			tornTail = true
+			if !readOnly {
+				if err := s.fs.Remove(p); err != nil {
+					return nil, false, false, false, err
+				}
+				if err := s.syncDir(s.dirf); err != nil {
+					return nil, false, false, false, err
+				}
+			}
+		} else {
+			if !cipherEstablished {
+				ciph, cerr := establishCipherFromHeader(spec[:headerLen], hasKey, keyVal, p)
+				if cerr != nil {
+					_ = sf.Close()
+					return nil, false, false, false, cerr
+				}
+				s.cipher = ciph
+				ix.cipher = ciph
+				cipherEstablished = true
+			} else if verr := verifyHeaderCipher(spec[:headerLen], s.cipher, p); verr != nil {
+				_ = sf.Close()
+				return nil, false, false, false, verr
+			}
+			meta := newSegMeta(seq, p)
+			mkFold := func(op segOp) error {
+				applyOp(s, ix, cellsRS, meta, seq, fillCache, admitLimit, false, op)
+				return nil
+			}
+			var chain, recCount uint64
+			var valid int
+			valid, chain, recCount, tornTail, err = scanFinal(sf, uint64(seq), uint64(seq), s.cipher, spec[headerLen:], specEOF,
+				func(r appendRec, off int64, seed, recSeq uint64) error {
+					return mkFold(segOp{kind: 'a', app: r, off: off, seed: seed, recSeq: recSeq})
+				},
+				func(c floorRec) error { return mkFold(segOp{kind: 'f', flr: c}) },
+				func(stream uint64) error { return mkFold(segOp{kind: 't', stream: stream}) },
+				func(stream uint64) error { return mkFold(segOp{kind: 's', stream: stream}) },
+				func(r installRec) error { return mkFold(segOp{kind: 'i', inst: r}) })
+			if err != nil {
+				_ = sf.Close()
+				return nil, false, false, false, err
+			}
+			if readOnly {
+				_ = sf.Close()
+			} else {
+				// Adoption (REQ-wal-final-tail): the final segment IS the
+				// active segment — appends resume at the chain stop under
+				// the replayed chain value. Bytes above the stop were never
+				// acked; the adoption mark below is what makes them dead
+				// (same chain root, same offsets — without the divergence a
+				// byte-identical backfill could revalidate them). The
+				// segment seals once, at its eventual rotation; its stamp
+				// stays untrusted until then (REQ-wal-seal-point). The
+				// replayed meta carries the segment's stream footprints,
+				// exactly as live writes would have accrued them.
+				wf, werr := s.fs.OpenWrite(p)
+				if werr != nil {
+					_ = sf.Close()
+					return nil, false, false, false, werr
+				}
+				s.setActiveFileLocked(wf)
+				s.size = int64(headerLen + valid)
+				s.chain = chain
+				s.recCount = recCount
+				s.active = meta
+				adopted = true
+				// The adoption mark: a fresh nonce diverges the digest
+				// chain from every value the previous life could produce,
+				// so first-life bytes above the stop can never revalidate —
+				// a byte-identical re-append (the raft backfill shape)
+				// chains through the mark and lands on different digests at
+				// every offset. The open never flushes it: the first ack's
+				// flush covers it (same file, one barrier), and a torn or
+				// vanished mark simply re-adopts under a new nonce. A
+				// segment without room for the mark seals now instead —
+				// rotation's fresh chain root breaks the reuse the same
+				// way.
+				var nb [8]byte
+				if _, rerr := rand.Read(nb[:]); rerr != nil {
+					_ = sf.Close()
+					_ = s.f.Close()
+					s.setActiveFileLocked(nil)
+					return nil, false, false, false, fmt.Errorf("wal: adoption nonce: %w", rerr)
+				}
+				markCap := recHdrLen + 9
+				if s.cipher != nil {
+					markCap += xaesOverhead
+				}
+				markBuf := adoptPayload(make([]byte, recHdrLen, markCap), binary.LittleEndian.Uint64(nb[:]))
+				if s.cipher != nil {
+					var serr error
+					markBuf, serr = s.cipher.sealRecord(markBuf[:recHdrLen], markBuf[recHdrLen:], uint64(seq), s.recCount)
+					if serr != nil {
+						_ = sf.Close()
+						_ = s.f.Close()
+						s.setActiveFileLocked(nil)
+						return nil, false, false, false, serr
+					}
+				}
+				mark, d := sealFrame(markBuf, 0, s.chain)
+				if s.size+int64(len(mark)) > s.maxSize {
+					// No room for the mark: seal now, exactly as rotation
+					// would — stamp, flush, close — and fall through to
+					// fresh provisioning; the successor's dirent fsync
+					// happens strictly after this flush (rotation order).
+					var stamp [8]byte
+					binary.LittleEndian.PutUint64(stamp[:], uint64(s.size))
+					_, werr := s.f.WriteAt(stamp[:], sealOff)
+					if werr == nil {
+						werr = s.syncFile(s.f)
+					}
+					cerr := s.f.Close()
+					s.setActiveFileLocked(nil)
+					if werr == nil {
+						werr = cerr
+					}
+					if werr != nil {
+						_ = sf.Close()
+						return nil, false, false, false, werr
+					}
+					s.sealed = append(s.sealed, meta)
+					adopted = false
+				} else {
+					if _, werr := s.f.WriteAt(mark, s.size); werr != nil {
+						_ = sf.Close()
+						_ = s.f.Close()
+						s.setActiveFileLocked(nil)
+						return nil, false, false, false, werr
+					}
+					s.size += int64(len(mark))
+					s.chain = d
+					s.recCount++
+					s.liveBytes.Add(int64(len(mark)))
+				}
+				_ = sf.Close()
+				meta.size = int64(headerLen + valid)
+				s.liveBytes.Add(meta.size)
+			}
+		}
+	}
+
+	// The §5.3 contradiction judgment, after the whole replay: every
+	// stream's live window must be contiguously provided.
+	if err := ix.validate(); err != nil {
+		if s.f != nil {
+			_ = s.f.Close() // the adopted active segment's write handle
+			s.setActiveFileLocked(nil)
+		}
+		return nil, false, false, false, err
+	}
+	return cellsRS, adopted, cipherEstablished, tornTail, nil
 }
 
 // spareLoop is the pre-warm creator: whenever no spare exists, it builds
@@ -3262,6 +3400,11 @@ func (s *segments) close() error {
 	s.readPins.closeAll()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer func() {
+		if s.cipher != nil {
+			s.cipher.zero()
+		}
+	}()
 	if perr := s.poisonErr(); perr != nil {
 		// A poisoned Close must not flush-and-ack: the final flush could
 		// succeed and vouch for durability the failed one already lost

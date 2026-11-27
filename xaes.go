@@ -46,9 +46,9 @@ type xaesCipher struct {
 }
 
 func newXAESCipher(key [xaesKeySize]byte, walID [xaesWalIDSize]byte) (*xaesCipher, error) {
+	defer clear(key[:])
 	aead, err := xaes.New(key[:])
 	if err != nil {
-		clear(key[:])
 		return nil, err
 	}
 
@@ -56,7 +56,7 @@ func newXAESCipher(key [xaesKeySize]byte, walID [xaesWalIDSize]byte) (*xaesCiphe
 	mac.Write([]byte(walKeyCheckDomain))
 	mac.Write(walID[:])
 	sum := mac.Sum(nil)
-	clear(key[:])
+	defer clear(sum)
 
 	c := &xaesCipher{
 		aead:  aead,
@@ -68,12 +68,21 @@ func newXAESCipher(key [xaesKeySize]byte, walID [xaesWalIDSize]byte) (*xaesCiphe
 }
 
 func newRandomXAESCipher(key [xaesKeySize]byte) (*xaesCipher, error) {
+	defer clear(key[:])
 	var walID [xaesWalIDSize]byte
 	if _, err := rand.Read(walID[:]); err != nil {
-		clear(key[:])
 		return nil, fmt.Errorf("wal: generate store id: %w", err)
 	}
 	return newXAESCipher(key, walID)
+}
+
+func (c *xaesCipher) zero() {
+	if c != nil {
+		if c.aead != nil {
+			c.aead.Zero()
+		}
+		clear(c.keyCheck[:])
+	}
 }
 
 func (c *xaesCipher) verifyKeyCheck(got []byte) bool {

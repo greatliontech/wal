@@ -221,7 +221,8 @@ resurrecting reclaimed records (REQ-wal-previous-life's premise).
 **REQ-wal-single-opener** (behavior): the store MUST enforce exactly
 one opener of the directory at a time: open takes a non-blocking
 exclusive lock on the directory (held for the store's lifetime,
-released by Close or opener death) and refuses when it is already held.
+released by Close or opener death) and refuses with `ErrLocked` when
+it is already held.
 
 > The exclusion is load-bearing, not hygiene — recovery mutates the
 > directory (§5's residue discards, the adoption mark, and the
@@ -474,6 +475,27 @@ The seq-order obligation binds the FOLD and the refusal judgment —
 the observable replay; verification reads are order-free (each
 segment's chain is independently seeded, REQ-wal-chain, so reading
 and digest verification may run in any order or in parallel).
+
+**REQ-wal-inspect** (behavior): `Inspect(dir, opts)` MUST execute a
+strictly read-only, zero-mutation replay of `dir` — issuing only a
+read-only `OpenDir` probe (closed immediately without locking or
+flushing), `Glob`, and `OpenRead` on the filesystem seam (zero
+directory creation, file creation, write opens, renames, removals,
+exclusive locks, preallocations, or device flushes, succeeding on
+read-only directories and `0444` segment files and without conflicting
+with a live opener's lock) — returning an error wrapping
+`fs.ErrNotExist` when `dir` does not exist, an error when `dir` cannot
+be opened as a directory, `ErrInvalidKey` on key or encryption-mode
+mismatch against a surviving segment (REQ-wal-encryption), and the same
+refusal errors as `Open` on format-version or corruption violations
+(REQ-wal-newer-version-refusal, REQ-wal-corruption-refusal), otherwise
+returning a `Summary` whose `Streams` reports each live
+(non-tombstoned) stream's `Last`, `Floor`, `Sealed`, and `Cell`
+(`HasCell`) — empty when no surviving segments or live streams exist —
+and whose `TornTail` is `true` iff the final `.seg` file fell to
+rotation-crash residue (REQ-wal-residue-discard, including when it is
+the sole `.seg` file in `dir`) or stopped at non-zero bytes rather than
+EOF or the zeroed-tail sentinel.
 
 ### 5.2 Legal chain stops and header discards
 

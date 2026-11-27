@@ -125,6 +125,28 @@ func Open(dir string, o Options) (*Store, error) {
 	return w, nil
 }
 
+// Inspect replays the WAL directory in dir strictly read-only — issuing only a
+// read-only OpenDir probe (closed immediately without locking or syncing),
+// Glob, and OpenRead on the filesystem seam, without creating directories,
+// opening writable handles, acquiring exclusive directory locks, removing
+// residue or spare files, or issuing device flushes (docs/specs/wal.md §5.1,
+// REQ-wal-inspect). Only Options.FS, Options.EncryptionKey, and
+// Options.SegmentSize (optional buffer-sizing hint; 0 uses the default bounded
+// scan window) are consulted.
+//
+// Inspect returns an error wrapping fs.ErrNotExist when dir does not exist, an
+// error when dir cannot be opened as a directory (for example, a regular file
+// path), ErrInvalidKey on encryption key or mode mismatch against a surviving
+// segment, and the same refusal errors as Open on format-version or corruption
+// violations. Otherwise Summary.Streams maps each live stream to its recovered
+// metadata (empty when no surviving segments or live streams exist) and
+// Summary.TornTail reports whether the final .seg file fell to rotation-crash
+// residue (including when it is the sole .seg file) or stopped at non-zero
+// bytes rather than EOF or the zeroed-tail sentinel.
+func Inspect(dir string, o Options) (Summary, error) {
+	return inspect(dir, o)
+}
+
 // appendSubmit is the shared submit stage of Append and AppendAsync:
 // the record written and indexed under the stream's serialized
 // region. Returns the record's flush seq; needsFlush is false for a
@@ -646,10 +668,10 @@ func (w *Store) Close() error {
 			<-w.scrubDone
 		}
 	})
-	err := w.seg.close()
 	w.scrubMu.Lock()
+	defer w.scrubMu.Unlock()
+	err := w.seg.close()
 	w.scrubBuf = nil
 	w.scrubTargets = nil
-	w.scrubMu.Unlock()
 	return err
 }

@@ -253,8 +253,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-single-opener"
-  content_hash: "e5b302e1e0e095687b49d214cbb396ff790f83a87958a36987582d8f1dee95de"
-  source_hash: "47fc45054d66d8b85c7d28de808641ce66dceb6bf9b79fb4191436373f5f44a7"
+  content_hash: "7bffff2d148e4cec9baacdda8ee172392656c87737ccef77a2373cd05ee894aa"
+  source_hash: "a4b23bed10ae40bee9ade79270f31ca50f904d91e51be60901d560ed16a320e0"
   backend: "go"
   symbol: "github.com/greatliontech/wal.TestSecondOpenerRefused"
   role: BINDING_ROLE_TESTS
@@ -2634,4 +2634,136 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "d442ff33ee5a27aed0bad97628698f62722b3388489e3e61a57381df911d918e"
   clause_ordinal: 1
+}
+
+bindings {
+  requirement_id: "REQ-wal-single-opener"
+  content_hash: "7bffff2d148e4cec9baacdda8ee172392656c87737ccef77a2373cd05ee894aa"
+  source_hash: "a4b23bed10ae40bee9ade79270f31ca50f904d91e51be60901d560ed16a320e0"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.Open"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b07b778d1c58ababfa672a7d0d616f8afb1db3b28a06f5b56483334ab011d088"
+}
+
+bindings {
+  requirement_id: "REQ-wal-single-opener"
+  content_hash: "7bffff2d148e4cec9baacdda8ee172392656c87737ccef77a2373cd05ee894aa"
+  source_hash: "a4b23bed10ae40bee9ade79270f31ca50f904d91e51be60901d560ed16a320e0"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestErrLockedAndConcurrentInspect"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "158c02f3bdc8a9d1f98e134937772f3c58bdac99bac85918584677ae8484c3cd"
+}
+
+bindings {
+  requirement_id: "REQ-wal-inspect"
+  content_hash: "4b5297c639ff0fd5690c0c23e1ebaaccbdedca1684b9a46f9ff99363c0a234d4"
+  source_hash: "9a620f2d3748f243a0e1527bf48c8e2d3aadc57f5af6bab6b3d1273f3917a90b"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.Inspect"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "76b287ee04788f91847c042b5390522674c9f804692ca2716a6038701b8b23ca"
+}
+
+bindings {
+  requirement_id: "REQ-wal-inspect"
+  content_hash: "4b5297c639ff0fd5690c0c23e1ebaaccbdedca1684b9a46f9ff99363c0a234d4"
+  source_hash: "9a620f2d3748f243a0e1527bf48c8e2d3aadc57f5af6bab6b3d1273f3917a90b"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestErrLockedAndConcurrentInspect"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "158c02f3bdc8a9d1f98e134937772f3c58bdac99bac85918584677ae8484c3cd"
+}
+
+bindings {
+  requirement_id: "REQ-wal-inspect"
+  content_hash: "4b5297c639ff0fd5690c0c23e1ebaaccbdedca1684b9a46f9ff99363c0a234d4"
+  source_hash: "9a620f2d3748f243a0e1527bf48c8e2d3aadc57f5af6bab6b3d1273f3917a90b"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestInspectMissingEmptyAndValidation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5a9f260a2b140054758b346566767b51d8fdde6f186098e680b3a0e708cac5bb"
+}
+
+bindings {
+  requirement_id: "REQ-wal-inspect"
+  content_hash: "4b5297c639ff0fd5690c0c23e1ebaaccbdedca1684b9a46f9ff99363c0a234d4"
+  source_hash: "9a620f2d3748f243a0e1527bf48c8e2d3aadc57f5af6bab6b3d1273f3917a90b"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestInspectStreamLifecycleReadOnlyMatrix"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4e90fed79460181fcf70ab3592ca174e6abfc92dd4382cdad64bd69e13f15538"
+}
+
+bindings {
+  requirement_id: "REQ-wal-inspect"
+  content_hash: "4b5297c639ff0fd5690c0c23e1ebaaccbdedca1684b9a46f9ff99363c0a234d4"
+  source_hash: "9a620f2d3748f243a0e1527bf48c8e2d3aadc57f5af6bab6b3d1273f3917a90b"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestInspectEncryptionAndCorruptionParity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "82fe062a3d1003a2e3120b75ba2d10fd7a4fab17a7dea29fe69aa921897fed8a"
+}
+
+bindings {
+  requirement_id: "REQ-wal-inspect"
+  content_hash: "4b5297c639ff0fd5690c0c23e1ebaaccbdedca1684b9a46f9ff99363c0a234d4"
+  source_hash: "9a620f2d3748f243a0e1527bf48c8e2d3aadc57f5af6bab6b3d1273f3917a90b"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestInspectTornTailMatrix"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "683297b5fddbb72568af170757f0cb74b3b9f72222600b49295199f848ad07ba"
+}
+
+bindings {
+  requirement_id: "REQ-wal-inspect"
+  content_hash: "4b5297c639ff0fd5690c0c23e1ebaaccbdedca1684b9a46f9ff99363c0a234d4"
+  source_hash: "9a620f2d3748f243a0e1527bf48c8e2d3aadc57f5af6bab6b3d1273f3917a90b"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestInspectMatchesOpenProperty"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "26964f661390392c22c3b721b88a2349178a01f9c561363cb8b358db62ecab76"
+}
+
+bindings {
+  requirement_id: "REQ-wal-inspect"
+  content_hash: "4b5297c639ff0fd5690c0c23e1ebaaccbdedca1684b9a46f9ff99363c0a234d4"
+  source_hash: "9a620f2d3748f243a0e1527bf48c8e2d3aadc57f5af6bab6b3d1273f3917a90b"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestReplayParallelSealedEarlyErrorDrainsWorkersAndFiles"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ea09ce271dac1b7126e1343fc82294a8733ee5bc4458eb96c131f3dc3671e4c3"
+}
+
+bindings {
+  requirement_id: "REQ-wal-corruption-refusal"
+  content_hash: "ff3479bea248831056877648eeb8d2bf800a21009359fce77f3af6ca0d7372fb"
+  source_hash: "9cdd08ff81c31ed7a4ba1987364931852b8e5c2f1becf5aaf48c710ec0bc0063"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestReplayParallelSealedEarlyErrorDrainsWorkersAndFiles"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ea09ce271dac1b7126e1343fc82294a8733ee5bc4458eb96c131f3dc3671e4c3"
+  clause_ordinal: 2
+}
+
+bindings {
+  requirement_id: "REQ-wal-encryption"
+  content_hash: "07ec820c9a16935b79a71b0a0562ce83f550dc25432d4e27f0ecdbe96e4b2a32"
+  source_hash: "7763053cbdb3610d29cf07c9efcf9ce9a9b9a4b419bcaea37dc2cdb2d4c723ff"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestEncryptedCipherZeroingLifecycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "13b52195d09c5bc38195d822c44ef2f760a7b7ecece429992e090d28a5ba8820"
+  clause_ordinal: 3
+}
+
+bindings {
+  requirement_id: "REQ-wal-close"
+  content_hash: "a418247ef2ab147ebc966482d5384d6afe2f8b879ea49fc0eaf2e7d21e803ace"
+  source_hash: "360c1418e104f929e1e7c282030646cac9d3155696251f574a407b3282a2df36"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestEncryptedCipherZeroingLifecycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "13b52195d09c5bc38195d822c44ef2f760a7b7ecece429992e090d28a5ba8820"
 }
