@@ -82,6 +82,7 @@ type Metrics struct {
 // Metrics snapshots the surface. Counters are monotone for the store's
 // lifetime; gauges are instantaneous.
 func (w *Store) Metrics() Metrics {
+	w.checkInit()
 	s := w.seg
 	m := Metrics{
 		Flushes:       s.fsyncs.Load(),
@@ -101,7 +102,7 @@ func (w *Store) Metrics() Metrics {
 		PoisonCause:   s.poisonErr(),
 	}
 	if since := s.flushSince.Load(); since != 0 {
-		m.FlushInFlightAge = time.Since(walEpoch) - time.Duration(since)
+		m.FlushInFlightAge = max(time.Since(s.epoch)-time.Duration(since), 0)
 	}
 	m.Poisoned = m.PoisonCause != nil
 	s.mu.Lock()
@@ -124,14 +125,12 @@ func (w *Store) Metrics() Metrics {
 // FlushSignal reads the flush instruments alone — the count of
 // physical flushes, the duration EMA, and the age of the oldest
 // in-flight flush (zero when none) — without the full Metrics
-// snapshot's locks: the trio is the input to latency-sensitive
-// consumers that sample on a tight cadence; the in-flight age is
-// what makes a flush stalled ACROSS sampling intervals visible while
-// it stalls.
+// snapshot's locks.
 func (w *Store) FlushSignal() (flushes int64, ema, stalled time.Duration) {
+	w.checkInit()
 	s := w.seg
 	if since := s.flushSince.Load(); since != 0 {
-		stalled = time.Since(walEpoch) - time.Duration(since)
+		stalled = max(time.Since(s.epoch)-time.Duration(since), 0)
 	}
 	return s.fsyncs.Load(), time.Duration(s.flushEMA.Load()), stalled
 }

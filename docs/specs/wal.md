@@ -166,21 +166,28 @@ or appends to other streams:
   installation, a published state cell, or an active or preemptive
   seal; never-written streams, removed streams, and streams touched
   only by rejected writes are excluded.
-- `ScanLive(fn)`: captures an atomic point-in-time snapshot of all
+- `ScanLive(ctx, fn)`: captures an atomic point-in-time snapshot of all
   streams' live entry ranges above their floors and delivers every live
   entry `(floor, last]` in strictly ascending `Index` order per stream
   in a single sequential pass across the referenced segments (emitting
   no compacted, tombstoned, or rewind-superseded entries), detaching
-  entry payloads from internal scan buffers and stopping early with
+  entry payloads from internal scan buffers, honoring `ctx` cancellation
+  between reads without latching the store, and stopping early with
   `fn`'s error if `fn` returns non-nil.
 
 **REQ-wal-close** (behavior): `Close` MUST flush any not-yet-flushed
 records (a clean Close therefore makes lazy cell writes durable —
 except in the no-flush mode, REQ-wal-noflush-mode), then release the
 store; crash durability remains defined by acked classes, and only a
-clean close adds this final barrier. A write reaching the store after
-Close returns refuses loudly with a distinguishable error — a
-released store is a refusal state, never undefined behavior.
+clean close adds this final barrier. `Close` is idempotent. Once `Close`
+begins, every operational read (`First`, `Last`, `Epoch`, `Entries`,
+`CellOf`, `FloorMeta`, `Sealed`, `Streams`, `ScanLive`,
+`ReclaimBlockers`), write (`Append`, `AppendAsync`, `SetFloor`,
+`Install`, `Seal`, `Remove`), and `Scrub` reaching the store refuses
+loudly with `ErrClosed` (with any sticky poison latch taking precedence
+per REQ-wal-poison-latch) — a released store is a refusal state, never
+undefined behavior — while the observability surface (`Stats`, `Metrics`,
+`FlushSignal`, `FlushEMA`, `DurableSeq`, `Poisoned`) stays readable.
 
 > `Stats` and `Metrics` are the observability surface (§9).
 
@@ -297,9 +304,11 @@ CSPRNG-rooted nonces and domain-separated `AAD = "wal1" || wal_id[16]
 || u64(segment_epoch) || u64(record_seq)` (`record_seq` = 0-based
 record ordinal within the segment) under these rules:
 
-- Leaving the encryption key unset leaves the unencrypted path
-  untouched (`encrypted = 0`, zero `wal_id` and `key_check`, verbatim
-  frame body, zero cipher overhead).
+- Leaving the encryption key empty (`len == 0`) leaves the unencrypted
+  path untouched (`encrypted = 0`, zero `wal_id` and `key_check`,
+  verbatim frame body, zero cipher overhead); passing a non-empty slice
+  whose length is not 32 bytes refuses at open and inspect with
+  `ErrInvalidKey`.
 - A fresh encrypted store mints a 16-byte CSPRNG `wal_id`, computes
   `key_check = HMAC-SHA256(key, "greatliontech-wal-v1-keycheck" || wal_id)[:16]`,
   and writes both identically into every segment header of the store;
@@ -454,8 +463,9 @@ function of the directory contents: repeated opens of the same bytes
 yield the same state, and recovery never mutates a record byte at or
 below any chain stop (no truncation; the chain stop is deterministic)
 — its only mutations are the discard of never-acked residue files
-(REQ-wal-residue-discard), stale-spare removal (REQ-wal-inert-files;
-spares hold no live data, so recovered state is unaffected), the
+(REQ-wal-residue-discard), stale-spare and excess-pool removal
+(REQ-wal-inert-files; spares and pool files hold no live data, so
+recovered state is unaffected), the
 adoption mark (REQ-wal-final-tail) — written at the chain stop, above
 every record byte, so the served state is unchanged; the nonce makes
 repeated opens differ in bytes above the stop, never in state — and,
@@ -466,7 +476,9 @@ sealing path).
 
 ### 5.1 Replay
 
-**REQ-wal-replay** (behavior): segments MUST replay in seq order, and
+**REQ-wal-replay** (behavior): `Open(ctx, dir, opts)` MUST replay
+segments in seq order (honoring `ctx` cancellation during directory
+durability walks, replay scans, and inline segment warming), and
 within a segment records replay in chain order until the chain stops
 (sentinel, short frame, or digest mismatch), folding records per
 stream: entries with rewind semantics, floors by maximum index, state
@@ -478,8 +490,9 @@ the observable replay; verification reads are order-free (each
 segment's chain is independently seeded, REQ-wal-chain, so reading
 and digest verification may run in any order or in parallel).
 
-**REQ-wal-inspect** (behavior): `Inspect(dir, opts)` MUST execute a
-strictly read-only, zero-mutation replay of `dir` — issuing only a
+**REQ-wal-inspect** (behavior): `Inspect(ctx, dir, opts)` MUST execute a
+strictly read-only, zero-mutation replay of `dir` (honoring `ctx`
+cancellation during replay scans) — issuing only a
 read-only `OpenDir` probe (closed immediately without locking or
 flushing), `Glob`, and `OpenRead` on the filesystem seam (zero
 directory creation, file creation, write opens, renames, removals,
@@ -487,8 +500,9 @@ exclusive locks, preallocations, or device flushes, succeeding on
 read-only directories and `0444` segment files and without conflicting
 with a live opener's lock) — returning an error wrapping
 `fs.ErrNotExist` when `dir` does not exist, an error when `dir` cannot
-be opened as a directory, `ErrInvalidKey` on key or encryption-mode
-mismatch against a surviving segment (REQ-wal-encryption), and the same
+be opened as a directory, `ErrInvalidKey` on key-length, key, or
+encryption-mode mismatch against a surviving segment
+(REQ-wal-encryption), and the same
 refusal errors as `Open` on format-version or corruption violations
 (REQ-wal-newer-version-refusal, REQ-wal-corruption-refusal), otherwise
 returning a `Summary` whose `Streams` reports each live
@@ -550,7 +564,8 @@ residue of rotation and MUST be discarded (removed, directory-fsynced)
   only from the first record flush onward.
 
 **REQ-wal-newer-version-refusal** (behavior): a segment carrying the
-known magic with an unknown nonzero version MUST refuse the open at
+known magic with an unknown nonzero version MUST refuse the open (wrapping
+`ErrCorrupt`) at
 any position, final included — an old reader never destroys a newer format's
 segment (it may carry the very records, such as the seal, whose
 refusal semantics the version bump exists to protect); the magic is
@@ -560,8 +575,8 @@ newer-format segments and rotation residue distinguishable.
 ### 5.3 Corruption refusal
 
 **REQ-wal-corruption-refusal** (invariant): corruption MUST refuse the
-open with an error — never a panic, never silent data loss, never
-silently absorbed — on any of:
+open with an error wrapping `ErrCorrupt` — never a panic, never silent
+data loss, never silently absorbed — on any of:
 
 - a verified frame whose body fails AEAD authentication (when
   encrypted, REQ-wal-encryption) or whose payload fails to parse or
@@ -586,7 +601,9 @@ silently absorbed — on any of:
 - a non-final segment with an invalid header;
 - a surviving segment whose encryption flag, `wal_id`, or `key_check`
   disagrees with the store's established encryption identity
-  (REQ-wal-encryption).
+  (REQ-wal-encryption);
+- a non-canonical `.seg` or `.pool` filename in the store directory
+  (REQ-wal-dir-layout).
 
 The refusal guarantee is scoped to EVIDENCED corruption: damage that
 erases every trace of a stream — its records, cells, floors, and
@@ -597,45 +614,59 @@ final-header rot (§5.2): an external manifest would only relocate
 the erasure target, not close it.
 
 **REQ-wal-cold-read** (behavior): read-path corruption (a cold read
-whose chain, AEAD authentication, or parse fails against bytes that
-verified at open) MUST error the read — it never serves wrong bytes —
+whose chain, AEAD authentication, parse, or provider coverage fails
+against bytes that verified at open) MUST error the read with an error
+wrapping `ErrCorrupt` — it never serves wrong bytes —
 without latching the store (REQ-wal-poison-latch): every cold read
 verifies independently, so no other served state's trustworthiness is
 in doubt.
 
 ### 5.4 The background scrub
 
-Bytes that verified at open can rot under a sealed chain while the
+Bytes that verified at open can rot under a sealed chain or inside the
+active segment's already-written prefix while the
 store runs; without an audit, the refusal above fires only at the
 NEXT open — after the window in which the embedder could have
 re-replicated from peers has been wasted. The scrub pulls that
 verdict forward.
 
-**REQ-wal-scrub** (behavior): the store MUST provide an integrity
-scrub over the sealed in-service segments: one pass re-verifies each
-against exactly the open-time sealed-segment judgment
-(REQ-wal-corruption-refusal's header, chain, and both-direction
+**REQ-wal-scrub** (behavior): `Scrub(ctx)` MUST provide an integrity
+scrub over all in-service segments (honoring `ctx` cancellation
+between reads and while waiting for serialization): each sealed
+in-service segment is re-verified against exactly the open-time
+sealed-segment judgment (REQ-wal-corruption-refusal's header,
+encryption identity, chain, AEAD/payload parse, and both-direction
 exact-seal-point-stop clauses — never a weaker check: a scrub that
 passes what open would refuse merely defers the refusal to the next
-open). A pass is observationally pure on healthy segments — it
+open), and the active segment's snapshotted written prefix
+(`[0, activeEnd)`) is verified for header validity, encryption
+identity, exact chain coverage through `activeEnd`, and AEAD/payload
+validity. A pass is observationally pure on healthy segments — it
 serves nothing, folds nothing, repairs nothing, writes nothing, and
 never blocks the write path (reads are concurrent under
-REQ-wal-concurrency); bytes past a seal point stay dead exactly as
-at open. A segment reclaimed while a pass runs is dead and judged
-by neither side — a finding is reported only against a segment
-still in service at report time.
+REQ-wal-concurrency); bytes past a sealed segment's seal point or past
+the active segment's snapshotted `activeEnd` are not judged. A segment
+reclaimed while a pass runs is dead and judged by neither side — a
+finding is reported only against a segment still in service at report
+time. `Scrub(ctx)` returns a non-nil error whenever any finding or
+read failure is recorded (`len(rep.Findings) > 0 || len(rep.Errors) > 0`),
+wrapping `ErrCorrupt` whenever `len(rep.Findings) > 0`.
 
 **REQ-wal-scrub-verdict** (invariant): a scrub finding MUST latch
 the store (REQ-wal-poison-latch, with the finding as the original
-error) when the refuted segment still backs served state — it holds
-a live stream's entries above the floor, or a pin (the newest state
-cell, floor, install, or seal record of a live stream; the
-reclamation calculus's own judgment, §6.1) — because the store is
-then serving in-memory state whose durable backing is refuted,
-exactly the doubt the latch exists to stop. A finding against a
-fully-dead segment (reclaimable; nothing served depends on it)
-reports without latching — the same discrimination that keeps
-REQ-wal-cold-read latch-free, applied to the audit.
+error) when the refuted segment is still the active segment or still
+durably backs served state — it holds a live stream's entries above
+the floor, or a pin (the newest state cell, floor, install, or seal
+record of a live stream; the reclamation calculus's own judgment,
+§6.1), or any unpinning state that moved live data past it is not yet
+flush-covered (`> DurableSeq`) — because the store is then serving
+state or appending onto an active chain whose durable backing is
+refuted, exactly the doubt the latch exists to stop. A finding
+against a sealed segment whose superseding unpinning state is fully
+flush-covered (`Dead: true`; reclaimable on disk, nothing served or
+crash-recoverable depends on it) reports and returns an error
+wrapping `ErrCorrupt` without latching — the same discrimination that
+keeps REQ-wal-cold-read latch-free, applied to the audit.
 
 Scheduling is the embedder's or the store's: the pass is a
 synchronous verb, and a configured cadence (§9) runs it from a
@@ -703,11 +734,13 @@ TestStaleCellRefreshKeepsAuthoritativePin).
 ### 6.3 Recycling and warming
 
 **REQ-wal-recycle** (behavior): a rotation MUST prefer, in order: a
-warmed spare (if pre-warming is on), a pool file, an inline-created
+pool file, a warmed spare (if pre-warming is on), an inline-created
 file — with fresh files preallocated and zero-filled before service,
 recycled files warm from their prior life and re-headered (new epoch,
 their stale contents unreadable by construction, REQ-wal-chain), and
-the pool never growing past its configured depth.
+the pool never growing past its configured depth (`PoolDepth < 0`
+disables pooling, and `Open` unlinks any pre-existing `.pool` files
+above the configured depth after establishing the seq watermark).
 
 ## 7. Concurrency contract
 
@@ -789,9 +822,7 @@ concurrency contract:
   the bytes (enforced by TestCloseStraddleSyncStageFailsLoud;
   the write-stage refusal by TestWriteAfterCloseRefuses), and the
   active fd is never closed under an in-flight flush (enforced by
-  TestCloseWaitsOutInFlightFlush). After such a breach the store may
-  latch with `ErrClosed` as the reported cause — a contract-breach
-  latch, the one non-device cause §8's poison surface can carry.
+  TestCloseWaitsOutInFlightFlush).
 
 **REQ-wal-flush-progress** (invariant): a pending durable operation
 MUST make progress to its barrier without waiting on future work:
@@ -864,13 +895,17 @@ prewarm_served + warm_stalls`:
   cause).
 
 **REQ-wal-config-scale-free** (behavior): every configuration knob
-MUST be a measured-tradeoff-curve choice, never an assumed deployment
-size — segment size, sync mode, pre-warming, pool depth, entry-cache
-budget, the scrub cadence (zero = no background scrub; the pass stays
-callable either way, REQ-wal-scrub), the optional encryption key
-(`nil` = unencrypted, REQ-wal-encryption), the optional Darwin
-host-buffer `fsync` opt-down (`false` = full media durability via
-`F_FULLFSYNC` on Darwin; no-op elsewhere), and the no-durability mode
+MUST be a measured-tradeoff-curve choice with safe zero-value defaults:
+segment size (`0` defaults to `64 MiB`, `DefaultSegmentSize`, with a
+`256`-byte `MinSegmentSize` lower bound), sync mode, pre-warming, pool
+depth (`0` defaults to `4`; `< 0` disables pooling), entry-cache
+budget (`0` defaults to `16 MiB`; `< 0` disables caching), the scrub
+cadence (zero = no background scrub; the pass stays callable either
+way, REQ-wal-scrub), the optional encryption key (`len == 0` =
+unencrypted, `len == 32` = encrypted, any other length refuses with
+`ErrInvalidKey`, REQ-wal-encryption), the optional Darwin host-buffer
+`fsync` opt-down (`false` = full media durability via `F_FULLFSYNC` on
+Darwin; no-op elsewhere), and the no-durability mode
 (REQ-wal-noflush-mode) — with the
 default sync mode (the zero value) the group-commit wave, whose
 formation window is bounded by a fraction of observed flush duration

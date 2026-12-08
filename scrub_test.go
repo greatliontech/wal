@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -23,7 +24,7 @@ func scrubStore(t *testing.T, o Options) (*Store, string) {
 	if o.SegmentSize == 0 {
 		o.SegmentSize = 4096
 	}
-	w, err := Open(dir, testOptions(o))
+	w, err := Open(context.Background(), dir, testOptions(o))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,12 +87,12 @@ func flipRecordByte(t *testing.T, path string) {
 func TestScrubCleanPassIsPure(t *testing.T) {
 	w, dir := scrubStore(t, Options{})
 	sealed := sealedSegPaths(t, dir)
-	rep, err := w.Scrub()
+	rep, err := w.Scrub(context.Background())
 	if err != nil {
 		t.Fatalf("clean scrub: %v", err)
 	}
-	if rep.Segments != len(sealed) || len(rep.Findings) != 0 || len(rep.Errors) != 0 {
-		t.Fatalf("clean scrub report: %+v, want %d clean segments and nothing else", rep, len(sealed))
+	if rep.Segments != len(sealed)+1 || len(rep.Findings) != 0 || len(rep.Errors) != 0 {
+		t.Fatalf("clean scrub report: %+v, want %d clean segments (sealed + active) and nothing else", rep, len(sealed)+1)
 	}
 	if rep.Bytes == 0 {
 		t.Fatal("clean scrub verified zero bytes over sealed segments")
@@ -123,7 +124,7 @@ func TestScrubRefutationOnLoadBearingSegmentPoisons(t *testing.T) {
 	w, dir := scrubStore(t, Options{})
 	sealed := sealedSegPaths(t, dir)
 	flipRecordByte(t, sealed[0])
-	rep, err := w.Scrub()
+	rep, err := w.Scrub(context.Background())
 	if err == nil {
 		t.Fatalf("scrub over rotted live segment: nil error, report %+v", rep)
 	}
@@ -141,7 +142,7 @@ func TestScrubRefutationOnLoadBearingSegmentPoisons(t *testing.T) {
 	if aerr := w.Append(7, []Entry{{Index: 25, Epoch: 1, Payload: []byte("x")}}, nil, Durable); !errors.Is(aerr, err) && aerr.Error() != err.Error() {
 		t.Fatalf("post-latch append error %v, want the finding %v", aerr, err)
 	}
-	if _, rerr := w.Scrub(); rerr == nil || rerr.Error() != err.Error() {
+	if _, rerr := w.Scrub(context.Background()); rerr == nil || rerr.Error() != err.Error() {
 		t.Fatalf("post-latch scrub error %v, want the finding %v", rerr, err)
 	}
 	if m := w.Metrics(); !m.Poisoned || m.ScrubFindings != 1 {
@@ -157,7 +158,7 @@ func TestScrubRefutationOnLoadBearingSegmentPoisons(t *testing.T) {
 func TestScrubRefutationOnDeadSegmentReportsWithoutLatch(t *testing.T) {
 	dir := testStoreDir(t)
 	ffs := newFaultFS()
-	w, err := Open(dir, Options{SegmentSize: 4096, FS: ffs})
+	w, err := Open(context.Background(), dir, Options{SegmentSize: 4096, FS: ffs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,9 +194,9 @@ func TestScrubRefutationOnDeadSegmentReportsWithoutLatch(t *testing.T) {
 		t.Fatal("a failed reclamation rename latched the store")
 	}
 	flipRecordByte(t, sealed[0])
-	rep, err := w.Scrub()
-	if err != nil {
-		t.Fatalf("scrub with dead rot: %v (report %+v)", err, rep)
+	rep, err := w.Scrub(context.Background())
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("scrub with dead rot: err = %v, want ErrCorrupt (report %+v)", err, rep)
 	}
 	if len(rep.Findings) != 1 || !rep.Findings[0].Dead {
 		t.Fatalf("findings: %+v, want one dead finding", rep.Findings)
@@ -241,7 +242,7 @@ func TestScrubRefusesRegressedStampLikeOpen(t *testing.T) {
 	if _, err := f.WriteAt(stamp, sealOff); err != nil {
 		t.Fatal(err)
 	}
-	rep, serr := w.Scrub()
+	rep, serr := w.Scrub(context.Background())
 	if serr == nil {
 		t.Fatalf("scrub over regressed stamp: nil error, report %+v", rep)
 	}
@@ -258,7 +259,7 @@ func TestScrubRefusesRegressedStampLikeOpen(t *testing.T) {
 // the loop cleanly.
 func TestScrubBackgroundCadence(t *testing.T) {
 	dir := testStoreDir(t)
-	w, err := Open(dir, testOptions(Options{SegmentSize: 4096, ScrubEvery: 2 * time.Millisecond}))
+	w, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4096, ScrubEvery: 2 * time.Millisecond}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +292,7 @@ func TestScrubBackgroundCadence(t *testing.T) {
 func TestScrubReadFailureReportsAndNeverLatches(t *testing.T) {
 	dir := testStoreDir(t)
 	ffs := newFaultFS()
-	w, err := Open(dir, Options{SegmentSize: 4096, FS: ffs})
+	w, err := Open(context.Background(), dir, Options{SegmentSize: 4096, FS: ffs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,9 +310,9 @@ func TestScrubReadFailureReportsAndNeverLatches(t *testing.T) {
 		}
 		return nil
 	})
-	rep, err := w.Scrub()
-	if err != nil {
-		t.Fatalf("scrub with unreadable segment: %v", err)
+	rep, err := w.Scrub(context.Background())
+	if err == nil || errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "injected: unreadable segment") {
+		t.Fatalf("scrub with unreadable segment: err = %v, want wrapped read error without ErrCorrupt", err)
 	}
 	if len(rep.Errors) != 1 || len(rep.Findings) != 0 {
 		t.Fatalf("report: %+v, want one read error and no findings", rep)
@@ -331,7 +332,7 @@ func TestScrubReadFailureReportsAndNeverLatches(t *testing.T) {
 func TestScrubSkipsVanishedSegment(t *testing.T) {
 	dir := testStoreDir(t)
 	ffs := newFaultFS()
-	w, err := Open(dir, Options{SegmentSize: 4096, FS: ffs})
+	w, err := Open(context.Background(), dir, Options{SegmentSize: 4096, FS: ffs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,15 +350,15 @@ func TestScrubSkipsVanishedSegment(t *testing.T) {
 		}
 		return nil
 	})
-	rep, err := w.Scrub()
+	rep, err := w.Scrub(context.Background())
 	if err != nil {
 		t.Fatalf("scrub with vanished segment: %v", err)
 	}
 	if len(rep.Findings) != 0 || len(rep.Errors) != 0 {
 		t.Fatalf("report: %+v, want the vanished segment judged by neither side", rep)
 	}
-	if rep.Segments != len(sealed)-1 {
-		t.Fatalf("segments verified: %d, want %d (the vanished one skipped)", rep.Segments, len(sealed)-1)
+	if rep.Segments != len(sealed) {
+		t.Fatalf("segments verified: %d, want %d (active plus sealed minus the vanished one)", rep.Segments, len(sealed))
 	}
 	if w.Poisoned() {
 		t.Fatal("a vanished segment latched the store")
@@ -384,7 +385,7 @@ func TestScrubRefutationOnSegmentReclaimedBeforeVerdict(t *testing.T) {
 			t.Errorf("gate remove: %v", err)
 		}
 	}
-	rep, err := w.Scrub()
+	rep, err := w.Scrub(context.Background())
 	if err != nil {
 		t.Fatalf("scrub racing reclamation: %v (report %+v)", err, rep)
 	}
@@ -413,7 +414,7 @@ func TestScrubVerdictProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		dir := t.TempDir()
 		ffs := newFaultFS()
-		w, err := Open(dir, Options{SegmentSize: 4096, FS: ffs})
+		w, err := Open(context.Background(), dir, Options{SegmentSize: 4096, FS: ffs})
 		if err != nil {
 			rt.Fatal(err)
 		}
@@ -493,34 +494,28 @@ func TestScrubVerdictProperty(t *testing.T) {
 			})
 		}
 
-		rep, serr := w.Scrub()
+		rep, serr := w.Scrub(context.Background())
 		switch world {
 		case "clean":
 			if serr != nil || len(rep.Findings) != 0 || len(rep.Errors) != 0 || w.Poisoned() {
 				rt.Fatalf("clean world: rep=%+v err=%v poisoned=%v", rep, serr, w.Poisoned())
 			}
-			if rep.Segments != len(sealed) {
-				rt.Fatalf("clean world verified %d of %d", rep.Segments, len(sealed))
+			if rep.Segments != len(sealed)+1 {
+				rt.Fatalf("clean world verified %d of %d", rep.Segments, len(sealed)+1)
 			}
 		case "rot-live":
-			// A flip may leave the chain verifying (a payload byte
-			// flip always refutes, but header-area or dead-record
-			// bytes can be absorbed only if the digest still matches
-			// — with XXH3 over the payload a flip below the seal
-			// always refutes SOME frame). The verdict: latched with
-			// the finding.
-			if serr == nil || !w.Poisoned() || len(rep.Findings) != 1 || rep.Findings[0].Dead {
+			if serr == nil || !errors.Is(serr, ErrCorrupt) || !w.Poisoned() || len(rep.Findings) != 1 || rep.Findings[0].Dead {
 				rt.Fatalf("live rot: rep=%+v err=%v poisoned=%v", rep, serr, w.Poisoned())
 			}
 		case "rot-dead":
-			if serr != nil || w.Poisoned() {
-				rt.Fatalf("dead rot latched or errored: rep=%+v err=%v", rep, serr)
+			if !errors.Is(serr, ErrCorrupt) || w.Poisoned() {
+				rt.Fatalf("dead rot: rep=%+v err=%v poisoned=%v, want ErrCorrupt without latch", rep, serr, w.Poisoned())
 			}
 			if len(rep.Findings) != 1 || !rep.Findings[0].Dead {
 				rt.Fatalf("dead rot findings: %+v", rep.Findings)
 			}
 		case "read-fail":
-			if serr != nil || w.Poisoned() || len(rep.Findings) != 0 {
+			if serr == nil || errors.Is(serr, ErrCorrupt) || w.Poisoned() || len(rep.Findings) != 0 {
 				rt.Fatalf("read failure judged: rep=%+v err=%v poisoned=%v", rep, serr, w.Poisoned())
 			}
 			if len(rep.Errors) != 1 {

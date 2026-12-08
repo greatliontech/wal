@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
@@ -20,7 +21,7 @@ import (
 // floor-advance-without-drain rests on it).
 func TestSameStreamOverlapTrapsLoud(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -106,7 +107,7 @@ func TestSameStreamOverlapTrapsLoud(t *testing.T) {
 // and replay would then refuse a log the live store acked.
 func TestAppendRejections(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -154,7 +155,7 @@ func TestAppendRejections(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -170,14 +171,14 @@ func TestAppendRejections(t *testing.T) {
 // with the handle: after Close (or opener death) the directory opens.
 func TestSecondOpenerRefused(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	if err := st.Append(1, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
 		t.Fatalf("append: %v", err)
 	}
-	if st2, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10})); !errors.Is(err, ErrLocked) {
+	if st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10})); !errors.Is(err, ErrLocked) {
 		if st2 != nil {
 			_ = st2.Close()
 		}
@@ -190,7 +191,7 @@ func TestSecondOpenerRefused(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st3, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st3, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("reopen after Close refused: %v", err)
 	}
@@ -200,23 +201,46 @@ func TestSecondOpenerRefused(t *testing.T) {
 	}
 }
 
-// TestOpenRequiresSegmentSize: SegmentSize has no zero-value default —
-// deliberately, every size being a measured choice — so a zero or
-// header-sized value must refuse loudly at Open, never surface as a
-// raw preallocation errno downstream.
+// TestOpenRequiresSegmentSize pins Options.SegmentSize default and bounds:
+// 0 defaults to DefaultSegmentSize (64 MiB), values >= MinSegmentSize (256 B)
+// succeed, and negative or positive sub-minimum values (< MinSegmentSize)
+// refuse loudly at Open and Inspect.
 func TestOpenRequiresSegmentSize(t *testing.T) {
-	for _, sz := range []int64{0, headerLen} {
-		_, err := Open(testStoreDir(t), Options{SegmentSize: sz})
-		if err == nil || !strings.Contains(err.Error(), "SegmentSize") {
-			t.Fatalf("SegmentSize=%d: err=%v, want a loud SegmentSize requirement", sz, err)
+	for _, sz := range []int64{-4096, -1, 1, headerLen, MinSegmentSize - 1} {
+		if _, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: sz})); err == nil || !strings.Contains(err.Error(), "SegmentSize") {
+			t.Fatalf("Open(SegmentSize=%d): err=%v, want loud SegmentSize refusal", sz, err)
 		}
+		if _, err := Inspect(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: sz})); err == nil || !strings.Contains(err.Error(), "SegmentSize") {
+			t.Fatalf("Inspect(SegmentSize=%d): err=%v, want loud SegmentSize refusal", sz, err)
+		}
+	}
+	stMin, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: MinSegmentSize}))
+	if err != nil {
+		t.Fatalf("Open(MinSegmentSize=%d): %v", MinSegmentSize, err)
+	}
+	if stMin.seg.maxSize != MinSegmentSize {
+		t.Fatalf("MinSegmentSize maxSize = %d, want %d", stMin.seg.maxSize, MinSegmentSize)
+	}
+	_ = stMin.Close()
+
+	// Verify SegmentSize == 0 defaults to DefaultSegmentSize (64 MiB) using an
+	// in-memory/no-sync seam without zero-filling 64 MiB on physical disk twice.
+	stDef, err := Open(context.Background(), testStoreDir(t), testOptions(Options{}))
+	if err != nil {
+		t.Fatalf("Open(default SegmentSize=0): %v", err)
+	}
+	if stDef.seg.maxSize != DefaultSegmentSize {
+		t.Fatalf("default maxSize = %d, want DefaultSegmentSize (%d)", stDef.seg.maxSize, DefaultSegmentSize)
+	}
+	if err := stDef.Close(); err != nil {
+		t.Fatalf("Close(default SegmentSize): %v", err)
 	}
 }
 
 // REQ-wal-close: a released store is a refusal state — a write after
 // Close errors distinguishably, never undefined behavior.
 func TestWriteAfterCloseRefuses(t *testing.T) {
-	st, err := Open(testStoreDir(t), Options{SegmentSize: 4 << 10})
+	st, err := Open(context.Background(), testStoreDir(t), Options{SegmentSize: 4 << 10})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

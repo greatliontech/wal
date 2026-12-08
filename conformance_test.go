@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"errors"
 	"math"
 	"os"
@@ -24,26 +25,50 @@ const testSegSize = 4 << 10
 
 type openFn func(dir string) (*Store, error)
 
-var storeCandidates = map[string]openFn{
-	"wave": func(dir string) (*Store, error) {
-		return Open(dir, testOptions(Options{SegmentSize: testSegSize, Prewarm: true}))
-	},
-	"pipe": func(dir string) (*Store, error) {
-		// adaptive window (SyncWindow 0), so the timer+EMA path is under
-		// the model too
-		return Open(dir, testOptions(Options{SegmentSize: testSegSize, Pipe: true, Prewarm: true}))
-	},
-	"cold": func(dir string) (*Store, error) {
-		// cache disabled: EVERY entry read goes through the cold segment
-		// path (provider ranges + chain-verified scans) under the model
-		return Open(dir, testOptions(Options{SegmentSize: testSegSize, CacheBytes: -1}))
-	},
-	"encrypted-wave": func(dir string) (*Store, error) {
-		return Open(dir, testOptions(Options{SegmentSize: testSegSize, Prewarm: true, EncryptionKey: testEncKey(0x99)}))
-	},
-	"encrypted-cold": func(dir string) (*Store, error) {
-		return Open(dir, testOptions(Options{SegmentSize: testSegSize, CacheBytes: -1, EncryptionKey: testEncKey(0x9a)}))
-	},
+type storeCandidate struct {
+	name string
+	open openFn
+}
+
+func storeCandidates() []storeCandidate {
+	return []storeCandidate{
+		{
+			name: "wave",
+			open: func(dir string) (*Store, error) {
+				return Open(context.Background(), dir, testOptions(Options{SegmentSize: testSegSize, Prewarm: true}))
+			},
+		},
+		{
+			name: "pipe",
+			open: func(dir string) (*Store, error) {
+				return Open(context.Background(), dir, testOptions(Options{SegmentSize: testSegSize, Pipe: true, Prewarm: true}))
+			},
+		},
+		{
+			name: "cold",
+			open: func(dir string) (*Store, error) {
+				return Open(context.Background(), dir, testOptions(Options{SegmentSize: testSegSize, CacheBytes: -1}))
+			},
+		},
+		{
+			name: "encrypted-wave",
+			open: func(dir string) (*Store, error) {
+				return Open(context.Background(), dir, testOptions(Options{SegmentSize: testSegSize, Prewarm: true, EncryptionKey: testEncKey(0x99)}))
+			},
+		},
+		{
+			name: "encrypted-pipe",
+			open: func(dir string) (*Store, error) {
+				return Open(context.Background(), dir, testOptions(Options{SegmentSize: testSegSize, Pipe: true, Prewarm: true, EncryptionKey: testEncKey(0x9b)}))
+			},
+		},
+		{
+			name: "encrypted-cold",
+			open: func(dir string) (*Store, error) {
+				return Open(context.Background(), dir, testOptions(Options{SegmentSize: testSegSize, CacheBytes: -1, EncryptionKey: testEncKey(0x9a)}))
+			},
+		},
+	}
 }
 
 // model is the pure in-memory reference the store must equal observably.
@@ -177,11 +202,11 @@ func (ms *modelStream) entries(lo, hi uint64, maxBytes int64) ([]Entry, error) {
 }
 
 func TestConformance(t *testing.T) {
-	for name, open := range storeCandidates {
-		t.Run(name, func(t *testing.T) {
+	for _, cand := range storeCandidates() {
+		t.Run(cand.name, func(t *testing.T) {
 			rapid.Check(t, func(rt *rapid.T) {
 				dir := testStoreDir(t)
-				checkConformance(rt, dir, open)
+				checkConformance(rt, dir, cand.open)
 				// Reclaim per-case dirs eagerly: rapid retains every case's
 				// TempDir until the test ends.
 				_ = os.RemoveAll(dir)
@@ -351,7 +376,7 @@ func checkConformance(t *rapid.T, dir string, open openFn) {
 			// (REQ-wal-scrub) — the model is untouched and every
 			// subsequent comparison must still hold; a clean tree
 			// yields no findings.
-			rep, err := st.Scrub()
+			rep, err := st.Scrub(context.Background())
 			if err != nil {
 				t.Fatalf("scrub: %v", err)
 			}
@@ -389,7 +414,7 @@ func compareStoreWide(t *rapid.T, st *Store, m *model) {
 	}
 
 	scanGot := map[uint64][]Entry{}
-	if err := st.ScanLive(func(stream uint64, ents []Entry) error {
+	if err := st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
 		if len(ents) == 0 {
 			t.Fatalf("ScanLive emitted empty batch for stream %d", stream)
 		}

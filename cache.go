@@ -26,6 +26,7 @@ type entryCache struct {
 	used    int64
 	clock   uint64 // insertion stamp, one per put batch
 	streams map[uint64]*streamCache
+	active  []*streamCache // min-heap of non-empty streams ordered by sc.at(0).stamp
 }
 
 // cacheSlot is one resident entry: the entry, its budget charge, and the
@@ -42,11 +43,19 @@ type cacheSlot struct {
 // that would puncture the middle over-drops to the window's end instead
 // (safe: the cache is read-transparent, a dropped entry cold-reads).
 type streamCache struct {
-	base  uint64      // index of the entry at ring position head
-	head  int         // ring offset of the window's oldest entry
-	n     int         // resident count
-	slots []cacheSlot // ring storage; len is a power of two
+	stream  uint64
+	heapIdx int         // index in entryCache.active, or -1 when n == 0
+	base    uint64      // index of the entry at ring position head
+	head    int         // ring offset of the window's oldest entry
+	n       int         // resident count
+	slots   []cacheSlot // ring storage; len is a power of two
+	slab    []byte      // chunked payload arena for small live appends
 }
+
+const (
+	inlineCacheSlabLimit = 4 << 10
+	maxStreamSlabCap     = 64 << 10
+)
 
 // cacheEntOverhead approximates the per-entry bookkeeping cost added to
 // the stored size when charging the budget (ring slot plus amortized
@@ -71,10 +80,6 @@ func cacheAdmitLimit(budget int64) int64 {
 		return 0
 	}
 	return max(budget/8, min(budget, 64<<10))
-}
-
-func (c *entryCache) admitLimit() int64 {
-	return cacheAdmitLimit(c.budget)
 }
 
 func batchCacheCost(ents []Entry) int64 {
@@ -114,9 +119,11 @@ func (sc *streamCache) popFront() cacheSlot {
 	*s = cacheSlot{}
 	sc.head = (sc.head + 1) & (len(sc.slots) - 1)
 	sc.n--
-	sc.base++
 	if sc.n == 0 {
 		sc.head = 0
+		sc.base = 0
+	} else {
+		sc.base++
 	}
 	return out
 }
@@ -128,39 +135,179 @@ func (sc *streamCache) popBack() cacheSlot {
 	sc.n--
 	if sc.n == 0 {
 		sc.head = 0
+		sc.base = 0
 	}
 	return out
 }
 
-func (c *entryCache) put(stream uint64, ents []Entry) {
-	if len(ents) == 0 {
+func (c *entryCache) heapSwap(i, j int) {
+	c.active[i], c.active[j] = c.active[j], c.active[i]
+	c.active[i].heapIdx = i
+	c.active[j].heapIdx = j
+}
+
+func (c *entryCache) heapUp(i int) bool {
+	moved := false
+	for i > 0 {
+		parent := (i - 1) / 2
+		if c.active[i].at(0).stamp >= c.active[parent].at(0).stamp {
+			break
+		}
+		c.heapSwap(i, parent)
+		i = parent
+		moved = true
+	}
+	return moved
+}
+
+func (c *entryCache) heapDown(i int) {
+	n := len(c.active)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			return
+		}
+		smallest := left
+		if right := left + 1; right < n && c.active[right].at(0).stamp < c.active[left].at(0).stamp {
+			smallest = right
+		}
+		if c.active[i].at(0).stamp <= c.active[smallest].at(0).stamp {
+			return
+		}
+		c.heapSwap(i, smallest)
+		i = smallest
+	}
+}
+
+func (c *entryCache) heapPush(sc *streamCache) {
+	sc.heapIdx = len(c.active)
+	c.active = append(c.active, sc)
+	c.heapUp(sc.heapIdx)
+}
+
+func (c *entryCache) heapFix(i int) {
+	if !c.heapUp(i) {
+		c.heapDown(i)
+	}
+}
+
+func (c *entryCache) heapRemove(i int) {
+	last := len(c.active) - 1
+	removed := c.active[i]
+	if i != last {
+		c.heapSwap(i, last)
+	}
+	c.active[last] = nil
+	c.active = c.active[:last]
+	removed.heapIdx = -1
+	if i < len(c.active) {
+		c.heapFix(i)
+	}
+}
+
+func (c *entryCache) syncHeap(sc *streamCache) {
+	if sc.n == 0 {
+		if sc.heapIdx >= 0 {
+			c.heapRemove(sc.heapIdx)
+		}
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.budget <= 0 {
-		return // disabled: nothing would survive the eviction loop
+	if sc.heapIdx < 0 {
+		c.heapPush(sc)
+	} else {
+		c.heapFix(sc.heapIdx)
+	}
+}
+
+func (c *entryCache) put(stream uint64, ents []Entry) {
+	c.putWithDetach(stream, ents, false)
+}
+
+func (c *entryCache) putDetached(stream uint64, ents []Entry) {
+	c.putWithDetach(stream, ents, true)
+}
+
+func (c *entryCache) putWithDetach(stream uint64, ents []Entry, alreadyDetached bool) {
+	if len(ents) == 0 || c.budget <= 0 {
+		return
 	}
 	if batchCacheCost(ents) > cacheAdmitLimit(c.budget) {
 		// Bypass admission for oversized batches: clear only this stream's
 		// prior window so the next small append starts a fresh contiguous
-		// suffix without evicting other streams' hot tails.
+		// suffix without evicting other streams' hot tails. Never rewind
+		// sc.slab[:0] in place: concurrent Entries readers detach payloads
+		// after releasing c.mu and ix.mu.RLock, so published slab bytes
+		// remain strictly write-once until GC.
+		c.mu.Lock()
 		if sc := c.streams[stream]; sc != nil {
 			for sc.n > 0 {
 				c.used -= sc.popFront().cost
 			}
+			if len(sc.slab) == cap(sc.slab) {
+				sc.slab = nil
+			}
+			c.syncHeap(sc)
 		}
+		c.mu.Unlock()
 		return
 	}
+	var slab []byte
+	slabBytes := 0
+	if !alreadyDetached {
+		for i := range ents {
+			slabBytes += len(ents[i].Payload)
+		}
+		if slabBytes > inlineCacheSlabLimit {
+			slab = make([]byte, slabBytes)
+			pos := 0
+			for i := range ents {
+				pos += copy(slab[pos:], ents[i].Payload)
+			}
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	sc := c.streams[stream]
 	if sc == nil {
-		sc = &streamCache{}
+		sc = &streamCache{stream: stream, heapIdx: -1}
 		c.streams[stream] = sc
+	}
+	if sc.n > 0 && (ents[0].Index < sc.base || ents[0].Index-sc.base != uint64(sc.n)) {
+		for sc.n > 0 {
+			c.used -= sc.popFront().cost
+		}
+		if len(sc.slab) == cap(sc.slab) {
+			sc.slab = nil
+		}
+	}
+	if !alreadyDetached && slabBytes > 0 && slab == nil {
+		if cap(sc.slab)-len(sc.slab) < slabBytes {
+			maxCap := min(maxStreamSlabCap, int(max(c.budget/8, inlineCacheSlabLimit)))
+			nextCap := min(max(cap(sc.slab)*2, 512), maxCap)
+			nextCap = max(nextCap, slabBytes)
+			sc.slab = make([]byte, 0, nextCap)
+		}
+		off := len(sc.slab)
+		sc.slab = sc.slab[:off+slabBytes]
+		slab = sc.slab[off : off+slabBytes : off+slabBytes]
+		pos := 0
+		for i := range ents {
+			pos += copy(slab[pos:], ents[i].Payload)
+		}
 	}
 	stamp := c.clock
 	c.clock++
+	slabPos := 0
 	for _, e := range ents {
-		if sc.n > 0 && e.Index != sc.base+uint64(sc.n) {
+		if !alreadyDetached {
+			if n := len(e.Payload); n > 0 {
+				e.Payload = slab[slabPos : slabPos+n : slabPos+n]
+				slabPos += n
+			} else {
+				e.Payload = nil
+			}
+		}
+		if sc.n > 0 && (e.Index < sc.base || e.Index-sc.base != uint64(sc.n)) {
 			// Not the window's next index: restart the window rather
 			// than ever representing a hole. Live appends cannot get
 			// here (checkAppend forbids gaps; rewinds pre-drop), but
@@ -178,6 +325,7 @@ func (c *entryCache) put(stream uint64, ents []Entry) {
 		sc.pushBack(cacheSlot{e: e, cost: cost, stamp: stamp})
 		c.used += cost
 	}
+	c.syncHeap(sc)
 	for c.used > c.budget && c.evictOldest() {
 	}
 }
@@ -191,6 +339,10 @@ func (c *entryCache) clearWindow(stream uint64) {
 		for sc.n > 0 {
 			c.used -= sc.popFront().cost
 		}
+		if len(sc.slab) == cap(sc.slab) {
+			sc.slab = nil
+		}
+		c.syncHeap(sc)
 	}
 }
 
@@ -199,25 +351,20 @@ func (c *entryCache) clearWindow(stream uint64) {
 // that front batch (or stopping early at budget). Returns false when
 // nothing is resident. Called with mu held.
 func (c *entryCache) evictOldest() bool {
-	var victim *streamCache
-	var vkey uint64
-	for k, sc := range c.streams {
-		if sc.n == 0 {
-			continue
-		}
-		if victim == nil || sc.at(0).stamp < victim.at(0).stamp {
-			victim, vkey = sc, k
-		}
-	}
-	if victim == nil {
+	if len(c.active) == 0 {
 		return false
 	}
+	victim := c.active[0]
 	front := victim.at(0).stamp
 	for victim.n > 0 && victim.at(0).stamp == front && c.used > c.budget {
 		c.used -= victim.popFront().cost
 	}
 	if victim.n == 0 {
-		delete(c.streams, vkey)
+		victim.slab = nil
+		c.heapRemove(0)
+		delete(c.streams, victim.stream)
+	} else {
+		c.heapFix(0)
 	}
 	return true
 }
@@ -226,7 +373,7 @@ func (c *entryCache) get(stream, idx uint64) (Entry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sc := c.streams[stream]
-	if sc == nil || idx < sc.base || idx >= sc.base+uint64(sc.n) {
+	if sc == nil || sc.n == 0 || idx < sc.base || idx-sc.base >= uint64(sc.n) {
 		return Entry{}, false
 	}
 	return sc.at(int(idx - sc.base)).e, true
@@ -241,7 +388,7 @@ func (c *entryCache) window(stream uint64) (wlo, whi uint64, ok bool) {
 	if sc == nil || sc.n == 0 {
 		return 0, 0, false
 	}
-	return sc.base, sc.base + uint64(sc.n) - 1, true
+	return sc.base, sc.base + uint64(sc.n-1), true
 }
 
 // serveRange feeds resident entries [lo, hi) to take under one lock
@@ -252,16 +399,19 @@ func (c *entryCache) serveRange(stream, lo, hi uint64, take func(Entry) bool) (n
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sc := c.streams[stream]
-	if sc == nil || lo < sc.base || lo >= sc.base+uint64(sc.n) {
+	if sc == nil || sc.n == 0 || lo >= hi || lo < sc.base || lo-sc.base >= uint64(sc.n) {
 		return lo, false
 	}
-	end := min(hi, sc.base+uint64(sc.n))
-	for i := lo; i < end; i++ {
-		if !take(sc.at(int(i - sc.base)).e) {
-			return i, true
+	startOff := lo - sc.base
+	avail := uint64(sc.n) - startOff
+	count := int(min(hi-lo, avail))
+	baseOff := int(startOff)
+	for k := 0; k < count; k++ {
+		if !take(sc.at(baseOff + k).e) {
+			return lo + uint64(k), true
 		}
 	}
-	return end, false
+	return lo + uint64(count), false
 }
 
 // dropRange evicts [lo, hi] for the stream. The range always meets the
@@ -275,7 +425,7 @@ func (c *entryCache) dropRange(stream, lo, hi uint64) {
 	if sc == nil || sc.n == 0 {
 		return
 	}
-	whi := sc.base + uint64(sc.n) - 1
+	whi := sc.base + uint64(sc.n-1)
 	if hi < sc.base || lo > whi {
 		return
 	}
@@ -284,10 +434,14 @@ func (c *entryCache) dropRange(stream, lo, hi uint64) {
 			c.used -= sc.popFront().cost
 		}
 	} else {
-		for sc.n > 0 && sc.base+uint64(sc.n)-1 >= lo {
+		for sc.n > 0 && sc.base+uint64(sc.n-1) >= lo {
 			c.used -= sc.popBack().cost
 		}
 	}
+	if sc.n == 0 && len(sc.slab) == cap(sc.slab) {
+		sc.slab = nil
+	}
+	c.syncHeap(sc)
 	// An emptied window KEEPS its streamCache: a floor raise empties
 	// the window of a stream that is still hot, and deleting here
 	// made every floor cycle pay a fresh container and ring backing
@@ -307,5 +461,7 @@ func (c *entryCache) drop(stream uint64) {
 	for sc.n > 0 {
 		c.used -= sc.popFront().cost
 	}
+	sc.slab = nil
+	c.syncHeap(sc)
 	delete(c.streams, stream)
 }

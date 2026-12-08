@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -26,7 +27,8 @@ import (
 // recovered store must accept appends again from its tail.
 func TestTornTail(t *testing.T) {
 	const g = 1
-	for name, open := range storeCandidates {
+	for _, cand := range storeCandidates() {
+		name, open := cand.name, cand.open
 		t.Run(name, func(t *testing.T) {
 			rapid.Check(t, func(rt *rapid.T) {
 				dir := testStoreDir(t)
@@ -189,7 +191,7 @@ func TestTornTail(t *testing.T) {
 // corruption refusal).
 func TestTornTailSealedSegmentStaysOpenable(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, Options{SegmentSize: 512})
+	st, err := Open(context.Background(), dir, Options{SegmentSize: 512})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -224,7 +226,7 @@ func TestTornTailSealedSegmentStaysOpenable(t *testing.T) {
 	}
 	_ = f.Close()
 
-	st2, err := Open(dir, Options{SegmentSize: 512})
+	st2, err := Open(context.Background(), dir, Options{SegmentSize: 512})
 	if err != nil {
 		t.Fatalf("reopen after tear refused: %v", err)
 	}
@@ -239,7 +241,7 @@ func TestTornTailSealedSegmentStaysOpenable(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st3, err := Open(dir, Options{SegmentSize: 512})
+	st3, err := Open(context.Background(), dir, Options{SegmentSize: 512})
 	if err != nil {
 		t.Fatalf("second reopen refused — torn residue survived the seal: %v", err)
 	}
@@ -759,12 +761,12 @@ type storeCall struct {
 	class    Class
 }
 
-var crashStreams = []uint64{1, 2, 3}
+func crashStreams() [3]uint64 { return [3]uint64{1, 2, 3} }
 
 // verifyStreams adds the never-written id the workload preemptively
 // seals: it must verify (empty + sealed) at every crash point without
 // ever being appended to.
-var verifyStreams = []uint64{1, 2, 3, 4}
+func verifyStreams() []uint64 { return []uint64{1, 2, 3, 4} }
 
 // runCrashWorkload drives the scripted lifecycle over a crashFS: appends
 // with cell churn (word-0/1 changes AND lazy word-2 advances), a rewind
@@ -780,7 +782,7 @@ func runCrashWorkload(t interface{ Fatalf(string, ...any) }, o Options) (*crashF
 	// absolute and outside the package directory: a mutant that
 	// neuters the seam wiring must leak into the tempdir, never into
 	// the observation bracket.
-	st, err := Open(filepath.Join(os.TempDir(), "wal-crash-nominal"), o)
+	st, err := Open(context.Background(), filepath.Join(os.TempDir(), "wal-crash-nominal"), o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -803,7 +805,7 @@ func runCrashWorkload(t interface{ Fatalf(string, ...any) }, o Options) (*crashF
 
 	next := map[uint64]uint64{}
 	for i := 0; i < 6; i++ {
-		for _, g := range crashStreams {
+		for _, g := range crashStreams() {
 			n := next[g] + 1
 			appendOp(g, []Entry{
 				ent(n, 2, bytes.Repeat([]byte{byte(g), byte(n)}, 40)),
@@ -826,7 +828,7 @@ func runCrashWorkload(t interface{ Fatalf(string, ...any) }, o Options) (*crashF
 		ent(1, 1, []byte{7}),
 	}, cellOf(1, 0, 1), Durable)
 	for i := 0; i < 10; i++ {
-		for _, g := range crashStreams {
+		for _, g := range crashStreams() {
 			var n uint64
 			if g == 2 {
 				n = uint64(i) + 2
@@ -905,7 +907,7 @@ func verifyCrashPointFromOpts(t interface{ Fatalf(string, ...any) }, dir string,
 	if segSize == 0 {
 		segSize = 512
 	}
-	st, err := Open(wal, testOptions(Options{SegmentSize: segSize, CacheBytes: -1, EncryptionKey: o.EncryptionKey}))
+	st, err := Open(context.Background(), wal, testOptions(Options{SegmentSize: segSize, CacheBytes: -1, EncryptionKey: o.EncryptionKey}))
 	if err != nil {
 		t.Fatalf("crash op %d: reopen refused: %v", k, err)
 	}
@@ -923,12 +925,12 @@ func verifyCrashPointFromOpts(t interface{ Fatalf(string, ...any) }, dir string,
 		}
 		break
 	}
-	errA := acked.matches(st, verifyStreams)
+	errA := acked.matches(st, verifyStreams())
 	if errA == nil {
 		return
 	}
 	if inflight != nil {
-		if errB := inflight.matches(st, verifyStreams); errB == nil {
+		if errB := inflight.matches(st, verifyStreams()); errB == nil {
 			return
 		} else {
 			t.Fatalf("crash op %d: recovered matches neither candidate:\n acked: %v\n inflight: %v", k, errA, errB)
@@ -941,11 +943,16 @@ func verifyCrashPointFromOpts(t interface{ Fatalf(string, ...any) }, dir string,
 // deterministic tear extremes (all volatile writes survive / all
 // vanish), with the full dirent queue surviving and with none of it.
 func TestCrashSchedules(t *testing.T) {
-	for name, o := range map[string]Options{
-		"wave":           {},
-		"pipe+prewarm":   {Pipe: true, Prewarm: true},
-		"encrypted-wave": {SegmentSize: 768, EncryptionKey: testEncKey(0x55)},
+	for _, arm := range []struct {
+		name string
+		opts Options
+	}{
+		{"wave", Options{}},
+		{"pipe+prewarm", Options{Pipe: true, Prewarm: true}},
+		{"encrypted-wave", Options{SegmentSize: 768, EncryptionKey: testEncKey(0x55)}},
+		{"encrypted-pipe+prewarm", Options{SegmentSize: 768, Pipe: true, Prewarm: true, EncryptionKey: testEncKey(0x57)}},
 	} {
+		name, o := arm.name, arm.opts
 		t.Run(name, func(t *testing.T) {
 			cfs, calls := runCrashWorkload(t, o)
 			total := len(cfs.events)
@@ -1126,11 +1133,11 @@ func TestCrashSchedulesSecondLife(t *testing.T) {
 					}
 					cfs2 := crashFSFromDir(t, wal, nominal)
 					baseOps := cfs2.opCount()
-					st, err := Open(nominal, testOptions(Options{SegmentSize: o.SegmentSize, CacheBytes: -1, FS: cfs2, EncryptionKey: o.EncryptionKey}))
+					st, err := Open(context.Background(), nominal, testOptions(Options{SegmentSize: o.SegmentSize, CacheBytes: -1, FS: cfs2, EncryptionKey: o.EncryptionKey}))
 					if err != nil {
 						t.Fatalf("k=%d %s: second-life open refused: %v", k, arm, err)
 					}
-					seed := observeAckedState(t, st, verifyStreams)
+					seed := observeAckedState(t, st, verifyStreams())
 
 					// The first life's in-flight call at this crash point: if
 					// it was an append, the second life replays it
@@ -1162,7 +1169,7 @@ func TestCrashSchedulesSecondLife(t *testing.T) {
 					var live []uint64
 					next := map[uint64]uint64{}
 					w2 := map[uint64]uint64{}
-					for _, g := range crashStreams {
+					for _, g := range crashStreams() {
 						gr := seed.stream(g) // observe seeded every verifyStream
 						if gr.sealed {
 							continue
@@ -1284,7 +1291,7 @@ func TestCrashSchedulesRandomTears(t *testing.T) {
 func TestSingleSegmentSetFloorDurabilityAndNilMetaCrashPresence(t *testing.T) {
 	cfs := newCrashFS()
 	o := Options{SegmentSize: 1024, FS: cfs}
-	st, err := Open("/wal", o)
+	st, err := Open(context.Background(), "/wal", o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1333,7 +1340,7 @@ func TestSingleSegmentSetFloorDurabilityAndNilMetaCrashPresence(t *testing.T) {
 	if err := materializeCrash(dir1, cfs.events, kSingle, vanishAll, vanishWrite); err != nil {
 		t.Fatal(err)
 	}
-	st1, err := Open(dir1, Options{SegmentSize: 1024})
+	st1, err := Open(context.Background(), dir1, Options{SegmentSize: 1024})
 	if err != nil {
 		t.Fatalf("reopen single-segment crash: %v", err)
 	}
@@ -1356,7 +1363,7 @@ func TestSingleSegmentSetFloorDurabilityAndNilMetaCrashPresence(t *testing.T) {
 	if err := materializeCrash(dir2, cfs.events, kRefreshed, vanishAll, vanishWrite); err != nil {
 		t.Fatal(err)
 	}
-	st2, err := Open(dir2, Options{SegmentSize: 1024})
+	st2, err := Open(context.Background(), dir2, Options{SegmentSize: 1024})
 	if err != nil {
 		t.Fatalf("reopen pin-refreshed crash: %v", err)
 	}

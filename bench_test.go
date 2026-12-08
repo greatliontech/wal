@@ -2,6 +2,7 @@
 package wal
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"math"
@@ -64,7 +65,7 @@ func benchOpen(b *testing.B, dir string, o Options) *Store {
 		o.SegmentSize = benchSegSize
 	}
 	o.Prewarm = true
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		b.Fatalf("open: %v", err)
 	}
@@ -89,20 +90,32 @@ func recordBytes(b *testing.B, st *Store, stream uint64, ents []Entry, cell *Cel
 	return st.seg.size - before
 }
 
-var benchSyncModes = []struct {
+type benchSyncMode struct {
 	name   string
 	pipe   bool
 	window time.Duration
-}{
-	{"wave", false, 0},
-	{"pipe", true, 0},        // adaptive window (EMA/3, clamped)
-	{"pipe-eager", true, -1}, // no batching window: flush back-to-back
 }
 
-var benchPayloads = []struct {
+func benchSyncModes() [3]benchSyncMode {
+	return [3]benchSyncMode{
+		{"wave", false, 0},
+		{"pipe", true, 0},        // adaptive window (EMA/3, clamped)
+		{"pipe-eager", true, -1}, // no batching window: flush back-to-back
+	}
+}
+
+type benchPayload struct {
 	name string
 	size int
-}{{"64B", 64}, {"512B", 512}, {"4KiB", 4 << 10}}
+}
+
+func benchPayloads() [3]benchPayload {
+	return [3]benchPayload{
+		{"64B", 64},
+		{"512B", 512},
+		{"4KiB", 4 << 10},
+	}
+}
 
 // One durable entry-append per op, single stream, no cell: the
 // uncontended latency floor, flush included. The store grows across
@@ -114,9 +127,9 @@ func BenchmarkAppendDurable(b *testing.B) {
 	benchAppendDurable(b, nil)
 }
 
-func benchAppendDurable(b *testing.B, key *[32]byte) {
-	for _, mode := range benchSyncModes {
-		for _, pl := range benchPayloads {
+func benchAppendDurable(b *testing.B, key []byte) {
+	for _, mode := range benchSyncModes() {
+		for _, pl := range benchPayloads() {
 			b.Run(mode.name+"/"+pl.name, func(b *testing.B) {
 				st := benchOpen(b, benchDir(b), Options{Pipe: mode.pipe, SyncWindow: mode.window, EncryptionKey: key})
 				payload := make([]byte, pl.size)
@@ -144,8 +157,8 @@ func BenchmarkAppendNoFsync(b *testing.B) {
 	benchAppendNoFsync(b, nil)
 }
 
-func benchAppendNoFsync(b *testing.B, key *[32]byte) {
-	for _, pl := range benchPayloads {
+func benchAppendNoFsync(b *testing.B, key []byte) {
+	for _, pl := range benchPayloads() {
 		b.Run(pl.name, func(b *testing.B) {
 			st := benchOpen(b, benchDir(b), Options{UnsafeNoFsync: true, EncryptionKey: key})
 			payload := make([]byte, pl.size)
@@ -175,8 +188,8 @@ func BenchmarkAppendAsyncPipelined(b *testing.B) {
 	benchAppendAsyncPipelined(b, nil)
 }
 
-func benchAppendAsyncPipelined(b *testing.B, key *[32]byte) {
-	for _, mode := range benchSyncModes {
+func benchAppendAsyncPipelined(b *testing.B, key []byte) {
+	for _, mode := range benchSyncModes() {
 		for _, depth := range []int{1, 4, 16} {
 			b.Run(fmt.Sprintf("%s/depth-%d", mode.name, depth), func(b *testing.B) {
 				st := benchOpen(b, benchDir(b), Options{Pipe: mode.pipe, SyncWindow: mode.window, EncryptionKey: key})
@@ -222,8 +235,8 @@ func BenchmarkAppendConcurrentStreams(b *testing.B) {
 	benchAppendConcurrentStreams(b, nil)
 }
 
-func benchAppendConcurrentStreams(b *testing.B, key *[32]byte) {
-	for _, mode := range benchSyncModes {
+func benchAppendConcurrentStreams(b *testing.B, key []byte) {
+	for _, mode := range benchSyncModes() {
 		for _, streams := range []int{4, 16} {
 			b.Run(fmt.Sprintf("%s/streams-%d", mode.name, streams), func(b *testing.B) {
 				st := benchOpen(b, benchDir(b), Options{Pipe: mode.pipe, SyncWindow: mode.window, EncryptionKey: key})
@@ -290,7 +303,7 @@ func BenchmarkCellWrite(b *testing.B) {
 			}
 		}
 	}
-	for _, mode := range benchSyncModes {
+	for _, mode := range benchSyncModes() {
 		b.Run("durable/"+mode.name, func(b *testing.B) {
 			run(b, Options{Pipe: mode.pipe, SyncWindow: mode.window}, Durable)
 		})
@@ -329,7 +342,7 @@ func BenchmarkEntries(b *testing.B) {
 	benchEntries(b, nil)
 }
 
-func benchEntries(b *testing.B, key *[32]byte) {
+func benchEntries(b *testing.B, key []byte) {
 	const n, payload, window = 4096, 512, 64
 	for _, temp := range []struct {
 		name       string
@@ -386,7 +399,7 @@ func BenchmarkIndexReads(b *testing.B) {
 //
 //gofresh:pure
 func BenchmarkSetFloorReclaim(b *testing.B) {
-	for _, mode := range benchSyncModes {
+	for _, mode := range benchSyncModes() {
 		b.Run(mode.name, func(b *testing.B) {
 			st := benchOpen(b, benchDir(b), Options{SegmentSize: 64 << 10, Pipe: mode.pipe, SyncWindow: mode.window})
 			// Seed an idle stream's cell in segment 1 so reclamation carries
@@ -455,7 +468,7 @@ func BenchmarkRotationWarm(b *testing.B) {
 		prewarm bool
 	}{{"prewarm", true}, {"inline", false}} {
 		b.Run(warm.name, func(b *testing.B) {
-			st, err := Open(benchDir(b), Options{SegmentSize: 256 << 10, Pipe: true, Prewarm: warm.prewarm, UnsafeNoFsync: true})
+			st, err := Open(context.Background(), benchDir(b), Options{SegmentSize: 256 << 10, Pipe: true, Prewarm: warm.prewarm, UnsafeNoFsync: true})
 			if err != nil {
 				b.Fatalf("open: %v", err)
 			}
@@ -543,7 +556,7 @@ func BenchmarkOpenReplay(b *testing.B) {
 	benchOpenReplay(b, nil)
 }
 
-func benchOpenReplay(b *testing.B, key *[32]byte) {
+func benchOpenReplay(b *testing.B, key []byte) {
 	runArm := func(b *testing.B, tmpl string, segSize int64) {
 		dir := benchDir(b)
 		absDir, err := filepath.Abs(dir)
@@ -624,7 +637,7 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 				resetForReplay()
 				b.StartTimer()
 			}
-			st2, oerr := Open(absDir, Options{SegmentSize: segSize, EncryptionKey: key, FS: fs})
+			st2, oerr := Open(context.Background(), absDir, Options{SegmentSize: segSize, EncryptionKey: key, FS: fs})
 			b.StopTimer()
 			if oerr != nil {
 				b.Fatal(oerr)
@@ -645,7 +658,7 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 	b.Run("sealed-demand", func(b *testing.B) {
 		const segSize = 8 << 20
 		tmpl := benchDir(b)
-		st, err := Open(tmpl, Options{SegmentSize: segSize, UnsafeNoFsync: true, EncryptionKey: key})
+		st, err := Open(context.Background(), tmpl, Options{SegmentSize: segSize, UnsafeNoFsync: true, EncryptionKey: key})
 		if err != nil {
 			b.Fatalf("template open: %v", err)
 		}
@@ -665,7 +678,7 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 	for _, segs := range []int{8, 64} {
 		b.Run(fmt.Sprintf("segments-%d", segs), func(b *testing.B) {
 			tmpl := benchDir(b)
-			st, err := Open(tmpl, Options{SegmentSize: 1 << 20, UnsafeNoFsync: true, EncryptionKey: key})
+			st, err := Open(context.Background(), tmpl, Options{SegmentSize: 1 << 20, UnsafeNoFsync: true, EncryptionKey: key})
 			if err != nil {
 				b.Fatalf("template open: %v", err)
 			}
@@ -750,7 +763,7 @@ func BenchmarkScrubPass(b *testing.B) {
 	benchScrubPass(b, nil)
 }
 
-func benchScrubPass(b *testing.B, key *[32]byte) {
+func benchScrubPass(b *testing.B, key []byte) {
 	for _, segs := range []int{4, 16, 64} {
 		b.Run(fmt.Sprintf("sealed=%d", segs), func(b *testing.B) {
 			st := benchOpen(b, benchDir(b), Options{SegmentSize: 1 << 20, UnsafeNoFsync: true, EncryptionKey: key})
@@ -773,14 +786,14 @@ func benchScrubPass(b *testing.B, key *[32]byte) {
 					b.Fatal(err)
 				}
 			}
-			rep, err := st.Scrub()
+			rep, err := st.Scrub(context.Background())
 			if err != nil {
 				b.Fatalf("warmup scrub: %v", err)
 			}
 			b.SetBytes(rep.Bytes)
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := st.Scrub(); err != nil {
+				if _, err := st.Scrub(context.Background()); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -836,7 +849,7 @@ func BenchmarkScrubInterference(b *testing.B) {
 							return
 						default:
 						}
-						if _, err := st.Scrub(); err != nil {
+						if _, err := st.Scrub(context.Background()); err != nil {
 							scrubErr.Store(&err)
 							return
 						}
@@ -870,12 +883,12 @@ func BenchmarkScrubInterference(b *testing.B) {
 	}
 }
 
-func benchEncKey() *[32]byte {
-	var k [32]byte
+func benchEncKey() []byte {
+	k := make([]byte, 32)
 	for i := range k {
 		k[i] = byte(0x60 + i)
 	}
-	return &k
+	return k
 }
 
 // BenchmarkAppendDurableEncrypted prices durable single-stream appends under
@@ -961,7 +974,7 @@ func BenchmarkAppendOLAPEncrypted(b *testing.B) {
 	benchAppendOLAP(b, benchEncKey())
 }
 
-func benchAppendOLAP(b *testing.B, key *[32]byte) {
+func benchAppendOLAP(b *testing.B, key []byte) {
 	const segSize = 64 << 20
 	sizes := []struct {
 		name          string
@@ -1030,7 +1043,7 @@ func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
 	olapPayload := make([]byte, 4<<20)
 	for _, keyArm := range []struct {
 		name string
-		key  *[32]byte
+		key  []byte
 	}{
 		{"plain", nil},
 		{"encrypted", benchEncKey()},
@@ -1160,7 +1173,7 @@ func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
 func BenchmarkEntriesColdInterleavedJump(b *testing.B) {
 	for _, keyArm := range []struct {
 		name string
-		key  *[32]byte
+		key  []byte
 	}{
 		{"plain", nil},
 		{"encrypted", benchEncKey()},
@@ -1205,7 +1218,7 @@ func BenchmarkEntriesColdInterleavedJump(b *testing.B) {
 func BenchmarkScanLive(b *testing.B) {
 	for _, keyArm := range []struct {
 		name string
-		key  *[32]byte
+		key  []byte
 	}{
 		{"plain", nil},
 		{"encrypted", benchEncKey()},
@@ -1244,7 +1257,7 @@ func BenchmarkScanLive(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				count := 0
-				if err := st.ScanLive(func(_ uint64, ents []Entry) error {
+				if err := st.ScanLive(context.Background(), func(_ uint64, ents []Entry) error {
 					count += len(ents)
 					return nil
 				}); err != nil || count != nStreams*livePerStr {
@@ -1328,7 +1341,7 @@ func BenchmarkAppendBatchEncrypted(b *testing.B) {
 	benchAppendBatch(b, benchEncKey())
 }
 
-func benchAppendBatch(b *testing.B, key *[32]byte) {
+func benchAppendBatch(b *testing.B, key []byte) {
 	shapes := []struct {
 		name          string
 		segSize       int64

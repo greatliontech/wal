@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,7 +32,7 @@ func TestConcurrentStreams(t *testing.T) {
 		name       string
 		pipe       bool
 		cacheBytes int64
-		key        *[32]byte
+		key        []byte
 		scrub      bool
 	}{
 		{name: "wave", pipe: false},
@@ -41,7 +42,7 @@ func TestConcurrentStreams(t *testing.T) {
 		t.Run(mode.name, func(t *testing.T) {
 			dir := testStoreDir(t)
 			open := func() *Store {
-				st, err := Open(dir, testOptions(Options{
+				st, err := Open(context.Background(), dir, testOptions(Options{
 					SegmentSize:   2 << 10,
 					Pipe:          mode.pipe,
 					Prewarm:       true,
@@ -68,7 +69,7 @@ func TestConcurrentStreams(t *testing.T) {
 							return
 						default:
 						}
-						rep, err := st.Scrub()
+						rep, err := st.Scrub(context.Background())
 						if err != nil {
 							errs <- fmt.Errorf("concurrent scrub: %w", err)
 							return
@@ -184,7 +185,7 @@ func TestConcurrentStreams(t *testing.T) {
 func TestColdReadPinnedAcrossConcurrentReclaimAndRecycle(t *testing.T) {
 	dir := testStoreDir(t)
 	hfs := &hookReadFS{FS: testFS()}
-	st, err := Open(dir, Options{
+	st, err := Open(context.Background(), dir, Options{
 		SegmentSize: 512,
 		PoolDepth:   2,
 		CacheBytes:  -1, // force every Entries call onto the cold segment path
@@ -333,7 +334,7 @@ func TestHybridColdToHotRewindNeverProducesChimera(t *testing.T) {
 	// (4 * 317 = 1268 <= 1300) AND admits the 4-entry rewind batch [4..7]
 	// (1268 <= cacheAdmitLimit(1300) == 1300) so serveRange hits hot post-rewind
 	// entries across the cold-to-hot seam.
-	st, err := Open(dir, Options{
+	st, err := Open(context.Background(), dir, Options{
 		SegmentSize: 64 << 10,
 		CacheBytes:  1300,
 		FS:          hfs,
@@ -439,7 +440,7 @@ func TestSameStreamConcurrentLinearizability(t *testing.T) {
 	for _, cfg := range []struct {
 		name       string
 		cacheBytes int64
-		key        *[32]byte
+		key        []byte
 	}{
 		{name: "cached", cacheBytes: 64 << 10, key: nil},
 		{name: "cold", cacheBytes: -1, key: nil},
@@ -447,7 +448,7 @@ func TestSameStreamConcurrentLinearizability(t *testing.T) {
 	} {
 		t.Run(cfg.name, func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{
+			st, err := Open(context.Background(), dir, testOptions(Options{
 				SegmentSize:   1024,
 				PoolDepth:     2,
 				CacheBytes:    cfg.cacheBytes,
@@ -519,7 +520,7 @@ func TestSameStreamConcurrentLinearizability(t *testing.T) {
 								s1Epoch uint64
 								prevIdx = map[uint64]uint64{}
 							)
-							if slErr := st.ScanLive(func(stream uint64, ents []Entry) error {
+							if slErr := st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
 								for _, e := range ents {
 									if p, ok := prevIdx[stream]; ok && e.Index != p+1 {
 										return fmt.Errorf("ScanLive stream %d non-contiguous %d -> %d", stream, p, e.Index)
@@ -734,7 +735,7 @@ func TestSameStreamConcurrentLinearizability(t *testing.T) {
 func TestColdReadPinFenceRetriesLinearizably(t *testing.T) {
 	t.Run("epoch-at-floor-never-compacted", func(t *testing.T) {
 		dir := testStoreDir(t)
-		st, err := Open(dir, testOptions(Options{
+		st, err := Open(context.Background(), dir, testOptions(Options{
 			SegmentSize: 512,
 			CacheBytes:  -1,
 		}))
@@ -809,7 +810,7 @@ func TestColdReadPinFenceRetriesLinearizably(t *testing.T) {
 
 	t.Run("remove-reclaim-recreate-never-compacted", func(t *testing.T) {
 		dir := testStoreDir(t)
-		st, err := Open(dir, testOptions(Options{
+		st, err := Open(context.Background(), dir, testOptions(Options{
 			SegmentSize: 512,
 			CacheBytes:  -1,
 		}))
@@ -912,7 +913,7 @@ func TestColdReadPinFenceRetriesLinearizably(t *testing.T) {
 // observe pre-Remove Last(1) > 0).
 func TestSealedAndReadsAtomicAcrossRemove(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -977,7 +978,7 @@ func TestSealedAndReadsAtomicAcrossRemove(t *testing.T) {
 func TestConcurrentMultiLifeChurnWithIntrospection(t *testing.T) {
 	for _, keyArm := range []struct {
 		name string
-		key  *[32]byte
+		key  []byte
 	}{
 		{"plain", nil},
 		{"encrypted", testEncKey(0x73)},
@@ -991,7 +992,7 @@ func TestConcurrentMultiLifeChurnWithIntrospection(t *testing.T) {
 				Pipe:          true,
 				EncryptionKey: keyArm.key,
 			})
-			st, err := Open(dir, opts)
+			st, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -1044,7 +1045,7 @@ func TestConcurrentMultiLifeChurnWithIntrospection(t *testing.T) {
 						}
 
 						prevIdxByStream := make(map[uint64]uint64, nWriters)
-						if lerr := st.ScanLive(func(g uint64, ents []Entry) error {
+						if lerr := st.ScanLive(context.Background(), func(g uint64, ents []Entry) error {
 							prevIdx := prevIdxByStream[g]
 							for _, e := range ents {
 								if prevIdx > 0 && e.Index != prevIdx+1 {
@@ -1150,7 +1151,7 @@ func TestConcurrentMultiLifeChurnWithIntrospection(t *testing.T) {
 					t.Fatalf("%s Streams() = (%v, %v), want [1..6]", label, ids, err)
 				}
 				seenScan := map[uint64][]Entry{}
-				if err := s.ScanLive(func(g uint64, ents []Entry) error {
+				if err := s.ScanLive(context.Background(), func(g uint64, ents []Entry) error {
 					seenScan[g] = append(seenScan[g], ents...)
 					return nil
 				}); err != nil {
@@ -1188,7 +1189,7 @@ func TestConcurrentMultiLifeChurnWithIntrospection(t *testing.T) {
 			if err := st.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			st2, err := Open(dir, opts)
+			st2, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}

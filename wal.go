@@ -29,7 +29,20 @@
 // cannot follow through.
 package wal
 
-import "errors"
+// Error is the immutable sentinel error type returned by package operations.
+type Error string
+
+func (e Error) Error() string { return string(e) }
+
+const (
+	// DefaultSegmentSize is the default preallocated segment file size (64 MiB)
+	// used by Open when Options.SegmentSize is 0.
+	DefaultSegmentSize int64 = 64 << 20
+	// MinSegmentSize is the smallest legal Options.SegmentSize (256 bytes),
+	// guaranteeing every record header and single-entry or control frame fits
+	// inside an empty segment with or without XAES-256-GCM encryption.
+	MinSegmentSize int64 = 256
+)
 
 // Entry is one indexed element of a stream. Index is the store's ordering
 // key; Epoch and Tag are stored and served verbatim — their semantics
@@ -60,31 +73,34 @@ const (
 	Lazy
 )
 
-var (
-	// ErrCompacted is returned by reads at or below a stream's floor.
-	ErrCompacted = errors.New("wal: requested index is compacted")
+const (
+	// ErrCompacted is returned by reads and floor-raising writes at or below a
+	// stream's floor.
+	ErrCompacted Error = "wal: requested index is compacted"
 	// ErrUnavailable is returned by reads past a stream's last entry, and
 	// by Entries on an empty stream.
-	ErrUnavailable = errors.New("wal: requested entry is unavailable")
-	// ErrSealed is returned by Append on a sealed stream (REQ-wal-seal): the
-	// stream durably refuses appends until it is removed.
-	ErrSealed = errors.New("wal: stream is sealed")
-	// ErrClosed is returned by writes against a store Close has released
-	// (REQ-wal-close): a released store refuses loudly, never undefined.
-	ErrClosed = errors.New("wal: store is closed")
+	ErrUnavailable Error = "wal: requested entry is unavailable"
+	// ErrSealed is returned by Append, AppendAsync, and Install on a sealed
+	// stream: the stream durably refuses appends and installations until removed.
+	ErrSealed Error = "wal: stream is sealed"
+	// ErrClosed is returned by operational reads, writes, and Scrub against a
+	// store once Close begins.
+	ErrClosed Error = "wal: store is closed"
 	// ErrLocked is returned by Open when another opener already holds the
-	// directory's exclusive lock (REQ-wal-single-opener).
-	ErrLocked = errors.New("wal: store is locked by another opener")
-	// ErrInvalidKey is returned by Open and Inspect on an encrypted/unencrypted
-	// mode mismatch or a wrong Options.EncryptionKey against the store's header
-	// key commitment (REQ-wal-encryption), distinguished from corruption.
-	ErrInvalidKey = errors.New("wal: invalid encryption key")
+	// directory's exclusive lock.
+	ErrLocked Error = "wal: store is locked by another opener"
+	// ErrInvalidKey is returned by Open and Inspect on an invalid
+	// Options.EncryptionKey length, an encrypted/unencrypted mode mismatch, or
+	// a wrong key against the store's header key commitment.
+	ErrInvalidKey Error = "wal: invalid encryption key"
 	// ErrRecordTooLarge is returned by Append, AppendAsync, SetFloor, and
 	// Install when a record's framed byte length exceeds
-	// min(SegmentSize - 64, 12 + math.MaxUint32) (REQ-wal-record-size).
-	// The refusal precedes segment rotation and all state mutations and
-	// does not poison the store.
-	ErrRecordTooLarge = errors.New("wal: record exceeds maximum segment payload size")
+	// min(SegmentSize - 64, 12 + math.MaxUint32). The refusal precedes segment
+	// rotation and all state mutations and does not poison the store.
+	ErrRecordTooLarge Error = "wal: record exceeds maximum segment payload size"
+	// ErrCorrupt is wrapped by structural corruption refusals across Open,
+	// Inspect, cold reads, ScanLive, and Scrub findings.
+	ErrCorrupt Error = "wal: corrupt log data"
 )
 
 // StreamSummary is the read-only replayed metadata summary of one live

@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -87,7 +88,7 @@ func TestFlushInFlightAgeResetsOnCompletionUnderOverlap(t *testing.T) {
 // sources are nonzero (docs/specs/wal.md §9).
 func TestMetricsSurface(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512, CacheBytes: -1}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512, CacheBytes: -1}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -166,7 +167,7 @@ func TestMetricsSurface(t *testing.T) {
 // budget and both report through Metrics.
 func TestMetricsCacheGauges(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: 8 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: 8 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -190,7 +191,7 @@ func TestMetricsCacheGauges(t *testing.T) {
 // test's workload).
 func TestMetricsPrewarmServed(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 320, Prewarm: true}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320, Prewarm: true}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

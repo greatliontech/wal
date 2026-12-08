@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,7 +32,7 @@ func TestAdoptionResumesFinalSegment(t *testing.T) {
 	pay := make([]byte, 200)
 	open := func() *Store {
 		t.Helper()
-		st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
@@ -100,7 +101,7 @@ func TestAdoptionResumesFinalSegment(t *testing.T) {
 func TestAdoptionOverwritesTornTail(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 8192
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -135,7 +136,7 @@ func TestAdoptionOverwritesTornTail(t *testing.T) {
 	}
 	_ = f.Close()
 
-	st, err = Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -152,7 +153,7 @@ func TestAdoptionOverwritesTornTail(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st, err = Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("reopen 2: %v", err)
 	}
@@ -207,7 +208,7 @@ func TestAdoptionNoGhostAcrossIdenticalReappend(t *testing.T) {
 	e := func(i uint64) Entry {
 		return Entry{Index: i, Epoch: 2, Tag: 1, Payload: []byte{byte(i), 0xAB, 0xCD}}
 	}
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -249,7 +250,7 @@ func TestAdoptionNoGhostAcrossIdenticalReappend(t *testing.T) {
 	}
 	_ = f.Close()
 
-	st, err = Open(dir, o)
+	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("life 2 open: %v", err)
 	}
@@ -263,7 +264,7 @@ func TestAdoptionNoGhostAcrossIdenticalReappend(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st, err = Open(dir, o)
+	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("life 3 open: %v", err)
 	}
@@ -290,7 +291,7 @@ func TestAdoptionReAdoptSameStopRefusesPriorLife(t *testing.T) {
 	e := func(i uint64) Entry {
 		return Entry{Index: i, Epoch: 2, Tag: 1, Payload: []byte{byte(i), 0x5A}}
 	}
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -311,7 +312,7 @@ func TestAdoptionReAdoptSameStopRefusesPriorLife(t *testing.T) {
 	// flushes everything — then M1 alone is zeroed by hand, the
 	// materialized shape of "M1's write vanished, later writes
 	// survived".
-	st, err = Open(dir, o)
+	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("life 2 open: %v", err)
 	}
@@ -343,7 +344,7 @@ func TestAdoptionReAdoptSameStopRefusesPriorLife(t *testing.T) {
 
 	// Life 3: re-adopts at the original stop (M1 reads as sentinel),
 	// serving only e1 — life 2's records were never acked here.
-	st, err = Open(dir, o)
+	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("life 3 open: %v", err)
 	}
@@ -357,7 +358,7 @@ func TestAdoptionReAdoptSameStopRefusesPriorLife(t *testing.T) {
 	// Life 4: the decisive replay — life 3's fresh-nonce mark M2 sits
 	// at the stop; life 2's surviving records above must NOT chain
 	// through it.
-	st, err = Open(dir, o)
+	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("life 4 open: %v", err)
 	}
@@ -375,26 +376,26 @@ func TestAdoptionNoRoomSealsImmediately(t *testing.T) {
 	cases := []struct {
 		name    string
 		segSize int64
-		key     *[32]byte
+		key     []byte
 	}{
 		// Unencrypted: four 111-byte records leave fewer than the 21-byte
 		// mark free: 64 + 4*111 = 508, 522-508 = 14 < 21.
 		{name: "plain", segSize: 522},
 		// Encrypted: each record adds 40B XAES-256-GCM overhead (151B vs 111B,
 		// 61B mark vs 21B): 64 + 4*151 = 668, 682-668 = 14 < 61.
-		{name: "encrypted", segSize: 682, key: func() *[32]byte {
-			var k [32]byte
+		{name: "encrypted", segSize: 682, key: func() []byte {
+			k := make([]byte, 32)
 			for i := range k {
 				k[i] = byte(0x70 + i)
 			}
-			return &k
+			return k
 		}()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := testStoreDir(t)
 			o := testOptions(Options{SegmentSize: tc.segSize, EncryptionKey: tc.key})
-			st, err := Open(dir, o)
+			st, err := Open(context.Background(), dir, o)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -412,7 +413,7 @@ func TestAdoptionNoRoomSealsImmediately(t *testing.T) {
 				t.Fatalf("first life left %d segments, want 1", n)
 			}
 
-			st, err = Open(dir, o)
+			st, err = Open(context.Background(), dir, o)
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}
@@ -427,7 +428,7 @@ func TestAdoptionNoRoomSealsImmediately(t *testing.T) {
 				t.Fatalf("close: %v", err)
 			}
 
-			st, err = Open(dir, o)
+			st, err = Open(context.Background(), dir, o)
 			if err != nil {
 				t.Fatalf("reopen 2 (exact-stop on the no-room-sealed segment): %v", err)
 			}
@@ -446,7 +447,7 @@ func TestAdoptionNoRoomSealsImmediately(t *testing.T) {
 func TestParallelReplayRefusesLowestSeq(t *testing.T) {
 	dir := testStoreDir(t)
 	o := testOptions(Options{SegmentSize: 512})
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -484,7 +485,7 @@ func TestParallelReplayRefusesLowestSeq(t *testing.T) {
 		t.Fatalf("truncate: %v", err)
 	}
 	for round := 0; round < 8; round++ {
-		_, err := Open(dir, o)
+		_, err := Open(context.Background(), dir, o)
 		if err == nil {
 			t.Fatal("open accepted a store with corrupt sealed segments")
 		}
@@ -501,7 +502,7 @@ func TestParallelReplayRefusesLowestSeq(t *testing.T) {
 // never data.
 func TestInertFilesDeletion(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -536,7 +537,7 @@ func TestInertFilesDeletion(t *testing.T) {
 	if err := os.WriteFile(stale, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err != nil {
 		t.Fatalf("reopen after pool deletion: %v", err)
 	}
@@ -588,7 +589,7 @@ func TestInertFilesDeletion(t *testing.T) {
 	}
 
 	// Whatever the outcome, the acked prefix reopens whole.
-	st3, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st3, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err != nil {
 		t.Fatalf("final reopen: %v", err)
 	}
@@ -613,7 +614,7 @@ func TestInertFilesDeletion(t *testing.T) {
 func TestInertFilesDeletionProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		dir := testStoreDir(t)
-		st, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 		if err != nil {
 			rt.Fatalf("open: %v", err)
 		}
@@ -655,7 +656,7 @@ func TestInertFilesDeletionProperty(t *testing.T) {
 				}
 			}
 		}
-		st2, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+		st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 		if err != nil {
 			rt.Fatalf("reopen after inert deletion: %v", err)
 		}

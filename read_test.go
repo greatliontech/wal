@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -21,7 +22,7 @@ import (
 // both samples), slides its scan buffer across multi-MB sequential reads, and
 // caches per-segment read File handles until reclamation or Close.
 func TestColdReadSampleJumpSlidingBufAndCachedHandles(t *testing.T) {
-	for _, encKey := range []*[32]byte{nil, testEncKey(0xa5)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0xa5)} {
 		name := "plain"
 		if encKey != nil {
 			name = "encrypted"
@@ -36,7 +37,7 @@ func TestColdReadSampleJumpSlidingBufAndCachedHandles(t *testing.T) {
 				readBytes:  &readBytes,
 			}
 			const segSize = 96 << 20
-			st, err := Open(dir, Options{
+			st, err := Open(context.Background(), dir, Options{
 				SegmentSize:   segSize,
 				PoolDepth:     1,
 				CacheBytes:    -1,
@@ -180,7 +181,7 @@ func TestColdReadSampleJumpSlidingBufAndCachedHandles(t *testing.T) {
 func TestStreamsCompletenessAndOrphanSealRecovery(t *testing.T) {
 	dir := testStoreDir(t)
 	opts := testOptions(Options{SegmentSize: 1024})
-	st, err := Open(dir, opts)
+	st, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -234,7 +235,7 @@ func TestStreamsCompletenessAndOrphanSealRecovery(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st2, err := Open(dir, opts)
+	st2, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -267,14 +268,14 @@ func TestStreamsCompletenessAndOrphanSealRecovery(t *testing.T) {
 // same-segment, compacted, and tombstoned entries, detaches payloads, honors
 // early callback error termination, and runs linearizably alongside writers.
 func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x71)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x71)} {
 		name := "plain"
 		if encKey != nil {
 			name = "encrypted"
 		}
 		t.Run(name, func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{
+			st, err := Open(context.Background(), dir, testOptions(Options{
 				SegmentSize:   64 << 10,
 				CacheBytes:    -1,
 				EncryptionKey: encKey,
@@ -286,7 +287,7 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 
 			// Empty store -> zero callbacks, nil error.
 			calls := 0
-			if err := st.ScanLive(func(uint64, []Entry) error {
+			if err := st.ScanLive(context.Background(), func(uint64, []Entry) error {
 				calls++
 				return nil
 			}); err != nil || calls != 0 {
@@ -346,7 +347,7 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 			}
 
 			got := map[uint64][]Entry{}
-			if err := st.ScanLive(func(stream uint64, ents []Entry) error {
+			if err := st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
 				for k := range ents {
 					got[stream] = append(got[stream], Entry{
 						Index:   ents[k].Index,
@@ -393,7 +394,7 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 			// so subsequent reclamation is unblocked!
 			errStop := errors.New("stop-early")
 			seenBeforeStop := 0
-			if err := st.ScanLive(func(uint64, []Entry) error {
+			if err := st.ScanLive(context.Background(), func(uint64, []Entry) error {
 				seenBeforeStop++
 				return errStop
 			}); !errors.Is(err, errStop) || seenBeforeStop != 1 {
@@ -447,7 +448,7 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 				t.Fatal(err)
 			}
 			crossGot := map[uint64][]Entry{}
-			if err := st.ScanLive(func(stream uint64, ents []Entry) error {
+			if err := st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
 				for k := range ents {
 					crossGot[stream] = append(crossGot[stream], Entry{
 						Index:   ents[k].Index,
@@ -498,7 +499,7 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 				default:
 				}
 				prev := map[uint64]uint64{}
-				if serr := st.ScanLive(func(stream uint64, ents []Entry) error {
+				if serr := st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
 					for _, e := range ents {
 						if p, ok := prev[stream]; ok && e.Index != p+1 {
 							return fmt.Errorf("concurrent ScanLive gap on s%d: %d -> %d", stream, p, e.Index)
@@ -525,7 +526,7 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 		// without leaking segReadPins.
 		t.Run(name+"/corrupt-segment-refuses-latch-free", func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{
+			st, err := Open(context.Background(), dir, testOptions(Options{
 				SegmentSize:   16 << 10,
 				CacheBytes:    -1,
 				EncryptionKey: encKey,
@@ -557,7 +558,7 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 			_ = f.Close()
 
 			emitted := 0
-			if err := st.ScanLive(func(uint64, []Entry) error {
+			if err := st.ScanLive(context.Background(), func(uint64, []Entry) error {
 				emitted++
 				return nil
 			}); err == nil || emitted != 0 {
@@ -582,7 +583,7 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 func TestColdReadAcrossSegmentsAndSamples(t *testing.T) {
 	dir := testStoreDir(t)
 	open := func() (*Store, error) {
-		return Open(dir, testOptions(Options{SegmentSize: 128 << 10, CacheBytes: -1}))
+		return Open(context.Background(), dir, testOptions(Options{SegmentSize: 128 << 10, CacheBytes: -1}))
 	}
 	st, err := open()
 	if err != nil {
@@ -652,7 +653,7 @@ func TestRewindAuthority(t *testing.T) {
 func testRewindAuthority(t *testing.T, cacheBytes int64) {
 	dir := testStoreDir(t)
 	open := func() (*Store, error) {
-		return Open(dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: cacheBytes}))
+		return Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: cacheBytes}))
 	}
 	st, err := open()
 	if err != nil {
@@ -710,7 +711,7 @@ func testRewindAuthority(t *testing.T, cacheBytes int64) {
 func TestColdReadDetectsCorruption(t *testing.T) {
 	dir := testStoreDir(t)
 	open := func() (*Store, error) {
-		return Open(dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: -1}))
+		return Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: -1}))
 	}
 	st, err := open()
 	if err != nil {
@@ -751,7 +752,7 @@ func TestColdReadDetectsCorruption(t *testing.T) {
 // the accounting the conformance probe exercises randomly.
 func TestEntriesMaxBytesFirstIncluded(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: -1}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: -1}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -777,9 +778,9 @@ func TestColdReadPeekAppendWithCell(t *testing.T) {
 	// half of a mis-sliced p[37:45] first-index read ((1<<32) < target) would
 	// erroneously satisfy next >= pfirst+pcount and skip the target record!
 	const base = (uint64(1) << 32) + 10
-	for _, key := range []*[32]byte{nil, testEncKey(0x77)} {
+	for _, key := range [][]byte{nil, testEncKey(0x77)} {
 		dir := testStoreDir(t)
-		st, err := Open(dir, testOptions(Options{
+		st, err := Open(context.Background(), dir, testOptions(Options{
 			SegmentSize:   64 << 10,
 			CacheBytes:    -1,
 			EncryptionKey: key,
@@ -822,7 +823,7 @@ func TestColdReadPeekAppendWithCell(t *testing.T) {
 
 func TestColdReadRottedHugeFrameLengthRefusesBounded(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{
+	st, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize:   1024,
 		CacheBytes:    -1,
 		EncryptionKey: testEncKey(0x88),
@@ -870,7 +871,7 @@ func TestNonCanonicalDirColdReadsOverPathKeyedFS(t *testing.T) {
 	}
 
 	cfs := newCrashFS()
-	st, err := Open("/a/../wal//", testOptions(Options{
+	st, err := Open(context.Background(), "/a/../wal//", testOptions(Options{
 		SegmentSize:   512,
 		CacheBytes:    -1,
 		FS:            cfs,

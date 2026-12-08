@@ -2,6 +2,7 @@ package wal
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -243,7 +244,7 @@ func (ix *index) foldAppendLocked(stream uint64, ents []Entry, loc recLoc) (had 
 // contradiction cannot be judged per record. The judgment is validate(),
 // run once after the whole replay; the live path is guarded by checkAppend
 // before the record is ever written.
-func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cell, rev uint64, cacheFill bool) {
+func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cell, rev uint64, cacheFill, alreadyDetached bool) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if len(ents) > 0 {
@@ -264,7 +265,11 @@ func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cel
 				}
 			}
 			if len(putEnts) > 0 {
-				ix.cache.put(stream, putEnts)
+				if alreadyDetached {
+					ix.cache.putDetached(stream, putEnts)
+				} else {
+					ix.cache.put(stream, putEnts)
+				}
 			}
 		}
 	}
@@ -274,7 +279,7 @@ func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cel
 }
 
 func (ix *index) noteAppend(stream uint64, ents []Entry, loc recLoc, cacheFill bool) {
-	ix.commitAppend(stream, ents, loc, nil, 0, cacheFill)
+	ix.commitAppend(stream, ents, loc, nil, 0, cacheFill, true)
 }
 
 // noteAppendSkipCache folds an oversized replay append record into the
@@ -305,7 +310,7 @@ func (ix *index) validate() error {
 	for stream, st := range ix.streams {
 		last, floor := st.last, st.floor
 		if last < floor {
-			return fmt.Errorf("wal: stream %d last index %d regressed below floor %d", stream, last, floor)
+			return refutedf("wal: stream %d last index %d regressed below floor %d", stream, last, floor)
 		}
 		if last == floor {
 			continue // the floor is the whole live window
@@ -316,14 +321,14 @@ func (ix *index) validate() error {
 				continue // stranded below-floor residue
 			}
 			if r.lo > next {
-				return fmt.Errorf("wal: stream %d has no provider for [%d, %d) — a segment lost records out from under live entries", stream, next, r.lo)
+				return refutedf("wal: stream %d has no provider for [%d, %d) — a segment lost records out from under live entries", stream, next, r.lo)
 			}
 			if r.hi+1 > next {
 				next = r.hi + 1
 			}
 		}
 		if next <= last {
-			return fmt.Errorf("wal: stream %d has no provider for [%d, %d] — a segment lost records out from under live entries", stream, next, last)
+			return refutedf("wal: stream %d has no provider for [%d, %d] — a segment lost records out from under live entries", stream, next, last)
 		}
 	}
 	return nil
@@ -376,7 +381,9 @@ func (ix *index) noteFloorKind(stream, idx, epoch uint64, meta []byte, isInstall
 		n++
 	}
 	if n > 0 {
-		st.prov = append([]provRange(nil), rs[n:]...)
+		rem := copy(rs, rs[n:])
+		clear(rs[rem:])
+		st.prov = rs[:rem]
 	}
 	floor := st.floor
 	if floor > prevFloor {
@@ -518,7 +525,7 @@ func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint6
 		ri := sort.Search(len(rs), func(k int) bool { return rs[k].hi >= cur })
 		if ri == len(rs) || rs[ri].lo > cur {
 			ix.releaseColdSpans(spans)
-			return nil, 0, fmt.Errorf("wal: no provider for stream %d index %d", stream, cur)
+			return nil, 0, refutedf("wal: no provider for stream %d index %d", stream, cur)
 		}
 		r := rs[ri]
 		si := sort.Search(len(r.samples), func(k int) bool { return r.samples[k].idx > cur }) - 1
@@ -651,7 +658,7 @@ retry:
 				continue
 			}
 			if e.Index > *next {
-				return false, fmt.Errorf("wal: cold read gap: want %d got %d (record first %d, stream %d)", *next, e.Index, first, stream)
+				return false, refutedf("wal: cold read gap: want %d got %d (record first %d, stream %d)", *next, e.Index, first, stream)
 			}
 			gotEpoch = e.Epoch
 			found = true
@@ -664,7 +671,7 @@ retry:
 		return 0, err
 	}
 	if !found {
-		return 0, fmt.Errorf("wal: cold read missing index %d of stream %d", i, stream)
+		return 0, refutedf("wal: cold read missing index %d of stream %d", i, stream)
 	}
 	return gotEpoch, nil
 }
@@ -718,24 +725,29 @@ retry:
 		out = out[:0]
 	}
 	var size int64
-	take := func(e Entry) bool {
-		s := entStoredSize(e)
-		if len(out) != 0 && size+s > maxBytes {
-			return false
-		}
-		out = append(out, e)
-		size += s
-		return true
-	}
 	for cur := lo; cur < hi; {
+		cacheStart := len(out)
+		cacheSlabBytes := 0
+		take := func(e Entry) bool {
+			s := entStoredSize(e)
+			if len(out) != 0 && size+s > maxBytes {
+				return false
+			}
+			cacheSlabBytes += len(e.Payload)
+			out = append(out, e)
+			size += s
+			return true
+		}
 		next, stopped := ix.cache.serveRange(stream, cur, hi, take)
 		if stopped {
 			ix.mu.RUnlock()
+			detachPayloads(out[cacheStart:], cacheSlabBytes)
 			return out, nil
 		}
 		cur = next
 		if cur >= hi {
 			ix.mu.RUnlock()
+			detachPayloads(out[cacheStart:], cacheSlabBytes)
 			return out, nil
 		}
 		// Cold run: read forward from cur to the cached window's start
@@ -754,6 +766,9 @@ retry:
 		}
 		if perr != nil {
 			return nil, perr
+		}
+		if len(out) > cacheStart {
+			detachPayloads(out[cacheStart:], cacheSlabBytes)
 		}
 		completed, rerr := ix.readColdSpans(stream, spans, maxBytes, &size, &out)
 		ix.releaseColdSpans(spans)
@@ -802,7 +817,7 @@ func (ix *index) readColdSpans(stream uint64, spans []coldSpan, maxBytes int64, 
 					continue
 				}
 				if idx > *next {
-					return false, fmt.Errorf("wal: cold read gap: want %d got %d (record first %d, stream %d)", *next, idx, first, stream)
+					return false, refutedf("wal: cold read gap: want %d got %d (record first %d, stream %d)", *next, idx, first, stream)
 				}
 				s := entStoredSize(e)
 				if len(*out) != 0 && *size+s > maxBytes {
@@ -896,7 +911,7 @@ func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, mor
 				return err
 			}
 			if n == 0 {
-				return fmt.Errorf("wal: cold read past end of segment %d", seg)
+				return refutedf("wal: cold read past end of segment %d", seg)
 			}
 			if step < replayChunk {
 				step *= 2
@@ -942,10 +957,10 @@ func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, mor
 		}
 		rawPlen := uint64(binary.LittleEndian.Uint32(buf[off:]))
 		if rawPlen == 0 {
-			return false, fmt.Errorf("wal: cold read hit end-of-log before index %d of stream %d", next, stream)
+			return false, refutedf("wal: cold read hit end-of-log before index %d of stream %d", next, stream)
 		}
 		if rawPlen > uint64(math.MaxInt-recHdrLen-off) {
-			return false, fmt.Errorf("wal: cold read past end of segment %d", seg)
+			return false, refutedf("wal: cold read past end of segment %d", seg)
 		}
 		plen := int(rawPlen)
 		d := binary.LittleEndian.Uint64(buf[off+4:])
@@ -955,12 +970,12 @@ func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, mor
 		recFileOff := bufBase + int64(off)
 		payload := buf[off+recHdrLen : off+recHdrLen+plen]
 		if xxh3.HashSeed(payload, seed) != d {
-			return false, fmt.Errorf("wal: cold read chain break in segment %d at offset %d", seg, recFileOff)
+			return false, refutedf("wal: cold read chain break in segment %d at offset %d", seg, recFileOff)
 		}
 		if ix.cipher != nil {
 			plain, aerr := ix.cipher.openRecord(payload[:0], payload, uint64(seg), recSeq)
 			if aerr != nil {
-				return false, fmt.Errorf("wal: cold read authentication failed in segment %d at offset %d: %w", seg, recFileOff, aerr)
+				return false, refutedf("wal: cold read authentication failed in segment %d at offset %d: %v", seg, recFileOff, aerr)
 			}
 			payload = plain
 		}
@@ -990,7 +1005,7 @@ func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, mor
 			nil, nil, nil, nil,
 		)
 		if perr != nil {
-			return false, perr
+			return false, wrapRefutation(perr)
 		}
 		if !keepGoing {
 			return false, nil
@@ -1022,7 +1037,10 @@ type segScanPlan struct {
 // under ix.mu.RLock(), pins only the distinct referenced segments, and walks
 // those segments once sequentially in ascending (seg, off) order, emitting
 // only live entries [r.lo, r.hi] per stream's folded provRange cursor.
-func (ix *index) scanLive(fn func(stream uint64, ents []Entry) error) error {
+func (ix *index) scanLive(ctx context.Context, fn func(stream uint64, ents []Entry) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 retry:
 	ix.mu.RLock()
 	var (
@@ -1099,6 +1117,9 @@ retry:
 				if err := ix.pinRetryErr(); err != nil {
 					return err
 				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				goto retry
 			}
 			plans[i].pinned = true
@@ -1135,8 +1156,12 @@ retry:
 	if ix.seg != nil && ix.seg.maxSize < int64(initStep) {
 		initStep = int(ix.seg.maxSize)
 	}
+	var outArena []Entry
 
 	for pi := range plans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		plan := &plans[pi]
 		seg := plan.seg
 		remRanges := plan.rangeCount
@@ -1154,6 +1179,9 @@ retry:
 		fill := func(need int) error {
 			step := initStep
 			for len(buf) < need {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				want := need - len(buf)
 				if want < initStep {
 					want = initStep
@@ -1177,7 +1205,7 @@ retry:
 					return rerr
 				}
 				if n == 0 {
-					return fmt.Errorf("wal: scan live past end of segment %d", seg)
+					return refutedf("wal: scan live past end of segment %d", seg)
 				}
 				if step < replayChunk {
 					step = min(step*2, int(replayChunk))
@@ -1187,6 +1215,12 @@ retry:
 		}
 
 		for remRanges > 0 {
+			if err := ctx.Err(); err != nil {
+				if ownClose {
+					_ = f.Close()
+				}
+				return err
+			}
 			if off >= 256<<10 {
 				rem := copy(buf, buf[off:])
 				buf = buf[:rem]
@@ -1204,13 +1238,13 @@ retry:
 				if ownClose {
 					_ = f.Close()
 				}
-				return fmt.Errorf("wal: scan live hit end-of-log in segment %d with %d unfinished range(s)", seg, remRanges)
+				return refutedf("wal: scan live hit end-of-log in segment %d with %d unfinished range(s)", seg, remRanges)
 			}
 			if rawPlen > uint64(math.MaxInt-recHdrLen-off) {
 				if ownClose {
 					_ = f.Close()
 				}
-				return fmt.Errorf("wal: scan live past end of segment %d", seg)
+				return refutedf("wal: scan live past end of segment %d", seg)
 			}
 			plen := int(rawPlen)
 			d := binary.LittleEndian.Uint64(buf[off+4:])
@@ -1226,7 +1260,7 @@ retry:
 				if ownClose {
 					_ = f.Close()
 				}
-				return fmt.Errorf("wal: scan live chain break in segment %d at offset %d", seg, recFileOff)
+				return refutedf("wal: scan live chain break in segment %d at offset %d", seg, recFileOff)
 			}
 			if ix.cipher != nil {
 				plain, aerr := ix.cipher.openRecord(payload[:0], payload, uint64(seg), recSeq)
@@ -1234,7 +1268,7 @@ retry:
 					if ownClose {
 						_ = f.Close()
 					}
-					return fmt.Errorf("wal: scan live authentication failed in segment %d at offset %d: %w", seg, recFileOff, aerr)
+					return refutedf("wal: scan live authentication failed in segment %d at offset %d: %v", seg, recFileOff, aerr)
 				}
 				payload = plain
 			}
@@ -1288,7 +1322,7 @@ retry:
 							break
 						}
 						if e.Index > lr.next {
-							return fmt.Errorf("wal: scan live gap: want %d got %d (record first %d, stream %d)", lr.next, e.Index, first, r.stream)
+							return refutedf("wal: scan live gap: want %d got %d (record first %d, stream %d)", lr.next, e.Index, first, r.stream)
 						}
 						if startK < 0 {
 							startK = k
@@ -1304,7 +1338,12 @@ retry:
 					if startK < 0 {
 						return nil
 					}
-					outEnts := make([]Entry, endK-startK)
+					needEnts := endK - startK
+					if len(outArena) < needEnts {
+						outArena = make([]Entry, max(needEnts, 64))
+					}
+					outEnts := outArena[:needEnts:needEnts]
+					outArena = outArena[needEnts:]
 					copy(outEnts, r.ents[startK:endK])
 					detachPayloads(outEnts, slabBytes)
 					if fn != nil {
@@ -1318,7 +1357,7 @@ retry:
 				if ownClose {
 					_ = f.Close()
 				}
-				return perr
+				return wrapRefutation(perr)
 			}
 			if cbErr != nil {
 				if ownClose {

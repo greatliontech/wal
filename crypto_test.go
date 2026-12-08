@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -24,7 +25,7 @@ import (
 // covering MSB(L)==0 (0x01*32) and MSB(L)==1 GF(2^128) 0x87 reduction (0x03*32)
 // as well as empty and non-empty AAD.
 func TestXAES256GCMOfficialC2SPVectors(t *testing.T) {
-	c1, err := newXAESCipher(*testEncKey(0x01), [xaesWalIDSize]byte{})
+	c1, err := newXAESCipher([32]byte(testEncKey(0x01)), [xaesWalIDSize]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +41,7 @@ func TestXAES256GCMOfficialC2SPVectors(t *testing.T) {
 		t.Fatalf("vector 1 open = (%q, %v), want %q", dec1, err, plain)
 	}
 
-	c2, err := newXAESCipher(*testEncKey(0x03), [xaesWalIDSize]byte{})
+	c2, err := newXAESCipher([32]byte(testEncKey(0x03)), [xaesWalIDSize]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,10 +72,10 @@ func TestEncryptedWALGoldenAndConfidentiality(t *testing.T) {
 	}
 	savedKey := callerKey
 
-	st, err := Open(dir, testOptions(Options{
+	st, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize:   1024,
 		CacheBytes:    -1,
-		EncryptionKey: &callerKey,
+		EncryptionKey: callerKey[:],
 	}))
 	if err != nil {
 		t.Fatalf("open encrypted: %v", err)
@@ -101,7 +102,7 @@ func TestEncryptedWALGoldenAndConfidentiality(t *testing.T) {
 	if err := st.Seal(2); err != nil {
 		t.Fatalf("seal: %v", err)
 	}
-	rep, err := st.Scrub()
+	rep, err := st.Scrub(context.Background())
 	if err != nil || len(rep.Findings) != 0 || rep.Segments == 0 {
 		t.Fatalf("scrub = (%+v, %v)", rep, err)
 	}
@@ -178,10 +179,10 @@ func TestEncryptedWALGoldenAndConfidentiality(t *testing.T) {
 	}
 
 	// Reopen with savedKey (including adoption mark write) and verify cold reads.
-	st2, err := Open(dir, testOptions(Options{
+	st2, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize:   1024,
 		CacheBytes:    -1,
-		EncryptionKey: &savedKey,
+		EncryptionKey: savedKey[:],
 	}))
 	if err != nil {
 		t.Fatalf("reopen encrypted: %v", err)
@@ -218,10 +219,10 @@ func TestEncryptedWALGoldenAndConfidentiality(t *testing.T) {
 	if err := st2.Close(); err != nil {
 		t.Fatalf("close 2: %v", err)
 	}
-	st3, err := Open(dir, testOptions(Options{
+	st3, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize:   1024,
 		CacheBytes:    -1,
-		EncryptionKey: &savedKey,
+		EncryptionKey: savedKey[:],
 	}))
 	if err != nil {
 		t.Fatalf("reopen after encrypted adoption mark: %v", err)
@@ -246,7 +247,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			encDir := testStoreDir(t)
-			st, err := Open(encDir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
+			st, err := Open(context.Background(), encDir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -265,11 +266,11 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 			beforeSegs, _ := filepath.Glob(filepath.Join(encDir, "*.seg"))
 
 			// Missing key -> ErrInvalidKey, and files remain untouched!
-			if _, err := Open(encDir, testOptions(Options{SegmentSize: 512})); !errors.Is(err, ErrInvalidKey) {
+			if _, err := Open(context.Background(), encDir, testOptions(Options{SegmentSize: 512})); !errors.Is(err, ErrInvalidKey) {
 				t.Fatalf("encrypted opened without key: err = %v, want ErrInvalidKey", err)
 			}
 			// Wrong key -> ErrInvalidKey, and files remain untouched!
-			if _, err := Open(encDir, testOptions(Options{SegmentSize: 512, EncryptionKey: key2})); !errors.Is(err, ErrInvalidKey) {
+			if _, err := Open(context.Background(), encDir, testOptions(Options{SegmentSize: 512, EncryptionKey: key2})); !errors.Is(err, ErrInvalidKey) {
 				t.Fatalf("encrypted opened with wrong key: err = %v, want ErrInvalidKey", err)
 			}
 			afterSegs, _ := filepath.Glob(filepath.Join(encDir, "*.seg"))
@@ -279,7 +280,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 
 			// Unencrypted store opened with key -> ErrInvalidKey, files untouched!
 			plainDir := testStoreDir(t)
-			pst, err := Open(plainDir, testOptions(Options{SegmentSize: 512}))
+			pst, err := Open(context.Background(), plainDir, testOptions(Options{SegmentSize: 512}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -291,7 +292,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 			if err := pst.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Open(plainDir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1})); !errors.Is(err, ErrInvalidKey) {
+			if _, err := Open(context.Background(), plainDir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1})); !errors.Is(err, ErrInvalidKey) {
 				t.Fatalf("plain opened with key: err = %v, want ErrInvalidKey", err)
 			}
 		})
@@ -301,7 +302,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 	// crash residue (never ErrInvalidKey!) at EVERY tear point k <= epochOff!
 	for _, tearLen := range []int{0, 8, 12, 24, 32, 40, 48, 56} {
 		dir := testStoreDir(t)
-		st, err := Open(dir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
+		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -319,7 +320,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ciph, err := newXAESCipher(*key1, [16]byte(rawLast[walIDOff:walIDOff+16]))
+		ciph, err := newXAESCipher([32]byte(key1), [16]byte(rawLast[walIDOff:walIDOff+16]))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -347,7 +348,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		st2, err := Open(dir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
+		st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
 		if err != nil {
 			t.Fatalf("tearLen=%d: reopen failed (%v), want clean residue discard", tearLen, err)
 		}
@@ -362,7 +363,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 	dirA := testStoreDir(t)
 	dirB := testStoreDir(t)
 	for _, d := range []string{dirA, dirB} {
-		s, err := Open(d, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
+		s, err := Open(context.Background(), d, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -386,7 +387,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 	if err := os.WriteFile(segsA[1], rawB1, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err = Open(dirA, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
+	_, err = Open(context.Background(), dirA, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
 	if err == nil || errors.Is(err, ErrInvalidKey) {
 		t.Fatalf("cross-store segment transplant err = %v, want non-ErrInvalidKey corruption refusal", err)
 	}
@@ -395,7 +396,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 	// segment after an established sealed segment must also be refused by
 	// verifyHeaderCipher even when 0 records exist to trigger AEAD failure.
 	dirC := testStoreDir(t)
-	stC, err := Open(dirC, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
+	stC, err := Open(context.Background(), dirC, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +425,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 	if err := os.WriteFile(segsC[len(segsC)-1], rawCLast, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(dirC, testOptions(Options{SegmentSize: 512, EncryptionKey: key1})); err == nil || errors.Is(err, ErrInvalidKey) {
+	if _, err := Open(context.Background(), dirC, testOptions(Options{SegmentSize: 512, EncryptionKey: key1})); err == nil || errors.Is(err, ErrInvalidKey) {
 		t.Fatalf("corrupted wal_id with intact key_check on empty final segment: err = %v, want corruption refusal", err)
 	}
 }
@@ -440,7 +441,7 @@ func TestEncryptedWALTamperRefusalOnReplayColdReadAndScrub(t *testing.T) {
 	// 1. Forged outer XXH3-64 over flipped ciphertext byte on sealed & final segments.
 	for _, targetFinal := range []bool{false, true} {
 		dir := testStoreDir(t)
-		st, err := Open(dir, testOptions(Options{SegmentSize: 1024, CacheBytes: -1, EncryptionKey: key}))
+		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1024, CacheBytes: -1, EncryptionKey: key}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -469,14 +470,14 @@ func TestEncryptedWALTamperRefusalOnReplayColdReadAndScrub(t *testing.T) {
 		if err := os.WriteFile(victim, raw, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open(dir, testOptions(Options{SegmentSize: 1024, CacheBytes: -1, EncryptionKey: key})); err == nil || errors.Is(err, ErrInvalidKey) {
+		if _, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1024, CacheBytes: -1, EncryptionKey: key})); err == nil || errors.Is(err, ErrInvalidKey) {
 			t.Fatalf("targetFinal=%v: forged-XXH3 tampered ciphertext err = %v, want corruption refusal", targetFinal, err)
 		}
 	}
 
 	// 2. Live cold read & Scrub refusal on forged-XXH3 ciphertext tamper and record-swap!
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1024, CacheBytes: -1, EncryptionKey: key}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1024, CacheBytes: -1, EncryptionKey: key}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +525,7 @@ func TestEncryptedWALTamperRefusalOnReplayColdReadAndScrub(t *testing.T) {
 	}
 
 	// Scrub on live sealed segment must refute and latch the store!
-	rep, serr := st.Scrub()
+	rep, serr := st.Scrub(context.Background())
 	if serr == nil || len(rep.Findings) != 1 || rep.Findings[0].Dead {
 		t.Fatalf("Scrub over swapped records = (%+v, %v), want 1 live finding", rep, serr)
 	}
@@ -536,14 +537,12 @@ func TestEncryptedWALTamperRefusalOnReplayColdReadAndScrub(t *testing.T) {
 func TestPropEncryptedIdentityDisagreementRefuses(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		encrypted := rapid.Bool().Draw(rt, "encrypted")
-		var key *[32]byte
+		var key []byte
 		if encrypted {
-			var kv [32]byte
-			copy(kv[:], rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(rt, "key"))
-			key = &kv
+			key = rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(rt, "key")
 		}
 		dir := filepath.Join(t.TempDir(), "wal")
-		st, err := Open(dir, testOptions(Options{
+		st, err := Open(context.Background(), dir, testOptions(Options{
 			SegmentSize:   512,
 			CacheBytes:    -1,
 			EncryptionKey: key,
@@ -584,7 +583,7 @@ func TestPropEncryptedIdentityDisagreementRefuses(t *testing.T) {
 				pos := rapid.IntRange(walIDOff, keyCheckOff-1).Draw(rt, "walPos")
 				raw[pos] ^= byte(rapid.IntRange(1, 255).Draw(rt, "bit"))
 				if rapid.Bool().Draw(rt, "recomputeHMAC") {
-					c2, _ := newXAESCipher(*key, [xaesWalIDSize]byte(raw[walIDOff:walIDOff+xaesWalIDSize]))
+					c2, _ := newXAESCipher([32]byte(key), [xaesWalIDSize]byte(raw[walIDOff:walIDOff+xaesWalIDSize]))
 					copy(raw[keyCheckOff:keyCheckOff+xaesKeyCheckSize], c2.keyCheck[:])
 				}
 			case 2: // Mutate key_check directly.
@@ -595,7 +594,7 @@ func TestPropEncryptedIdentityDisagreementRefuses(t *testing.T) {
 		if err := os.WriteFile(segs[targetIdx], raw, 0o644); err != nil {
 			rt.Fatal(err)
 		}
-		_, oerr := Open(dir, testOptions(Options{
+		_, oerr := Open(context.Background(), dir, testOptions(Options{
 			SegmentSize:   512,
 			CacheBytes:    -1,
 			EncryptionKey: key,
@@ -678,17 +677,17 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 
 	// 1. Clean Open -> cold reads -> Scrub -> Close wipes xaesCipher.
 	dir := testStoreDir(t)
-	callerKey := *keyA
-	st, err := Open(dir, testOptions(Options{
+	callerKey := bytes.Clone(keyA)
+	st, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize:   1024,
 		CacheBytes:    -1,
-		EncryptionKey: &callerKey,
+		EncryptionKey: callerKey,
 	}))
 	if err != nil {
 		t.Fatalf("Open encrypted: %v", err)
 	}
-	if callerKey != *keyA {
-		t.Fatal("Open mutated caller's EncryptionKey array")
+	if !bytes.Equal(callerKey, keyA) {
+		t.Fatal("Open mutated caller's EncryptionKey slice")
 	}
 	for i := uint64(1); i <= 6; i++ {
 		if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 120))}, cellOf(1, i, 0), Durable); err != nil {
@@ -698,7 +697,7 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 	if _, err := st.Entries(1, 1, 7, math.MaxInt64); err != nil {
 		t.Fatalf("cold Entries: %v", err)
 	}
-	if _, err := st.Scrub(); err != nil {
+	if _, err := st.Scrub(context.Background()); err != nil {
 		t.Fatalf("Scrub: %v", err)
 	}
 
@@ -725,7 +724,7 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 	if err := st.Remove(1); !errors.Is(err, ErrClosed) {
 		t.Fatalf("post-Close Remove err = %v, want ErrClosed", err)
 	}
-	if _, err := st.Scrub(); !errors.Is(err, ErrClosed) {
+	if _, err := st.Scrub(context.Background()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("post-Close Scrub err = %v, want ErrClosed", err)
 	}
 
@@ -740,11 +739,11 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongCopy := *keyB
+	wrongCopy := [32]byte(keyB)
 	if gotCiph, err := establishCipherFromHeader(hdr0[:headerLen], true, wrongCopy, segs[0]); !errors.Is(err, ErrInvalidKey) || gotCiph != nil {
 		t.Fatalf("establishCipherFromHeader wrong key = (%v, %v), want (nil, ErrInvalidKey)", gotCiph, err)
 	}
-	if wrongCopy != *keyB {
+	if wrongCopy != [32]byte(keyB) {
 		t.Fatal("establishCipherFromHeader mutated caller value copy")
 	}
 
@@ -772,7 +771,7 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 
 	// 4. Inspect (both clean and mid-replay failure) and Open failure after
 	// establishing s.cipher on segment 0 execute their deferred zeroing cleanly.
-	if sum, err := Inspect(dir, Options{EncryptionKey: keyA}); err != nil || sum.Streams[1].Last != 6 {
+	if sum, err := Inspect(context.Background(), dir, Options{EncryptionKey: keyA}); err != nil || sum.Streams[1].Last != 6 {
 		t.Fatalf("Inspect encrypted dir = (%+v, %v), want Last=6", sum, err)
 	}
 	errAfterCiphDir := testStoreDir(t)
@@ -789,10 +788,10 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 	if err := os.WriteFile(errSegs[len(errSegs)-1], rawFinal, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Inspect(errAfterCiphDir, Options{EncryptionKey: keyA}); err == nil || errors.Is(err, ErrInvalidKey) {
+	if _, err := Inspect(context.Background(), errAfterCiphDir, Options{EncryptionKey: keyA}); err == nil || errors.Is(err, ErrInvalidKey) {
 		t.Fatalf("Inspect post-cipher failure = %v, want corruption refusal", err)
 	}
-	if stBad, err := Open(errAfterCiphDir, testOptions(Options{SegmentSize: 1024, EncryptionKey: keyA})); err == nil || errors.Is(err, ErrInvalidKey) {
+	if stBad, err := Open(context.Background(), errAfterCiphDir, testOptions(Options{SegmentSize: 1024, EncryptionKey: keyA})); err == nil || errors.Is(err, ErrInvalidKey) {
 		if stBad != nil {
 			_ = stBad.Close()
 		}
@@ -804,7 +803,7 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 	for trial := 0; trial < 12; trial++ {
 		raceDir := testStoreDir(t)
 		copyDirContents(t, dir, raceDir)
-		stRace, err := Open(raceDir, testOptions(Options{
+		stRace, err := Open(context.Background(), raceDir, testOptions(Options{
 			SegmentSize:   1024,
 			CacheBytes:    -1,
 			EncryptionKey: keyA,
@@ -819,7 +818,7 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				_, _ = stRace.Scrub()
+				_, _ = stRace.Scrub(context.Background())
 			}()
 		}
 		wg.Add(1)

@@ -32,6 +32,7 @@ package wal
 // flushers rather than a seam model.
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
@@ -238,7 +239,7 @@ func bubbleRun(t *testing.T, seed uint64, o Options, tear bool, crashDelay time.
 	simulation.RunWith(seed, simulation.Options{CrashTear: tear}, func() {
 		simulation.Host("db", func() {
 			go simulation.Process("wal", func() {
-				st, err := Open("/wal", o)
+				st, err := Open(context.Background(), "/wal", o)
 				if err != nil {
 					t.Errorf("open: %v", err)
 					return
@@ -293,7 +294,7 @@ func bubbleRun(t *testing.T, seed uint64, o Options, tear bool, crashDelay time.
 
 		simulation.Host("db", func() {
 			simulation.Process("recover", func() {
-				st, err := Open("/wal", Options{
+				st, err := Open(context.Background(), "/wal", Options{
 					SegmentSize:   o.SegmentSize,
 					CacheBytes:    -1,
 					EncryptionKey: o.EncryptionKey,
@@ -406,7 +407,7 @@ func TestDSTBubbleCorruptionDetected(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		segSize int64
-		key     *[32]byte
+		key     []byte
 	}{
 		{name: "plain", segSize: 4096, key: nil},
 		{name: "encrypted", segSize: 4096, key: testEncKey(0xac)},
@@ -417,7 +418,7 @@ func TestDSTBubbleCorruptionDetected(t *testing.T) {
 			simulation.RunWith(31, simulation.Options{}, func() {
 				simulation.Host("db", func() {
 					go simulation.Process("wal", func() {
-						st, err := Open("/wal", Options{SegmentSize: tc.segSize, CacheBytes: -1, EncryptionKey: tc.key})
+						st, err := Open(context.Background(), "/wal", Options{SegmentSize: tc.segSize, CacheBytes: -1, EncryptionKey: tc.key})
 						if err != nil {
 							t.Errorf("open: %v", err)
 							return
@@ -459,7 +460,7 @@ func TestDSTBubbleCorruptionDetected(t *testing.T) {
 
 				simulation.Host("db", func() {
 					simulation.Process("recover", func() {
-						st, err := Open("/wal", Options{SegmentSize: tc.segSize, CacheBytes: -1, EncryptionKey: tc.key})
+						st, err := Open(context.Background(), "/wal", Options{SegmentSize: tc.segSize, CacheBytes: -1, EncryptionKey: tc.key})
 						if err != nil {
 							sawRefusal = true // loud refusal at replay: the digest chain caught it
 							return
@@ -495,7 +496,7 @@ func TestDSTBubblePipeWaitersNoSpin(t *testing.T) {
 		simulation.Host("db", func() {
 			simulation.SlowDisk("db", 200*time.Microsecond) // fsync-under-mutex on a slow disk: the pileup at full pressure
 			go simulation.Process("wal", func() {
-				st, err := Open("/wal", o)
+				st, err := Open(context.Background(), "/wal", o)
 				if err != nil {
 					t.Errorf("open: %v", err)
 					return
@@ -547,7 +548,7 @@ func TestDSTBubblePipeWaitersNoSpin(t *testing.T) {
 		simulation.CrashHost("db")
 		simulation.Host("db", func() {
 			simulation.Process("recover", func() {
-				st, err := Open("/wal", Options{SegmentSize: 4096, CacheBytes: -1})
+				st, err := Open(context.Background(), "/wal", Options{SegmentSize: 4096, CacheBytes: -1})
 				if err != nil {
 					t.Errorf("reopen: %v", err)
 					return

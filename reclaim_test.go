@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -41,7 +42,7 @@ func TestRecycledEncryptedActiveSegmentBoundedOpen(t *testing.T) {
 				CacheBytes:    -1,
 				EncryptionKey: key,
 			})
-			st, err := Open(dir, opts)
+			st, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -107,7 +108,7 @@ func TestRecycledEncryptedActiveSegmentBoundedOpen(t *testing.T) {
 			var mBefore, mAfter runtime.MemStats
 			runtime.ReadMemStats(&mBefore)
 
-			st2, err := Open(dir, testOptions(Options{
+			st2, err := Open(context.Background(), dir, testOptions(Options{
 				SegmentSize:   segSize,
 				PoolDepth:     2,
 				CacheBytes:    -1,
@@ -142,7 +143,7 @@ func TestRecycledEncryptedActiveSegmentBoundedOpen(t *testing.T) {
 // holding only metadata pins (cell, floor, install, seal) or tombstoned streams.
 func TestReclaimBlockersPrecision(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1024}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1024}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -239,7 +240,7 @@ func TestReclaimBlockersPrecision(t *testing.T) {
 // idle streams evaluates deletability directly without cloning the stream map
 // while still issuing the mandatory durability flush.
 func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x5e)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x5e)} {
 		name := "plain"
 		if encKey != nil {
 			name = "encrypted"
@@ -251,7 +252,7 @@ func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
 				SegmentSize:   segSize,
 				EncryptionKey: encKey,
 			})
-			st, err := Open(dir, opts)
+			st, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -326,7 +327,7 @@ func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
 			if err := st.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			st2, err := Open(dir, opts)
+			st2, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}
@@ -356,7 +357,7 @@ func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
 				SegmentSize:   segSize,
 				EncryptionKey: encKey,
 			})
-			st, err := Open(dir, opts)
+			st, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -407,13 +408,13 @@ func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
 			if st.Metrics().Rotations <= rotBefore {
 				t.Fatalf("expected writeBatch to rotate mid-batch (rotations stayed %d)", rotBefore)
 			}
-			if rep, serr := st.Scrub(); serr != nil || len(rep.Findings) != 0 {
+			if rep, serr := st.Scrub(context.Background()); serr != nil || len(rep.Findings) != 0 {
 				t.Fatalf("Scrub after split writeBatch = (%+v, %v)", rep, serr)
 			}
 			if err := st.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			st2, err := Open(dir, opts)
+			st2, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("reopen after split writeBatch: %v", err)
 			}
@@ -444,7 +445,7 @@ func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
 func TestShrinkingRewindUnblocksReclamationAndReclaimBlockers(t *testing.T) {
 	dir := testStoreDir(t)
 	opts := testOptions(Options{SegmentSize: 1024})
-	st, err := Open(dir, opts)
+	st, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -473,7 +474,7 @@ func TestShrinkingRewindUnblocksReclamationAndReclaimBlockers(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, opts)
+	st2, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -502,7 +503,7 @@ func TestRecycleStaleRejected(t *testing.T) {
 	}{{"wave", false}, {"pipe", true}} {
 		t.Run(mode.name, func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{SegmentSize: segSize, Pipe: mode.pipe, Prewarm: true}))
+			st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize, Pipe: mode.pipe, Prewarm: true}))
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -562,7 +563,7 @@ func TestRecycleStaleRejected(t *testing.T) {
 			if err := st.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			st2, err := Open(dir, testOptions(Options{SegmentSize: segSize, Pipe: mode.pipe, Prewarm: true}))
+			st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize, Pipe: mode.pipe, Prewarm: true}))
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}
@@ -605,7 +606,7 @@ func TestRecycledEmptyLifeNeverResurrectsOldLife(t *testing.T) {
 	}{{"clean-rewrite", false}, {"torn-rewrite-stale-stamp", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+			st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -643,7 +644,7 @@ func TestRecycledEmptyLifeNeverResurrectsOldLife(t *testing.T) {
 				t.Fatalf("write recycled residue: %v", err)
 			}
 
-			st2, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+			st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 			if err != nil {
 				t.Fatalf("reopen refused: %v", err)
 			}
@@ -672,7 +673,7 @@ func TestPoolSeqWatermark(t *testing.T) {
 	dir := testStoreDir(t)
 	// prewarm=false deliberately: exercises the disabled-path config
 	// (inline warming fallback) that no other harness covers.
-	st, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -707,7 +708,7 @@ func TestPoolSeqWatermark(t *testing.T) {
 			t.Fatalf("remove: %v", err)
 		}
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 320, Prewarm: true}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320, Prewarm: true}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -724,7 +725,7 @@ func TestPoolSeqWatermark(t *testing.T) {
 // (mutation pin: neutering takeSpare fails this).
 func TestPrewarmServesRotation(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 320, Prewarm: true}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320, Prewarm: true}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -765,7 +766,7 @@ func TestPrewarmServesRotation(t *testing.T) {
 // bound; the reopen block pins refreshed-record replay fidelity.
 func TestPinRefreshUnblocksReclamation(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 352}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 352}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -816,7 +817,7 @@ func TestPinRefreshUnblocksReclamation(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 352}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 352}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -887,7 +888,7 @@ func parkRefresh(st *Store) (entered, release chan struct{}) {
 func TestStaleFloorRefreshKeepsAuthoritativePin(t *testing.T) {
 	const segSize = 4 << 10
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -970,7 +971,7 @@ func TestStaleFloorRefreshKeepsAuthoritativePin(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -981,7 +982,7 @@ func TestStaleFloorRefreshKeepsAuthoritativePin(t *testing.T) {
 func TestStaleInstallRefreshKeepsAuthoritativePin(t *testing.T) {
 	const segSize = 4 << 10
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1040,7 +1041,7 @@ func TestStaleInstallRefreshKeepsAuthoritativePin(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1059,7 +1060,7 @@ func TestStaleInstallRefreshKeepsAuthoritativePin(t *testing.T) {
 func TestStaleCellRefreshKeepsAuthoritativePin(t *testing.T) {
 	const segSize = 4 << 10
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1111,7 +1112,7 @@ func TestStaleCellRefreshKeepsAuthoritativePin(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1130,7 +1131,7 @@ func TestStaleCellRefreshKeepsAuthoritativePin(t *testing.T) {
 	if err := st2.Close(); err != nil {
 		t.Fatalf("close 2: %v", err)
 	}
-	st3, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st3, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("third open: %v", err)
 	}
@@ -1188,7 +1189,7 @@ func TestConcurrentReclaimWaitDrainedRace(t *testing.T) {
 		release:      release,
 	}
 
-	st, err := Open(dir, testOptions(Options{
+	st, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize: 1024,
 		CacheBytes:  -1,
 		PoolDepth:   4,
@@ -1299,7 +1300,7 @@ func TestConcurrentReclaimWaitDrainedRace(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	stReopen, err := Open(dir, testOptions(Options{SegmentSize: 1024, CacheBytes: -1}))
+	stReopen, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1024, CacheBytes: -1}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1323,7 +1324,7 @@ func TestConcurrentSetFloorStackedPinRefreshProgress(t *testing.T) {
 	// seg2: stream 1 entry 1 (2500B) + stream 8 cell
 	// seg3 (active): stream 2 entry 2 (2500B) + stream 1 entry 2
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10, PoolDepth: 4}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10, PoolDepth: 4}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1403,7 +1404,7 @@ func TestPartialFloorMultiStreamRotationPreservesLivePrefixAcrossReopen(t *testi
 		t.Run(name, func(t *testing.T) {
 			dir := testStoreDir(t)
 			o := testOptions(Options{SegmentSize: 1024, Pipe: pipe, CacheBytes: -1})
-			st, err := Open(dir, o)
+			st, err := Open(context.Background(), dir, o)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -1435,7 +1436,7 @@ func TestPartialFloorMultiStreamRotationPreservesLivePrefixAcrossReopen(t *testi
 				t.Fatal(err)
 			}
 
-			st2, err := Open(dir, o)
+			st2, err := Open(context.Background(), dir, o)
 			if err != nil {
 				t.Fatalf("reopen after partial multi-stream floor: %v", err)
 			}

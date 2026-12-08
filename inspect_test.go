@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -233,7 +234,7 @@ func copyDirContents(t testing.TB, src, dst string) {
 func TestErrLockedAndConcurrentInspect(t *testing.T) {
 	dir := testStoreDir(t)
 	opts := testOptions(Options{SegmentSize: 4 << 10})
-	st, err := Open(dir, opts)
+	st, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -249,7 +250,7 @@ func TestErrLockedAndConcurrentInspect(t *testing.T) {
 	}
 
 	// Contending Open on the same directory fails deterministically with ErrLocked.
-	if st2, err := Open(dir, opts); !errors.Is(err, ErrLocked) {
+	if st2, err := Open(context.Background(), dir, opts); !errors.Is(err, ErrLocked) {
 		if st2 != nil {
 			_ = st2.Close()
 		}
@@ -257,7 +258,7 @@ func TestErrLockedAndConcurrentInspect(t *testing.T) {
 	}
 
 	// Inspect succeeds while st holds LOCK_EX and uses zero write/lock syscalls.
-	sum, err := Inspect(dir, Options{FS: strictReadOnlyFS{inner: OSFS(), t: t}})
+	sum, err := Inspect(context.Background(), dir, Options{FS: strictReadOnlyFS{inner: OSFS(), t: t}})
 	if err != nil {
 		t.Fatalf("Inspect while locked: %v", err)
 	}
@@ -281,13 +282,13 @@ func TestErrLockedAndConcurrentInspect(t *testing.T) {
 	// External advisory exclusive lock on dir also maps to ErrLocked at Open, while Inspect succeeds.
 	unlockExternal := lockExternalStoreDir(t, dir)
 	defer unlockExternal()
-	if st3, err := Open(dir, opts); !errors.Is(err, ErrLocked) {
+	if st3, err := Open(context.Background(), dir, opts); !errors.Is(err, ErrLocked) {
 		if st3 != nil {
 			_ = st3.Close()
 		}
 		t.Fatalf("Open against external lock err = %v, want ErrLocked", err)
 	}
-	sum2, err := Inspect(dir, Options{})
+	sum2, err := Inspect(context.Background(), dir, Options{})
 	if err != nil {
 		t.Fatalf("Inspect against external flock: %v", err)
 	}
@@ -316,7 +317,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		{name: "empty-path-wrapped-confined", dir: "", opts: Options{FS: strictReadOnlyFS{inner: testFS(), t: t}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Inspect(tc.dir, tc.opts)
+			_, err := Inspect(context.Background(), tc.dir, tc.opts)
 			if !errors.Is(err, iofs.ErrNotExist) {
 				t.Fatalf("Inspect(%q) err = %v, want fs.ErrNotExist", tc.dir, err)
 			}
@@ -340,13 +341,13 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		{name: "strict-ro-nosync", fs: strictReadOnlyFS{inner: NoSyncFS(ConfinedFS("/jail", forbidInner)), t: t}},
 	} {
 		for _, badDir := range []string{"/jail", "/", "/etc", "/etc/passwd", "/jail2/wal", "relative/wal"} {
-			if _, err := Inspect(badDir, Options{FS: wrap.fs}); !errors.Is(err, os.ErrPermission) {
+			if _, err := Inspect(context.Background(), badDir, Options{FS: wrap.fs}); !errors.Is(err, os.ErrPermission) {
 				t.Fatalf("Inspect(%q) on %s ConfinedFS err = %v, want os.ErrPermission", badDir, wrap.name, err)
 			}
 		}
 	}
 	for _, badDir := range []string{"/jail", "/", "/etc", "/etc/passwd", "/jail2/wal", "relative/wal"} {
-		if stBad, err := Open(badDir, Options{SegmentSize: 1024, FS: ConfinedFS("/jail", forbidInner)}); !errors.Is(err, os.ErrPermission) {
+		if stBad, err := Open(context.Background(), badDir, Options{SegmentSize: 1024, FS: ConfinedFS("/jail", forbidInner)}); !errors.Is(err, os.ErrPermission) {
 			if stBad != nil {
 				_ = stBad.Close()
 			}
@@ -354,7 +355,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		}
 	}
 	// Relative-root ConfinedFS("..", forbidInner) must reject "../.." (ancestor, not child).
-	if _, err := Inspect("../..", Options{FS: ConfinedFS("..", forbidInner)}); !errors.Is(err, os.ErrPermission) {
+	if _, err := Inspect(context.Background(), "../..", Options{FS: ConfinedFS("..", forbidInner)}); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("Inspect(\"../..\") on ConfinedFS(\"..\") err = %v, want os.ErrPermission", err)
 	}
 	// Wildcard directory components in Glob must never enumerate c.root or out-of-root paths.
@@ -392,7 +393,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 	sandboxParent := testStoreDir(t)
 	jailRoot := filepath.Join(sandboxParent, "jail")
 	tenantA := filepath.Join(jailRoot, "tenantA")
-	stTenant, err := Open(tenantA, testOptions(Options{SegmentSize: 4 << 10}))
+	stTenant, err := Open(context.Background(), tenantA, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("Open tenantA: %v", err)
 	}
@@ -403,13 +404,13 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		t.Fatalf("Close tenantA: %v", err)
 	}
 	tenantSnap := snapshotDirBytes(t, tenantA)
-	if stWild, err := Open(filepath.Join(jailRoot, "*"), Options{SegmentSize: 4 << 10, FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, os.ErrPermission) {
+	if stWild, err := Open(context.Background(), filepath.Join(jailRoot, "*"), Options{SegmentSize: 4 << 10, FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, os.ErrPermission) {
 		if stWild != nil {
 			_ = stWild.Close()
 		}
 		t.Fatalf("Open(jail/*) err = %v, want os.ErrPermission", err)
 	}
-	if _, err := Inspect(filepath.Join(jailRoot, "*"), Options{FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, os.ErrPermission) {
+	if _, err := Inspect(context.Background(), filepath.Join(jailRoot, "*"), Options{FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("Inspect(jail/*) err = %v, want os.ErrPermission", err)
 	}
 	assertDirBytesUnchanged(t, tenantA, tenantSnap)
@@ -418,7 +419,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		deepOuter := filepath.Join(sandboxParent, "outer", "d1", "d2")
 		outerTargetParent := filepath.Join(sandboxParent, "outer", "d1", "jail")
 		outerExistingWAL := filepath.Join(outerTargetParent, "existing")
-		stOuter, err := Open(outerExistingWAL, testOptions(Options{SegmentSize: 4 << 10}))
+		stOuter, err := Open(context.Background(), outerExistingWAL, testOptions(Options{SegmentSize: 4 << 10}))
 		if err != nil {
 			t.Fatalf("Open outerExistingWAL: %v", err)
 		}
@@ -439,11 +440,11 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		// whereas uncleaned kernel traversal resolves sym -> outer/d1/d2, .. -> outer/d1,
 		// landing on outer/d1/jail/existing!
 		detourRead := symPath + string(filepath.Separator) + ".." + string(filepath.Separator) + "jail" + string(filepath.Separator) + "existing"
-		if _, err := Inspect(detourRead, Options{FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, iofs.ErrNotExist) {
+		if _, err := Inspect(context.Background(), detourRead, Options{FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, iofs.ErrNotExist) {
 			t.Fatalf("Inspect(symlink detour %q) err = %v, want fs.ErrNotExist (must not read outerExistingWAL)", detourRead, err)
 		}
 		detourWrite := symPath + string(filepath.Separator) + ".." + string(filepath.Separator) + "jail" + string(filepath.Separator) + "created"
-		stDetour, err := Open(detourWrite, Options{SegmentSize: 4 << 10, FS: NoSyncFS(ConfinedFS(jailRoot, OSFS()))})
+		stDetour, err := Open(context.Background(), detourWrite, Options{SegmentSize: 4 << 10, FS: NoSyncFS(ConfinedFS(jailRoot, OSFS()))})
 		if err != nil {
 			t.Fatalf("Open(detourWrite): %v", err)
 		}
@@ -461,7 +462,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 	// Regular .seg file path passed to OpenDir / Inspect must fail with ENOTDIR,
 	// never silently return an empty Summary{}.
 	regStoreDir := testStoreDir(t)
-	stReg, err := Open(regStoreDir, testOptions(Options{SegmentSize: 4 << 10}))
+	stReg, err := Open(context.Background(), regStoreDir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("Open regStoreDir: %v", err)
 	}
@@ -493,7 +494,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		{name: "strict-ro-nosync-confined-under-store-dir", opts: Options{FS: strictReadOnlyFS{inner: NoSyncFS(ConfinedFS(regStoreDir, OSFS())), t: t}}},
 	} {
 		t.Run("regular-file-"+tc.name, func(t *testing.T) {
-			_, err := Inspect(segFilePath, tc.opts)
+			_, err := Inspect(context.Background(), segFilePath, tc.opts)
 			if err == nil || !errors.Is(err, syscall.ENOTDIR) {
 				t.Fatalf("Inspect(%q) err = %v, want syscall.ENOTDIR", segFilePath, err)
 			}
@@ -502,7 +503,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 
 	// Empty and populated crashFS (simulated FS whose OpenRead rejects directory names).
 	cfs := newCrashFS()
-	crashSumEmpty, err := Inspect("/wal", Options{FS: cfs})
+	crashSumEmpty, err := Inspect(context.Background(), "/wal", Options{FS: cfs})
 	if err != nil {
 		t.Fatalf("Inspect empty crashFS: %v", err)
 	}
@@ -512,7 +513,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 	if cfs.opCount() != 0 {
 		t.Fatalf("Inspect empty crashFS recorded %d mutating/sync events, want 0", cfs.opCount())
 	}
-	stCrash, err := Open("/wal", Options{SegmentSize: 1024, FS: cfs})
+	stCrash, err := Open(context.Background(), "/wal", Options{SegmentSize: 1024, FS: cfs})
 	if err != nil {
 		t.Fatalf("Open crashFS: %v", err)
 	}
@@ -524,7 +525,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		t.Fatalf("Close crashFS: %v", err)
 	}
 	opsBefore := cfs.opCount()
-	crashSumPop, err := Inspect("/wal", Options{FS: strictReadOnlyFS{inner: cfs, t: t}})
+	crashSumPop, err := Inspect(context.Background(), "/wal", Options{FS: strictReadOnlyFS{inner: cfs, t: t}})
 	if err != nil {
 		t.Fatalf("Inspect populated crashFS: %v", err)
 	}
@@ -536,7 +537,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 	}
 
 	// Sole .seg file is rotation-crash residue (zero surviving segments, yet TornTail=true).
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x44)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x44)} {
 		for _, versionZero := range []bool{false, true} {
 			resDir := testStoreDir(t)
 			raw := make([]byte, 4<<10)
@@ -551,7 +552,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 			before := snapshotDirBytes(t, resDir)
 			chmodReadOnlyTree(t, resDir)
 
-			gotRes, err := Inspect(resDir, Options{
+			gotRes, err := Inspect(context.Background(), resDir, Options{
 				EncryptionKey: encKey,
 				FS:            strictReadOnlyFS{inner: OSFS(), t: t},
 			})
@@ -563,7 +564,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 			}
 			assertDirBytesUnchanged(t, resDir, before)
 
-			stRes, err := Open(openCopy, testOptions(Options{SegmentSize: 4 << 10, EncryptionKey: encKey}))
+			stRes, err := Open(context.Background(), openCopy, testOptions(Options{SegmentSize: 4 << 10, EncryptionKey: encKey}))
 			if err != nil {
 				t.Fatalf("Open sole-residue copy: %v", err)
 			}
@@ -576,7 +577,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 	}
 
 	for _, badSz := range []int64{-1, 1, headerLen} {
-		if _, err := Inspect(base, Options{SegmentSize: badSz}); err == nil || !strings.Contains(err.Error(), "SegmentSize") {
+		if _, err := Inspect(context.Background(), base, Options{SegmentSize: badSz}); err == nil || !strings.Contains(err.Error(), "SegmentSize") {
 			t.Fatalf("Inspect(SegmentSize=%d) err = %v, want SegmentSize validation error", badSz, err)
 		}
 	}
@@ -587,7 +588,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	chmodReadOnlyTree(t, emptyDir)
-	sum, err := Inspect(emptyDir, Options{FS: strictReadOnlyFS{inner: OSFS(), t: t}})
+	sum, err := Inspect(context.Background(), emptyDir, Options{FS: strictReadOnlyFS{inner: OSFS(), t: t}})
 	if err != nil {
 		t.Fatalf("Inspect empty 0555 dir: %v", err)
 	}
@@ -596,9 +597,9 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 	}
 
 	// Initialized store with 0 records on 0444/0555 permissions (encrypted + unencrypted).
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x33)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x33)} {
 		initDir := testStoreDir(t)
-		st, err := Open(initDir, testOptions(Options{SegmentSize: 4 << 10, EncryptionKey: encKey}))
+		st, err := Open(context.Background(), initDir, testOptions(Options{SegmentSize: 4 << 10, EncryptionKey: encKey}))
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
@@ -608,7 +609,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		before := snapshotDirBytes(t, initDir)
 		chmodReadOnlyTree(t, initDir)
 
-		got, err := Inspect(initDir, Options{
+		got, err := Inspect(context.Background(), initDir, Options{
 			EncryptionKey: encKey,
 			FS:            strictReadOnlyFS{inner: OSFS(), t: t},
 		})
@@ -619,7 +620,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 			t.Fatalf("Inspect initialized empty store = %+v, want empty Summary", got)
 		}
 		if encKey != nil {
-			if _, err := Inspect(initDir, Options{FS: strictReadOnlyFS{inner: OSFS(), t: t}}); !errors.Is(err, ErrInvalidKey) {
+			if _, err := Inspect(context.Background(), initDir, Options{FS: strictReadOnlyFS{inner: OSFS(), t: t}}); !errors.Is(err, ErrInvalidKey) {
 				t.Fatalf("Inspect encrypted empty store without key = %v, want ErrInvalidKey", err)
 			}
 		}
@@ -634,7 +635,7 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 func TestInspectStreamLifecycleReadOnlyMatrix(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		key  *[32]byte
+		key  []byte
 	}{
 		{name: "unencrypted", key: nil},
 		{name: "encrypted", key: testEncKey(0x7a)},
@@ -646,7 +647,7 @@ func TestInspectStreamLifecycleReadOnlyMatrix(t *testing.T) {
 				Prewarm:       true,
 				EncryptionKey: tc.key,
 			})
-			st, err := Open(dir, opts)
+			st, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
@@ -741,14 +742,14 @@ func TestInspectStreamLifecycleReadOnlyMatrix(t *testing.T) {
 			// Also test clean reopen cycle (adoption mark on fresh segment) on a copy.
 			reopenDir := testStoreDir(t)
 			copyDirContents(t, dir, reopenDir)
-			stReopen, err := Open(reopenDir, opts)
+			stReopen, err := Open(context.Background(), reopenDir, opts)
 			if err != nil {
 				t.Fatalf("reopen copy: %v", err)
 			}
 			if err := stReopen.Close(); err != nil {
 				t.Fatalf("close reopened copy: %v", err)
 			}
-			reopenSum, err := Inspect(reopenDir, Options{
+			reopenSum, err := Inspect(context.Background(), reopenDir, Options{
 				EncryptionKey: tc.key,
 				FS:            strictReadOnlyFS{inner: OSFS(), t: t},
 			})
@@ -763,27 +764,25 @@ func TestInspectStreamLifecycleReadOnlyMatrix(t *testing.T) {
 			chmodReadOnlyTree(t, dir)
 
 			// Verify caller's EncryptionKey buffer is never zeroed or mutated.
-			var callerKey *[32]byte
-			var keyCopy [32]byte
+			var callerKey []byte
 			if tc.key != nil {
-				keyCopy = *tc.key
-				callerKey = &keyCopy
+				callerKey = bytes.Clone(tc.key)
 			}
 
 			// Inspect with default OSFS and SegmentSize=0 on 0444/0555 tree.
-			gotDefault, err := Inspect(dir, Options{EncryptionKey: callerKey})
+			gotDefault, err := Inspect(context.Background(), dir, Options{EncryptionKey: callerKey})
 			if err != nil {
 				t.Fatalf("Inspect default OSFS on 0444/0555: %v", err)
 			}
-			if callerKey != nil && *callerKey != *tc.key {
-				t.Fatal("Inspect mutated caller's Options.EncryptionKey array")
+			if !bytes.Equal(callerKey, tc.key) {
+				t.Fatal("Inspect mutated caller's Options.EncryptionKey slice")
 			}
 			if !reflect.DeepEqual(gotDefault.Streams, wantStreams) {
 				t.Fatalf("Inspect default Streams = %+v, want %+v", gotDefault.Streams, wantStreams)
 			}
 
 			// Inspect with strictReadOnlyFS and explicit SegmentSize.
-			gotStrict, err := Inspect(dir, Options{
+			gotStrict, err := Inspect(context.Background(), dir, Options{
 				SegmentSize:   1024,
 				EncryptionKey: callerKey,
 				FS:            strictReadOnlyFS{inner: OSFS(), t: t},
@@ -811,7 +810,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 
 	// 1. Key / mode mismatch matrix -> ErrInvalidKey.
 	encDir := testStoreDir(t)
-	stEnc, err := Open(encDir, testOptions(Options{SegmentSize: 1024, EncryptionKey: keyA}))
+	stEnc, err := Open(context.Background(), encDir, testOptions(Options{SegmentSize: 1024, EncryptionKey: keyA}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,7 +825,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 	}
 
 	plainDir := testStoreDir(t)
-	stPlain, err := Open(plainDir, testOptions(Options{SegmentSize: 1024}))
+	stPlain, err := Open(context.Background(), plainDir, testOptions(Options{SegmentSize: 1024}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -840,7 +839,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		dir  string
-		key  *[32]byte
+		key  []byte
 	}{
 		{name: "encrypted-without-key", dir: encDir, key: nil},
 		{name: "encrypted-wrong-key", dir: encDir, key: keyB},
@@ -848,7 +847,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			snap := snapshotDirBytes(t, tc.dir)
-			_, err := Inspect(tc.dir, Options{
+			_, err := Inspect(context.Background(), tc.dir, Options{
 				EncryptionKey: tc.key,
 				FS:            strictReadOnlyFS{inner: OSFS(), t: t},
 			})
@@ -862,7 +861,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 	// 2. Corruption matrix: Inspect and Open both refuse with non-key errors.
 	corruptCases := []struct {
 		name    string
-		key     *[32]byte
+		key     []byte
 		prepare func(t *testing.T, dir string)
 	}{
 		{
@@ -974,7 +973,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 	for _, tc := range corruptCases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{SegmentSize: 512, EncryptionKey: tc.key}))
+			st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512, EncryptionKey: tc.key}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -989,7 +988,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 			tc.prepare(t, dir)
 			snap := snapshotDirBytes(t, dir)
 
-			_, ierr := Inspect(dir, Options{
+			_, ierr := Inspect(context.Background(), dir, Options{
 				EncryptionKey: tc.key,
 				FS:            strictReadOnlyFS{inner: OSFS(), t: t},
 			})
@@ -1001,7 +1000,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 			}
 			assertDirBytesUnchanged(t, dir, snap)
 
-			stOpen, oerr := Open(dir, testOptions(Options{SegmentSize: 512, EncryptionKey: tc.key}))
+			stOpen, oerr := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512, EncryptionKey: tc.key}))
 			if oerr == nil {
 				_ = stOpen.Close()
 				t.Fatalf("Open succeeded while Inspect failed (%v)", ierr)
@@ -1015,7 +1014,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 // torn/residue tails and TornTail=false on clean sentinel/EOF stops, and leaves
 // on-disk bytes untouched.
 func TestInspectTornTailMatrix(t *testing.T) {
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x55)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x55)} {
 		modeName := "plain"
 		if encKey != nil {
 			modeName = "encrypted"
@@ -1024,7 +1023,7 @@ func TestInspectTornTailMatrix(t *testing.T) {
 			makeTwoRecordStore := func(t *testing.T) (dir, segPath string, rec1End, rec2End int64) {
 				t.Helper()
 				dir = testStoreDir(t)
-				st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10, EncryptionKey: encKey}))
+				st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10, EncryptionKey: encKey}))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1035,7 +1034,7 @@ func TestInspectTornTailMatrix(t *testing.T) {
 				segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
 				sort.Strings(segs)
 				segPath = segs[len(segs)-1]
-				sum1, err := Inspect(dir, Options{EncryptionKey: encKey, FS: strictReadOnlyFS{inner: OSFS(), t: t}})
+				sum1, err := Inspect(context.Background(), dir, Options{EncryptionKey: encKey, FS: strictReadOnlyFS{inner: OSFS(), t: t}})
 				if err != nil || sum1.TornTail {
 					t.Fatalf("Inspect after rec1 = (%+v, %v)", sum1, err)
 				}
@@ -1194,7 +1193,7 @@ func TestInspectTornTailMatrix(t *testing.T) {
 					before := snapshotDirBytes(t, dir)
 					chmodReadOnlyTree(t, dir)
 
-					sum, err := Inspect(dir, Options{
+					sum, err := Inspect(context.Background(), dir, Options{
 						EncryptionKey: encKey,
 						FS:            strictReadOnlyFS{inner: OSFS(), t: t},
 					})
@@ -1211,7 +1210,7 @@ func TestInspectTornTailMatrix(t *testing.T) {
 					assertDirBytesUnchanged(t, dir, before)
 
 					// Verify Open on the writable copy recovers the exact same stream state.
-					stOpen, err := Open(openCopy, testOptions(Options{SegmentSize: 4 << 10, EncryptionKey: encKey}))
+					stOpen, err := Open(context.Background(), openCopy, testOptions(Options{SegmentSize: 4 << 10, EncryptionKey: encKey}))
 					if err != nil {
 						t.Fatalf("Open copy: %v", err)
 					}
@@ -1233,7 +1232,7 @@ func TestInspectTornTailMatrix(t *testing.T) {
 func TestInspectMatchesOpenProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		dir := testStoreDir(t)
-		var encKey *[32]byte
+		var encKey []byte
 		if rapid.Bool().Draw(rt, "encrypted") {
 			encKey = testEncKey(0x9c)
 		}
@@ -1242,7 +1241,7 @@ func TestInspectMatchesOpenProperty(t *testing.T) {
 			SegmentSize:   segSize,
 			EncryptionKey: encKey,
 		})
-		st, err := Open(dir, opts)
+		st, err := Open(context.Background(), dir, opts)
 		if err != nil {
 			rt.Fatalf("Open: %v", err)
 		}
@@ -1340,13 +1339,13 @@ func TestInspectMatchesOpenProperty(t *testing.T) {
 		copyDirContents(t, dir, openCopy)
 		before := snapshotDirBytes(t, dir)
 
-		sum, ierr := Inspect(dir, Options{
+		sum, ierr := Inspect(context.Background(), dir, Options{
 			EncryptionKey: encKey,
 			FS:            strictReadOnlyFS{inner: OSFS(), t: t},
 		})
 		assertDirBytesUnchanged(t, dir, before)
 
-		st2, oerr := Open(openCopy, opts)
+		st2, oerr := Open(context.Background(), openCopy, opts)
 		if (ierr == nil) != (oerr == nil) {
 			if st2 != nil {
 				_ = st2.Close()
@@ -1487,14 +1486,14 @@ func (f *liveHandleFile) Close() error {
 // dispatcher, drain all worker goroutines, and close every File handle before
 // returning the error.
 func TestReplayParallelSealedEarlyErrorDrainsWorkersAndFiles(t *testing.T) {
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x66)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x66)} {
 		mode := "plain"
 		if encKey != nil {
 			mode = "encrypted"
 		}
 		t.Run(mode, func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{SegmentSize: 512, EncryptionKey: encKey}))
+			st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512, EncryptionKey: encKey}))
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
@@ -1534,7 +1533,7 @@ func TestReplayParallelSealedEarlyErrorDrainsWorkersAndFiles(t *testing.T) {
 			}
 
 			hInspect := newLiveHandleFS(t, OSFS(), segs[0], peerSet)
-			_, ierr := Inspect(dir, Options{
+			_, ierr := Inspect(context.Background(), dir, Options{
 				EncryptionKey: encKey,
 				FS:            hInspect,
 			})
@@ -1549,7 +1548,7 @@ func TestReplayParallelSealedEarlyErrorDrainsWorkersAndFiles(t *testing.T) {
 			}
 
 			hOpen := newLiveHandleFS(t, testFS(), segs[0], peerSet)
-			stBad, oerr := Open(dir, Options{
+			stBad, oerr := Open(context.Background(), dir, Options{
 				SegmentSize:   512,
 				EncryptionKey: encKey,
 				FS:            hOpen,
@@ -1702,6 +1701,13 @@ func TestConfinedFSHardening(t *testing.T) {
 
 	// Verify NoSyncFS wrapping preservation under ConfinedFS(jail, NoSyncFS(OSFS()))
 	// before any symlink skip so maybeWrapNoSync is tested on every OS.
+	rawProbe, rawErr := OSFS().OpenWrite(childFile)
+	if rawErr != nil {
+		t.Fatalf("OSFS().OpenWrite: %v", rawErr)
+	}
+	_, osHasVectored := asVectoredWriterAt(rawProbe)
+	_ = rawProbe.Close()
+
 	cfsNoSyncInner := ConfinedFS(jail, NoSyncFS(OSFS()))
 	for _, openFn := range []struct {
 		name string
@@ -1717,10 +1723,10 @@ func TestConfinedFSHardening(t *testing.T) {
 			t.Fatalf("cfsNoSyncInner.%s: %v", openFn.name, oerr)
 		}
 		_, isNoSync := f.(noSyncFile)
-		if runtime.GOOS == "linux" && openFn.name != "OpenDir" && openFn.name != "OpenRead" {
+		if osHasVectored && openFn.name != "OpenDir" && openFn.name != "OpenRead" {
 			if _, vok := asVectoredWriterAt(f); !vok {
 				_ = f.Close()
-				t.Fatalf("cfsNoSyncInner.%s lost vectoredWriterAt on linux", openFn.name)
+				t.Fatalf("cfsNoSyncInner.%s lost vectoredWriterAt", openFn.name)
 			}
 		}
 		_ = f.Close()

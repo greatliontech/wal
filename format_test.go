@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,7 +25,7 @@ import (
 // string "GLIONWAL" — a big-endian writer would store "LAWNOILG".
 func TestPersistedFormatGoldenBytes(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4096}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4096}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +130,7 @@ func TestPersistedFormatGoldenBytes(t *testing.T) {
 	// Replay leg: the same golden bytes back through the parser — the
 	// recovered cell must carry every word at its offset and the
 	// revision from its own slot, not a word's.
-	st, err = Open(dir, testOptions(Options{SegmentSize: 4096}))
+	st, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: 4096}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -147,7 +148,7 @@ func TestPersistedFormatGoldenBytes(t *testing.T) {
 // of the encoder, exactly as the append golden above.
 func TestFloorRecordGoldenBytes(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4096}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4096}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +210,7 @@ func TestFloorRecordGoldenBytes(t *testing.T) {
 // across never-written, populated, compacted, installed-empty, and removed
 // streams.
 func TestEntriesAndAppendBoundsMatrix(t *testing.T) {
-	st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -331,7 +332,7 @@ func TestRecordTooLargeBoundaries(t *testing.T) {
 
 	for _, enc := range []struct {
 		name string
-		key  *[32]byte
+		key  []byte
 		over int
 	}{
 		{name: "plain", key: nil, over: 0},
@@ -346,7 +347,7 @@ func TestRecordTooLargeBoundaries(t *testing.T) {
 			}
 			t.Run(fmt.Sprintf("%s/cell=%v", enc.name, withCell), func(t *testing.T) {
 				dir := testStoreDir(t)
-				st, err := Open(dir, testOptions(Options{
+				st, err := Open(context.Background(), dir, testOptions(Options{
 					SegmentSize:   segSize,
 					EncryptionKey: enc.key,
 				}))
@@ -434,13 +435,13 @@ func TestRecordTooLargeBoundaries(t *testing.T) {
 						t.Fatalf("segment %s size = %d, want exact preallocated %d", sp, fi.Size(), segSize)
 					}
 				}
-				if rep, serr := st.Scrub(); serr != nil || len(rep.Findings) != 0 {
+				if rep, serr := st.Scrub(context.Background()); serr != nil || len(rep.Findings) != 0 {
 					t.Fatalf("Scrub = (%+v, %v)", rep, serr)
 				}
 				if err := st.Close(); err != nil {
 					t.Fatalf("close: %v", err)
 				}
-				st2, err := Open(dir, testOptions(Options{
+				st2, err := Open(context.Background(), dir, testOptions(Options{
 					SegmentSize:   segSize,
 					CacheBytes:    -1,
 					EncryptionKey: enc.key,
@@ -471,7 +472,7 @@ func TestMaxUint64IndexRejected(t *testing.T) {
 		SegmentSize: 4 << 10,
 		CacheBytes:  -1,
 	})
-	st, err := Open(dir, opts)
+	st, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -518,7 +519,7 @@ func TestMaxUint64IndexRejected(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, opts)
+	st2, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("reopen validate failed at MaxUint64-1: %v", err)
 	}

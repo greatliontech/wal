@@ -2,6 +2,7 @@ package wal
 
 import (
 	"container/heap"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"math"
 	"math/bits"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -68,7 +70,10 @@ const (
 // Options is the store's configuration surface. Every knob is a measured-
 // tradeoff choice, never an assumed deployment size (docs/specs/wal.md §9).
 type Options struct {
-	// SegmentSize is the fixed, preallocated segment size.
+	// SegmentSize is the fixed, preallocated segment size in bytes.
+	// 0 defaults to DefaultSegmentSize (64 MiB) in Open (and uses the default
+	// bounded scan window in Inspect); non-zero values must be at least
+	// MinSegmentSize (256 bytes).
 	SegmentSize int64
 	// Pipe selects the flusher-pipelined sync mode; the zero value is the
 	// group-commit wave. Measured under the node's pipelined drive
@@ -97,7 +102,8 @@ type Options struct {
 	// recycle pool serves both settings identically — the default
 	// trades that one segment only in growth phases.
 	Prewarm bool
-	// PoolDepth bounds the recycle pool (0 = default 4). Measured
+	// PoolDepth bounds the recycle pool (0 = default 4; < 0 disables pooling).
+	// Measured
 	// (BenchmarkReclaimPoolDepth, bursty floor jumps freeing ~17
 	// segments): hit rate ~ min(depth/burst, 1) — 0.06/0.23/0.91 at
 	// depths 1/4/16 — with append ns/op improving ~27% at full
@@ -137,11 +143,11 @@ type Options struct {
 	// corpus read rate well under the device's spare bandwidth.
 	ScrubEvery time.Duration
 	// EncryptionKey enables store-level C2SP XAES-256-GCM encryption-at-rest
-	// over all record payloads (docs/specs/wal.md REQ-wal-encryption). Nil
-	// leaves the store unencrypted with zero overhead; non-nil copies the
-	// 32-byte key at Open and verifies key commitment against existing
-	// segments, returning ErrInvalidKey on key or mode mismatch.
-	EncryptionKey *[32]byte
+	// over all record payloads. An empty slice leaves the store unencrypted
+	// with zero overhead; a 32-byte slice copies the key at Open and verifies
+	// key commitment against existing segments; any other non-empty length or
+	// key/mode mismatch returns ErrInvalidKey.
+	EncryptionKey []byte
 }
 
 type segments struct {
@@ -153,6 +159,8 @@ type segments struct {
 	prewarm       bool
 	unsafeNoFsync bool
 	cipher        *xaesCipher
+	epoch         time.Time
+	closed        atomic.Bool
 
 	fs             FS
 	warmBufs       sync.Pool
@@ -494,17 +502,91 @@ type writeTouch struct {
 	seal      bool
 }
 
-// streamState is the store-level per-stream reclamation state.
-type streamState struct {
+// coreStreamState is one point-in-time snapshot of a stream's reclamation
+// pins and live entry bounds.
+type coreStreamState struct {
 	floor    uint64 // live floor (0 = none)
-	lastIdx  uint64 // current live last index (0 = none): shrinking rewinds supersede entries > lastIdx in older segments
+	lastIdx  uint64 // current live last index (0 = none): shrinking rewinds in later segments supersede entries > lastIdx
+	lastSeg  int    // seq of the segment that set lastIdx
 	cellSeg  int    // seq of the segment holding the AUTHORITATIVE cell record (0 = none) — pins its segment
-	cellRev  uint64 // that record's revision: the pin advances only for records at or above it, so a stale refresh re-emission in a later segment can never steal the pin and unpin the acked newest cell
+	cellRev  uint64 // that record's revision: the pin advances only for records at or above it
 	floorSeg int    // seq of the segment holding the latest floor record (0 = none)
 	instSeg  int    // seq of the segment holding the AUTHORITATIVE install record (0 = none) — pins its metadata
-	instIdx  uint64 // that record's install index: the pin advances only for records at or above it, so a stale re-emission in a later segment can never steal the pin and unpin the acked installation
+	instIdx  uint64 // that record's install index: the pin advances only for records at or above it
 	tombSeg  int    // seq of the newest tombstone record (0 = none/spent)
 	sealSeg  int    // seq of the segment holding the latest seal record (0 = unsealed)
+}
+
+type pendingStreamState struct {
+	wseq  uint64
+	state coreStreamState
+}
+
+// streamState is the store-level per-stream reclamation state, maintaining
+// the latest in-memory state (cur) alongside any pre-transition states whose
+// superseding records sit above syncedMirror (inline prev/prevSeq for the
+// common single-transition case, plus pend when multiple blocking-footprint
+// transitions accumulate ahead of a flush), so Scrub never judges a sealed
+// segment dead before its superseding record is flush-covered and never keeps
+// a stale pre-state pinned after its superseding wseq flushes.
+type streamState struct {
+	cur     coreStreamState
+	prev    coreStreamState
+	prevSeq uint64
+	pend    []pendingStreamState
+}
+
+func sameBlockingState(a, b coreStreamState) bool {
+	return a.floor == b.floor &&
+		a.lastIdx == b.lastIdx &&
+		a.lastSeg == b.lastSeg &&
+		a.cellSeg == b.cellSeg &&
+		a.floorSeg == b.floorSeg &&
+		a.instSeg == b.instSeg &&
+		a.tombSeg == b.tombSeg &&
+		a.sealSeg == b.sealSeg
+}
+
+func (st *streamState) pruneFlushed(synced uint64) {
+	if st.prevSeq == 0 || st.prevSeq > synced {
+		return
+	}
+	n := 0
+	for n < len(st.pend) && st.pend[n].wseq <= synced {
+		n++
+	}
+	if n < len(st.pend) {
+		st.prev = st.pend[n].state
+		st.prevSeq = st.pend[n].wseq
+		rem := copy(st.pend, st.pend[n+1:])
+		clear(st.pend[rem:])
+		st.pend = st.pend[:rem]
+		return
+	}
+	clear(st.pend)
+	st.pend = st.pend[:0]
+	st.prev = coreStreamState{}
+	st.prevSeq = 0
+}
+
+func (st *streamState) recordPreTransition(before coreStreamState, wseq, synced uint64) {
+	st.pruneFlushed(synced)
+	if sameBlockingState(before, st.cur) {
+		return
+	}
+	if st.prevSeq == 0 {
+		st.prev = before
+		st.prevSeq = wseq
+		return
+	}
+	st.pend = append(st.pend, pendingStreamState{wseq: wseq, state: before})
+}
+
+func (st *streamState) hasUnflushed(synced uint64) bool {
+	if st.prevSeq > synced {
+		return true
+	}
+	return len(st.pend) > 0 && st.pend[len(st.pend)-1].wseq > synced
 }
 
 func (s *segments) stream(g uint64) *streamState {
@@ -670,7 +752,7 @@ func verifyHeaderCipher(hdr []byte, ciph *xaesCipher, path string) error {
 // replay callbacks detach anything they retain (the tail cache fill
 // copies its payloads) — so scan memory rides at one chunk plus one
 // partial frame, with retained bytes charged to the cache budget.
-func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, eof bool, onAppend func(appendRec, int64, uint64, uint64) error, onFloor func(floorRec) error, onTombstone, onSeal func(uint64) error, onInstall func(installRec) error) (int, uint64, uint64, bool, error) {
+func scanFinal(ctx context.Context, f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, eof bool, onAppend func(appendRec, int64, uint64, uint64) error, onFloor func(floorRec) error, onTombstone, onSeal func(uint64) error, onInstall func(installRec) error) (int, uint64, uint64, bool, error) {
 	var (
 		buf    = initial
 		base   int64 // record-area offset of buf[0]
@@ -678,11 +760,16 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 		chunk  = int(replayChunk)
 	)
 	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, 0, false, err
+			}
+		}
 		off := base
 		adj := func(r appendRec, o int64, sd, rseq uint64) error { return onAppend(r, off+o, sd, rseq) }
 		valid, sd, nextSeq, err := scan(buf, segEpoch, recSeq, seed, ciph, adj, onFloor, onTombstone, onSeal, onInstall)
 		if err != nil {
-			return 0, 0, 0, false, err
+			return 0, 0, 0, false, wrapRefutation(err)
 		}
 		seed = sd
 		recSeq = nextSeq
@@ -726,6 +813,11 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 					stepBuf = make([]byte, int(min(plen-read, int64(chunk))))
 				}
 				for read < plen {
+					if ctx != nil {
+						if err := ctx.Err(); err != nil {
+							return 0, 0, 0, false, err
+						}
+					}
 					step := int(min(plen-read, int64(len(stepBuf))))
 					got, rerr := readAtFull(f, stepBuf[:step], bodyOff+read)
 					if rerr != nil {
@@ -757,7 +849,7 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 				adjBig := func(r appendRec, o int64, sd, rseq uint64) error { return onAppend(r, offBig+o, sd, rseq) }
 				vBig, sdBig, nextSeqBig, serr := scan(bigFrame, segEpoch, recSeq, seed, ciph, adjBig, onFloor, onTombstone, onSeal, onInstall)
 				if serr != nil {
-					return 0, 0, 0, false, serr
+					return 0, 0, 0, false, wrapRefutation(serr)
 				}
 				if vBig != len(bigFrame) {
 					return int(base), seed, recSeq, true, nil
@@ -804,7 +896,7 @@ func scanFinal(f File, segEpoch, seed uint64, ciph *xaesCipher, initial []byte, 
 // frame's cost. fh is the frame-header slack the area read already
 // fetched (possibly short); the payload is hashed in bounded chunks
 // only when a nonzero frame actually sits at the stamp.
-func stampRegressed(f File, sealPt int64, chain uint64, fh []byte, bufScratch *[]byte) (bool, error) {
+func stampRegressed(ctx context.Context, f File, sealPt int64, chain uint64, fh []byte, bufScratch *[]byte) (bool, error) {
 	if len(fh) < recHdrLen {
 		var hdrBuf [recHdrLen]byte
 		n0 := copy(hdrBuf[:], fh)
@@ -845,6 +937,11 @@ func stampRegressed(f File, sealPt int64, chain uint64, fh []byte, bufScratch *[
 	h := xxh3.NewSeed(chain)
 	var read int64
 	for read < plen {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
 		step := int(min(plen-read, int64(len(chunk))))
 		got, err := readAtFull(f, chunk[:step], sealPt+recHdrLen+read)
 		if err != nil {
@@ -891,7 +988,7 @@ func scan(data []byte, segEpoch, recSeq, seed uint64, ciph *xaesCipher, onAppend
 		if ciph != nil {
 			plain, aerr := ciph.openRecordWithScratch(&xsc, payload[:0], payload, segEpoch, recSeq)
 			if aerr != nil {
-				return off, seed, recSeq, fmt.Errorf("wal: record authentication failed in segment %d at record %d: %w", segEpoch, recSeq, aerr)
+				return off, seed, recSeq, refutedf("wal: record authentication failed in segment %d at record %d: %v", segEpoch, recSeq, aerr)
 			}
 			payload = plain
 		}
@@ -903,7 +1000,7 @@ func scan(data []byte, segEpoch, recSeq, seed uint64, ciph *xaesCipher, onAppend
 		var err error
 		entsScratch, err = parsePayloadInto(payload, entsScratch, apCb, onFloor, onTombstone, onSeal, onInstall)
 		if err != nil {
-			return off, seed, recSeq, err
+			return off, seed, recSeq, wrapRefutation(err)
 		}
 		seed = d
 		recSeq++
@@ -955,32 +1052,67 @@ type refutationError struct{ msg string }
 
 func (e *refutationError) Error() string { return e.msg }
 
+func (e *refutationError) Unwrap() error { return ErrCorrupt }
+
 func refutedf(format string, args ...any) error {
 	return &refutationError{msg: fmt.Sprintf(format, args...)}
 }
 
+func wrapRefutation(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ref *refutationError
+	if errors.As(err, &ref) {
+		return err
+	}
+	return &refutationError{msg: err.Error()}
+}
+
 // walkSealed is the sealed-segment judgment shared by open's replay
-// and the background scrub (REQ-wal-scrub demands the scrub judge
-// EXACTLY as open does): header validity, the digest chain rooted at
+// and the background scrub: header validity, the digest chain rooted at
 // the seq, and the both-direction exact-stop verdict at the seal
 // stamp. Verified records stream to the callbacks; the returned
 // count is the verified record-area length. Judgment failures are
-// *refutationError; anything else is a read failure. The callbacks
-// MUST NOT return errors: a callback error would be classified as a
-// refutation (scan folds callback and parse failures into one
-// stream), and a refutation is latch-grade evidence — both callers
-// pass infallible collectors.
-func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufScratch *[]byte,
+// *refutationError; anything else is a read failure or context error.
+func walkSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufScratch *[]byte,
 	onAppend func(appendRec, int64, uint64, uint64) error,
 	onFloor func(floorRec) error,
 	onTombstone, onSeal func(uint64) error,
 	onInstall func(installRec) error) (int, error) {
+	return walkSegmentPrefix(ctx, fs, p, seq, maxSize, 0, true, ciph, bufScratch,
+		onAppend, onFloor, onTombstone, onSeal, onInstall)
+}
+
+// walkActivePrefix verifies the active segment's snapshotted written prefix
+// [0, activeEnd): header validity, encryption identity, exact chain coverage
+// through activeEnd, and per-record AEAD/payload validity, without probing or
+// constraining concurrent appends written at or past activeEnd.
+func walkActivePrefix(ctx context.Context, fs FS, p string, seq int, activeEnd, maxSize int64, ciph *xaesCipher, bufScratch *[]byte) (int, error) {
+	return walkSegmentPrefix(ctx, fs, p, seq, maxSize, activeEnd, false, ciph, bufScratch,
+		nil, nil, nil, nil, nil)
+}
+
+func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, exactStop int64, sealed bool, ciph *xaesCipher, bufScratch *[]byte,
+	onAppend func(appendRec, int64, uint64, uint64) error,
+	onFloor func(floorRec) error,
+	onTombstone, onSeal func(uint64) error,
+	onInstall func(installRec) error) (int, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	sf, err := fs.OpenRead(p)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = sf.Close() }()
-	specCap := int(min(maxSize, replayChunk))
+	specBound := maxSize
+	if !sealed && exactStop < specBound {
+		specBound = exactStop
+	}
+	specCap := int(min(max(specBound, headerLen), replayChunk))
 	var spec []byte
 	if bufScratch != nil {
 		if cap(*bufScratch) < specCap {
@@ -998,41 +1130,45 @@ func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufSc
 	spec = spec[:sn]
 	magicOK := sn >= headerLen && binary.LittleEndian.Uint64(spec) == segMagic
 	if magicOK {
-		// A newer format's segment refuses at ANY position
-		// (REQ-wal-newer-version-refusal); version 0 is torn-header
-		// residue in every generation and falls to the header
-		// judgment.
 		if v := binary.LittleEndian.Uint16(spec[8:]); v != formatVer && v != 0 {
 			return 0, refutedf("wal: segment %q carries unknown format version %d", p, v)
 		}
 	}
+	role := "active"
+	if sealed {
+		role = "sealed"
+	}
 	if !headerSurvives(spec[:min(sn, headerLen)], seq) {
-		return 0, refutedf("wal: bad header in sealed segment %q", p)
+		return 0, refutedf("wal: bad header in %s segment %q", role, p)
 	}
 	if verr := verifyHeaderCipher(spec[:headerLen], ciph, p); verr != nil {
 		return 0, verr
 	}
-	sealRaw := binary.LittleEndian.Uint64(spec[sealOff:])
-	// A sealed (non-final) segment must stop EXACTLY at its seal
-	// stamp (REQ-wal-corruption-refusal); bytes past the stamp are
-	// dead and never read beyond the probe's one frame of slack.
-	if sealRaw == 0 {
-		return 0, refutedf("wal: sealed segment %q carries no seal point", p)
+	var sealPt, need int64
+	if sealed {
+		sealRaw := binary.LittleEndian.Uint64(spec[sealOff:])
+		if sealRaw == 0 {
+			return 0, refutedf("wal: sealed segment %q carries no seal point", p)
+		}
+		if sealRaw < headerLen || sealRaw > uint64(math.MaxInt64-recHdrLen) {
+			return 0, refutedf("wal: corrupt seal point %d in sealed segment %q", sealRaw, p)
+		}
+		sealPt = int64(sealRaw)
+		need = sealPt + recHdrLen
+	} else {
+		if exactStop < headerLen {
+			return 0, refutedf("wal: corrupt active end %d in segment %q", exactStop, p)
+		}
+		sealPt = exactStop
+		need = exactStop
 	}
-	if sealRaw < headerLen || sealRaw > uint64(math.MaxInt64-recHdrLen) {
-		return 0, refutedf("wal: corrupt seal point %d in sealed segment %q", sealRaw, p)
-	}
-	sealPt := int64(sealRaw)
-	need := sealPt + recHdrLen
 	var fhBuf [recHdrLen]byte
 	var fh []byte
 	var valid int
 	var chain uint64
 
 	if specEOF || int64(sn) >= need {
-		// Single-shot fast path: the initial speculative read covered the
-		// entire stamped area (plus probe slack, or hit EOF).
-		if int64(sn) > sealPt {
+		if sealed && int64(sn) > sealPt {
 			fh = fhBuf[:copy(fhBuf[:], spec[sealPt:min(int64(sn), need)])]
 		}
 		scanEnd := max(min(int64(sn), sealPt), headerLen)
@@ -1047,15 +1183,15 @@ func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufSc
 			}
 		}
 		if serr != nil {
-			return 0, &refutationError{msg: serr.Error()}
+			return 0, wrapRefutation(serr)
 		}
 		if int64(headerLen)+int64(valid) != sealPt {
-			return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+valid, sealPt)
+			if sealed {
+				return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+valid, sealPt)
+			}
+			return 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+valid, sealPt)
 		}
 	} else {
-		// Streaming demand-read path: slide a bounded replayChunk window
-		// across [headerLen, sealPt) so large segments (64-512 MiB) never
-		// materialize whole-segment buffers in RAM.
 		targetValid := sealPt - headerLen
 		fileOff := int64(sn)
 		rem0 := copy(spec, spec[headerLen:min(int64(sn), need)])
@@ -1065,6 +1201,14 @@ func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufSc
 		chain = uint64(seq)
 		eof := false
 		for base < targetValid {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					if bufScratch != nil && cap(work) > maxRetainedScanBuf {
+						*bufScratch = nil
+					}
+					return 0, err
+				}
+			}
 			availRec := int(min(int64(len(work)), targetValid-base))
 			offBase := base
 			var adj func(appendRec, int64, uint64, uint64) error
@@ -1079,7 +1223,7 @@ func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufSc
 				if bufScratch != nil && cap(work) > maxRetainedScanBuf {
 					*bufScratch = nil
 				}
-				return 0, &refutationError{msg: serr.Error()}
+				return 0, wrapRefutation(serr)
 			}
 			chain = sd
 			recSeq = nextSeq
@@ -1096,20 +1240,23 @@ func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufSc
 					if bufScratch != nil && cap(work) > maxRetainedScanBuf {
 						*bufScratch = nil
 					}
-					return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+base, sealPt)
+					if sealed {
+						return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+base, sealPt)
+					}
+					return 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+base, sealPt)
 				}
 			}
 			if eof {
 				if bufScratch != nil && cap(work) > maxRetainedScanBuf {
 					*bufScratch = nil
 				}
-				return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+base, sealPt)
+				if sealed {
+					return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+base, sealPt)
+				}
+				return 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+base, sealPt)
 			}
 			want := int(min(need-fileOff, int64(replayChunk)))
 			start := len(work)
-			// Fill remaining replayChunk window capacity when at least half a
-			// chunk is free (e.g. a small unconsumed record tail at work[:start])
-			// rather than doubling a 4 MiB buffer to 8 MiB on every boundary.
 			if spare := cap(work) - start; spare >= int(replayChunk)/2 && spare < want {
 				want = spare
 			}
@@ -1134,7 +1281,7 @@ func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufSc
 				eof = true
 			}
 		}
-		if len(work) > 0 {
+		if sealed && len(work) > 0 {
 			fh = fhBuf[:copy(fhBuf[:], work[:min(len(work), recHdrLen)])]
 		}
 		if bufScratch != nil {
@@ -1146,19 +1293,21 @@ func walkSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, bufSc
 		}
 		valid = int(base)
 	}
-	regressed, rerr := stampRegressed(sf, sealPt, chain, fh, bufScratch)
-	if rerr != nil {
-		return 0, rerr
-	}
-	if regressed {
-		return 0, refutedf("wal: sealed segment %q carries verifying records past its seal point %d", p, sealPt)
+	if sealed {
+		regressed, rerr := stampRegressed(ctx, sf, sealPt, chain, fh, bufScratch)
+		if rerr != nil {
+			return 0, rerr
+		}
+		if regressed {
+			return 0, refutedf("wal: sealed segment %q carries verifying records past its seal point %d", p, sealPt)
+		}
 	}
 	return valid, nil
 }
 
-func scanSealed(fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, fill bool, admitLimit int64, bufScratch *[]byte) *segScan {
+func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, fill bool, admitLimit int64, bufScratch *[]byte) *segScan {
 	sc := &segScan{}
-	valid, err := walkSealed(fs, p, seq, maxSize, ciph, bufScratch,
+	valid, err := walkSealed(ctx, fs, p, seq, maxSize, ciph, bufScratch,
 		func(r appendRec, off int64, seed, recSeq uint64) error {
 			// Detach from the scan buffer: payloads survive only for
 			// batches admitted by the tail cache; oversized batches mark
@@ -1251,60 +1400,42 @@ func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMet
 			} else {
 				ix.noteAppend(r.stream, r.ents, loc, false)
 			}
-			last := r.ents[len(r.ents)-1].Index
-			meta.stream(r.stream).maxIdx = last
-			s.stream(r.stream).lastIdx = last
 		}
 		if r.hasCell {
 			cur, had := cellsRS[r.stream]
 			if !had || r.rev > cur.rev {
 				cellsRS[r.stream] = replayCell{cell: r.cell, rev: r.rev}
 			}
-			meta.stream(r.stream).cell = true
-			// The pin follows the fold's winner, never file order (the
-			// same gate the live path applies).
-			if !had || r.rev >= cur.rev {
-				st := s.stream(r.stream)
-				st.cellRev = r.rev
-				st.cellSeg = seq
-			}
+		}
+		var touch writeTouch
+		touch.stream = r.stream
+		if len(r.ents) > 0 {
+			touch.lastIdx = r.ents[len(r.ents)-1].Index
+		}
+		if r.hasCell {
+			touch.hasCell = true
+			touch.cellRev = r.rev
+		}
+		if touch.lastIdx > 0 || touch.hasCell {
+			applyCoreTouch(meta, &s.stream(r.stream).cur, touch)
 		}
 	case 'f':
 		c := op.flr
 		ix.noteFloor(c.stream, c.index, c.epoch, c.meta)
-		st := s.stream(c.stream)
-		if c.index > st.lastIdx {
-			st.lastIdx = c.index
-		}
-		meta.stream(c.stream).floor = true
-		if c.index >= st.floor { // the pin gate, on the record's OWN index
-			st.floor = c.index
-			st.floorSeg = seq
-		}
+		applyCoreTouch(meta, &s.stream(c.stream).cur, writeTouch{stream: c.stream, floorIdx: c.index})
 	case 't': // tombstone: prior records are dead
 		ix.removeStream(op.stream)
 		delete(cellsRS, op.stream)
-		*s.stream(op.stream) = streamState{tombSeg: seq}
-		meta.noteTombstone(op.stream)
+		st := s.stream(op.stream)
+		*st = streamState{}
+		applyCoreTouch(meta, &st.cur, writeTouch{stream: op.stream, tombstone: true})
 	case 's': // seal: the stream refuses appends (REQ-wal-seal)
 		ix.noteSeal(op.stream)
-		s.stream(op.stream).sealSeg = seq
-		meta.stream(op.stream).seal = true
+		applyCoreTouch(meta, &s.stream(op.stream).cur, writeTouch{stream: op.stream, seal: true})
 	case 'i': // install: floor past last with metadata (REQ-wal-install)
 		r := op.inst
 		ix.noteInstall(r.stream, r.index, r.epoch, r.meta)
-		st := s.stream(r.stream)
-		if r.index > st.floor {
-			st.floor = r.index
-		}
-		if r.index > st.lastIdx {
-			st.lastIdx = r.index
-		}
-		meta.stream(r.stream).install = true
-		if r.index >= st.instIdx { // the pin gate, as in the write fold
-			st.instIdx = r.index
-			st.instSeg = seq
-		}
+		applyCoreTouch(meta, &s.stream(r.stream).cur, writeTouch{stream: r.stream, instIdx: r.index})
 	}
 }
 
@@ -1321,21 +1452,35 @@ func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMet
 // (created-or-renamed dirent durable, header write volatile) and is
 // discarded — nothing in it was ever acked, since acks require a flush
 // that would have made the header durable first.
-func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, ix *index, err error) {
-	// SegmentSize has no zero-value default deliberately (a silent
-	// default would be an assumed deployment number; every size is a
-	// measured-tradeoff choice, docs/specs/wal.md §9) — so it must
-	// refuse loudly here rather than surface as a raw preallocation
-	// errno downstream.
-	var keyVal [xaesKeySize]byte
-	hasKey := o.EncryptionKey != nil
+func parseEncryptionKey(key []byte) (hasKey bool, keyVal [xaesKeySize]byte, err error) {
+	if len(key) == 0 {
+		return false, keyVal, nil
+	}
+	if len(key) != xaesKeySize {
+		return false, keyVal, fmt.Errorf("%w: key length %d, want 0 or %d", ErrInvalidKey, len(key), xaesKeySize)
+	}
+	copy(keyVal[:], key)
+	return true, keyVal, nil
+}
+
+func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, ix *index, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	if dir == "" {
+		return nil, nil, nil, &os.PathError{Op: "open", Path: "", Err: os.ErrNotExist}
+	}
+	hasKey, keyVal, kerr := parseEncryptionKey(o.EncryptionKey)
+	if kerr != nil {
+		return nil, nil, nil, kerr
+	}
 	if hasKey {
-		keyVal = *o.EncryptionKey
 		defer clear(keyVal[:])
 	}
-	minSegSize := int64(headerLen + controlWireLen(hasKey))
-	if o.SegmentSize < minSegSize {
-		return nil, nil, nil, fmt.Errorf("wal: Options.SegmentSize (%d) must be at least %d bytes (header + control record); it has no default", o.SegmentSize, minSegSize)
+	if o.SegmentSize == 0 {
+		o.SegmentSize = DefaultSegmentSize
+	} else if o.SegmentSize < MinSegmentSize {
+		return nil, nil, nil, fmt.Errorf("wal: Options.SegmentSize (%d) must be 0 (default %d) or at least %d bytes", o.SegmentSize, DefaultSegmentSize, MinSegmentSize)
 	}
 	o.FS = applyNoFullFsync(o.FS, o.NoFullFsync)
 	if err := o.FS.MkdirAll(dir); err != nil {
@@ -1358,8 +1503,11 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 	if err := dirf.TryLock(); err != nil {
 		return nil, nil, nil, err
 	}
-	if o.PoolDepth == 0 {
+	switch {
+	case o.PoolDepth == 0:
 		o.PoolDepth = defaultPoolDepth
+	case o.PoolDepth < 0:
+		o.PoolDepth = 0
 	}
 	cacheBytes := o.CacheBytes
 	switch {
@@ -1379,6 +1527,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 		poolDepth:     o.PoolDepth,
 		prewarm:       o.Prewarm,
 		unsafeNoFsync: o.UnsafeNoFsync,
+		epoch:         time.Now().Add(-time.Nanosecond),
 		streams:       map[uint64]*streamState{},
 	}
 	defer func() {
@@ -1393,30 +1542,10 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 	}
 	s.sy.cond = sync.NewCond(&s.sy.mu)
 	s.sy.work = sync.NewCond(&s.sy.mu)
-	// The chain ABOVE dir: segment fdatasyncs cover file data and dirf's
-	// syncs cover names inside dir — but dir's own name, and every
-	// ancestor the MkdirAll above may have created, are dirents of their
-	// parents, durable only via those parents' fsyncs (the same model
-	// clause the in-dir queue obeys). Without them, a power loss after
-	// acked appends loses the entire store on a filesystem without ext4's
-	// global-journal fsync side effect. MkdirAll can mint arbitrarily many
-	// levels, so walk every ancestor up to the root — once, at open,
-	// through syncDir so the flushes are counted and elided like every
-	// other. The two refusal kinds differ: a level that will not OPEN is
-	// permission-shaped and pre-existing (a traversable-but-unreadable
-	// base path such as a root-owned 0711 /opt — a directory this process
-	// just created is owned by it and openable), so above the first level
-	// the walk stops there best-effort; MkdirAll creates parent before
-	// child, so the levels it minted are a contiguous suffix nearest dir
-	// and the stop never skips one. A level that OPENED but will not SYNC
-	// is EIO-class — a real durability loss on a chain we may have just
-	// created — and refuses the open at any level, as every other dir-sync
-	// failure in this store does. The first level (dir's own dirent) is
-	// load-bearing and strict for open too. Recorded residue: a
-	// pre-existing writable-but-unreadable parent (0733-class) of a
-	// created level holds our dirent yet is where the walk legitimately
-	// stops — its durability is the deployment's contract.
 	for p, level := filepath.Dir(dir), 0; ; p, level = filepath.Dir(p), level+1 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		pf, perr := o.FS.OpenDir(p)
 		if perr != nil {
 			if level == 0 {
@@ -1444,7 +1573,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 		}
 	}
 
-	cellsRS, adopted, cipherEstablished, _, err := s.replay(ix, cacheBytes, hasKey, keyVal, false)
+	cellsRS, adopted, cipherEstablished, _, err := s.replay(ctx, ix, cacheBytes, hasKey, keyVal, false)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1465,7 +1594,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 	// Nothing adopted (empty directory, or the final segment fell to
 	// the residue judgment): provision a fresh active segment.
 	if !adopted {
-		if err := s.rotateLocked(); err != nil {
+		if err := s.rotateWithContextLocked(ctx); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -1492,17 +1621,23 @@ func probeDir(fsys FS, dir string) error {
 
 // inspect runs the pure read-only replay fold over dir without creating
 // directories, acquiring exclusive locks, opening files writable, removing
-// residue or spare files, or issuing device flushes (REQ-wal-inspect).
-func inspect(dir string, o Options) (Summary, error) {
-	var keyVal [xaesKeySize]byte
-	hasKey := o.EncryptionKey != nil
+// residue or spare files, or issuing device flushes.
+func inspect(ctx context.Context, dir string, o Options) (Summary, error) {
+	if err := ctx.Err(); err != nil {
+		return Summary{}, err
+	}
+	if dir == "" {
+		return Summary{}, &os.PathError{Op: "open", Path: "", Err: os.ErrNotExist}
+	}
+	hasKey, keyVal, kerr := parseEncryptionKey(o.EncryptionKey)
+	if kerr != nil {
+		return Summary{}, kerr
+	}
 	if hasKey {
-		keyVal = *o.EncryptionKey
 		defer clear(keyVal[:])
 	}
-	minSegSize := int64(headerLen + controlWireLen(hasKey))
-	if o.SegmentSize != 0 && o.SegmentSize < minSegSize {
-		return Summary{}, fmt.Errorf("wal: Options.SegmentSize (%d) must be 0 or at least %d bytes (header + control record)", o.SegmentSize, minSegSize)
+	if o.SegmentSize != 0 && o.SegmentSize < MinSegmentSize {
+		return Summary{}, fmt.Errorf("wal: Options.SegmentSize (%d) must be 0 or at least %d bytes", o.SegmentSize, MinSegmentSize)
 	}
 	fsys := o.FS
 	if fsys == nil {
@@ -1517,6 +1652,7 @@ func inspect(dir string, o Options) (Summary, error) {
 		fs:      fsys,
 		dir:     dir,
 		maxSize: scanMaxSize,
+		epoch:   time.Now().Add(-time.Nanosecond),
 		streams: map[uint64]*streamState{},
 	}
 	if err := probeDir(s.fs, dir); err != nil {
@@ -1527,7 +1663,7 @@ func inspect(dir string, o Options) (Summary, error) {
 			s.cipher.zero()
 		}
 	}()
-	cellsRS, _, _, tornTail, err := s.replay(ix, 0, hasKey, keyVal, true)
+	cellsRS, _, _, tornTail, err := s.replay(ctx, ix, 0, hasKey, keyVal, true)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -1576,8 +1712,11 @@ func inspect(dir string, o Options) (Summary, error) {
 // When readOnly is true (Inspect), replay performs only Glob and OpenRead
 // operations — never removing residue files, opening segment write handles,
 // writing adoption marks, sealing segments, or syncing directory handles.
-func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaesKeySize]byte, readOnly bool) (cellsRS map[uint64]replayCell, adopted, cipherEstablished, tornTail bool, err error) {
+func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasKey bool, keyVal [xaesKeySize]byte, readOnly bool) (cellsRS map[uint64]replayCell, adopted, cipherEstablished, tornTail bool, err error) {
 	defer clear(keyVal[:])
+	if err := ctx.Err(); err != nil {
+		return nil, false, false, false, err
+	}
 	pool, err := s.fs.Glob(filepath.Join(s.dir, "*.pool"))
 	if err != nil {
 		return nil, false, false, false, err
@@ -1593,7 +1732,7 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 	for _, pp := range pool {
 		pseq, perr := parseCanonicalSeqFile(pp, ".pool")
 		if perr != nil || pseq <= prevPoolSeq {
-			return nil, false, false, false, fmt.Errorf("wal: bad pool name %q", pp)
+			return nil, false, false, false, refutedf("wal: bad pool name %q", pp)
 		}
 		prevPoolSeq = pseq
 		if pseq > s.seq {
@@ -1614,7 +1753,7 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 	for i, p := range paths {
 		seq, serr := parseCanonicalSeqFile(p, ".seg")
 		if serr != nil || (i > 0 && seq <= seqs[i-1]) {
-			return nil, false, false, false, fmt.Errorf("wal: bad segment name %q", p)
+			return nil, false, false, false, refutedf("wal: bad segment name %q", p)
 		}
 		seqs[i] = seq
 		if seq > s.seq {
@@ -1720,15 +1859,21 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 				select {
 				case <-cancel:
 					return
+				case <-ctx.Done():
+					return
 				default:
 				}
 				select {
 				case window <- struct{}{}:
 				case <-cancel:
 					return
+				case <-ctx.Done():
+					return
 				}
 				select {
 				case <-cancel:
+					return
+				case <-ctx.Done():
 					return
 				default:
 				}
@@ -1738,12 +1883,12 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 					defer close(done[i])
 					defer func() {
 						if r := recover(); r != nil {
-							scans[i] = &segScan{err: fmt.Errorf("wal: segment %q replay panic: %v", paths[i], r)}
+							scans[i] = &segScan{err: refutedf("wal: segment %q replay panic: %v", paths[i], r)}
 						}
 					}()
 					bp := scanBufPool.Get().(*[]byte)
 					fillSeg := cacheBytes > 0 && i >= fillFrom
-					scans[i] = scanSealed(s.fs, paths[i], seqs[i], s.maxSize, s.cipher, fillSeg, admitLimit, bp)
+					scans[i] = scanSealed(ctx, s.fs, paths[i], seqs[i], s.maxSize, s.cipher, fillSeg, admitLimit, bp)
 					if cap(*bp) <= maxRetainedScanBuf {
 						*bp = (*bp)[:0]
 						scanBufPool.Put(bp)
@@ -1752,7 +1897,11 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 			}
 		}()
 		for i := 0; i < nSealed; i++ {
-			<-done[i]
+			select {
+			case <-done[i]:
+			case <-ctx.Done():
+				return nil, false, false, false, ctx.Err()
+			}
 			sc := scans[i]
 			if sc.err != nil {
 				return nil, false, false, false, sc.err
@@ -1774,6 +1923,9 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 	// directory (residue discard) and its adoption takes the write
 	// handle (unless readOnly is true).
 	if n := len(paths); n > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, false, false, false, err
+		}
 		i, p, seq := n-1, paths[n-1], seqs[n-1]
 		fillCache := cacheBytes > 0 && i >= fillFrom
 		sf, err := s.fs.OpenRead(p)
@@ -1804,7 +1956,7 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 			// (docs/specs/wal.md §5.2).
 			if v := binary.LittleEndian.Uint16(spec[8:]); v != formatVer && v != 0 {
 				_ = sf.Close()
-				return nil, false, false, false, fmt.Errorf("wal: segment %q carries unknown format version %d", p, v)
+				return nil, false, false, false, refutedf("wal: segment %q carries unknown format version %d", p, v)
 			}
 		}
 		if !headerSurvives(spec[:min(sn, headerLen)], seq) {
@@ -1841,7 +1993,7 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 			}
 			var chain, recCount uint64
 			var valid int
-			valid, chain, recCount, tornTail, err = scanFinal(sf, uint64(seq), uint64(seq), s.cipher, spec[headerLen:], specEOF,
+			valid, chain, recCount, tornTail, err = scanFinal(ctx, sf, uint64(seq), uint64(seq), s.cipher, spec[headerLen:], specEOF,
 				func(r appendRec, off int64, seed, recSeq uint64) error {
 					return mkFold(segOp{kind: 'a', app: r, off: off, seed: seed, recSeq: recSeq})
 				},
@@ -1961,6 +2113,28 @@ func (s *segments) replay(ix *index, cacheBytes int64, hasKey bool, keyVal [xaes
 		}
 		return nil, false, false, false, err
 	}
+	// Trim any pre-existing .pool files exceeding the configured PoolDepth
+	// after establishing the seq watermark and validating the log.
+	if !readOnly && len(s.pool) > s.poolDepth {
+		excess := len(s.pool) - s.poolDepth
+		for _, pp := range s.pool[:excess] {
+			if rerr := s.fs.Remove(pp); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				if s.f != nil {
+					_ = s.f.Close()
+					s.setActiveFileLocked(nil)
+				}
+				return nil, false, false, false, rerr
+			}
+		}
+		s.pool = append([]string(nil), s.pool[excess:]...)
+		if derr := s.syncDir(s.dirf); derr != nil {
+			if s.f != nil {
+				_ = s.f.Close()
+				s.setActiveFileLocked(nil)
+			}
+			return nil, false, false, false, derr
+		}
+	}
 	return cellsRS, adopted, cipherEstablished, tornTail, nil
 }
 
@@ -1987,7 +2161,7 @@ func (s *segments) spareLoop() {
 		f, err := s.fs.Create(path)
 		if err == nil {
 			if err = f.Fallocate(s.maxSize); err == nil {
-				err = s.warmZeroFill(f)
+				err = s.warmZeroFill(nil, f, true)
 			}
 			if err != nil {
 				_ = f.Close()
@@ -2040,6 +2214,10 @@ func (s *segments) takeSpare(dst string) File {
 // sync makes it durable before anything in the file can be acked. Seals
 // never publish sync coverage; failures poison.
 func (s *segments) rotateLocked() error {
+	return s.rotateWithContextLocked(nil)
+}
+
+func (s *segments) rotateWithContextLocked(ctx context.Context) error {
 	if s.f != nil {
 		// The seal stamp: the record-area end goes into the header, and
 		// the ONE seal flush then covers pending records and the stamp
@@ -2058,6 +2236,7 @@ func (s *segments) rotateLocked() error {
 			// leaders cannot appear — they capture under s.mu, held here.
 			s.flushRefs.Wait()
 			err = s.f.Close()
+			s.setActiveFileLocked(nil)
 		}
 		if err != nil {
 			s.poison(err)
@@ -2107,7 +2286,7 @@ func (s *segments) rotateLocked() error {
 			_ = f.Close()
 			return fail(fmt.Errorf("wal: fallocate: %w", err))
 		}
-		if err := s.warmZeroFill(f); err != nil {
+		if err := s.warmZeroFill(ctx, f, false); err != nil {
 			_ = f.Close()
 			return fail(fmt.Errorf("wal: warm: %w", err))
 		}
@@ -2152,12 +2331,20 @@ func (s *segments) setActiveFileLocked(f File) {
 // appends. The zeroed bytes are also the end-of-log sentinel (plen==0).
 // A method so its flush rides the same gating and counter as
 // syncFile/syncDir.
-func (s *segments) warmZeroFill(f File) error {
+func (s *segments) warmZeroFill(ctx context.Context, f File, abortOnSpClose bool) error {
 	size := s.maxSize
 	zp := s.warmBufs.Get().(*[]byte)
 	defer s.warmBufs.Put(zp)
 	z := *zp
 	for off := int64(0); off < size; off += int64(len(z)) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if abortOnSpClose && s.closed.Load() {
+			return ErrClosed
+		}
 		n := int64(len(z))
 		if off+n > size {
 			n = size - off
@@ -2165,6 +2352,14 @@ func (s *segments) warmZeroFill(f File) error {
 		if _, err := f.WriteAt(z[:n], off); err != nil {
 			return err
 		}
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if abortOnSpClose && s.closed.Load() {
+		return ErrClosed
 	}
 	return s.syncFile(f)
 }
@@ -2288,10 +2483,7 @@ func (s *segments) maxRecordWireLen() int64 {
 }
 
 func (s *segments) isClosed() bool {
-	s.mu.Lock()
-	closed := s.f == nil
-	s.mu.Unlock()
-	return closed
+	return s.closed.Load()
 }
 
 // smallWriteLimit is the framed wire-length threshold (64 KiB) up to which
@@ -2377,7 +2569,8 @@ func (s *segments) commitRecordLocked(d uint64, wireLen int64, t writeTouch) uin
 	s.size += wireLen
 	s.bytes.Add(wireLen)
 	s.liveBytes.Add(wireLen)
-	s.applyWriteTouchLocked(s.active, t)
+	nextSeq := s.writeSeq.Load() + 1
+	s.applyWriteTouchLocked(s.active, t, nextSeq)
 	return s.writeSeq.Add(1)
 }
 
@@ -2542,66 +2735,63 @@ func (s *segments) writeAppend(wireLen int, stream uint64, ents []Entry, cell *C
 	return seq, loc, nil
 }
 
-func (s *segments) applyWriteTouchLocked(m *segMeta, t writeTouch) {
+func applyCoreTouch(m *segMeta, cur *coreStreamState, t writeTouch) {
 	ss := m.stream(t.stream)
 	if t.lastIdx > 0 {
 		ss.maxIdx = t.lastIdx
-		s.stream(t.stream).lastIdx = t.lastIdx
+		cur.lastIdx = t.lastIdx
+		cur.lastSeg = m.seq
 	}
-	if t.hasCell || t.floorIdx > 0 || t.instIdx > 0 || t.tombstone || t.seal {
-		st := s.stream(t.stream)
-		if t.hasCell {
-			ss.cell = true
-			// Same pin gate as floors and installs: a stale refresh
-			// re-emission landing later in file order must not steal
-			// the pin from the newest cell record — reclamation would
-			// free the segment holding the acked newer cell and
-			// replay's max-revision fold would resolve to the stale
-			// one (REQ-wal-revision-order, REQ-wal-acked-durable).
-			if t.cellRev >= st.cellRev {
-				st.cellRev = t.cellRev
-				st.cellSeg = m.seq
-			}
-		}
-		if t.floorIdx > 0 {
-			if t.floorIdx > st.lastIdx {
-				st.lastIdx = t.floorIdx
-			}
-			ss.floor = true
-			// Same pin gate as installs: a stale floor re-emission in a
-			// later segment must not steal the pin from the newest
-			// floor record (the refresh can race a concurrent SetFloor).
-			if t.floorIdx >= st.floor {
-				st.floor = t.floorIdx
-				st.floorSeg = m.seq
-			}
-		}
-		if t.instIdx > 0 {
-			if t.instIdx > st.floor {
-				st.floor = t.instIdx
-			}
-			if t.instIdx > st.lastIdx {
-				st.lastIdx = t.instIdx
-			}
-			ss.install = true
-			// The pin gates exactly like the metadata fold: only a
-			// record at or above the authoritative install index may
-			// carry the pin — never a stale re-emission that happens
-			// to land later in file order.
-			if t.instIdx >= st.instIdx {
-				st.instIdx = t.instIdx
-				st.instSeg = m.seq
-			}
-		}
-		if t.tombstone {
-			*st = streamState{tombSeg: m.seq}
-			m.noteTombstone(t.stream)
-		}
-		if t.seal {
-			st.sealSeg = m.seq
-			ss.seal = true
+	if t.hasCell {
+		ss.cell = true
+		if t.cellRev >= cur.cellRev {
+			cur.cellRev = t.cellRev
+			cur.cellSeg = m.seq
 		}
 	}
+	if t.floorIdx > 0 {
+		if t.floorIdx > cur.lastIdx {
+			cur.lastIdx = t.floorIdx
+			cur.lastSeg = m.seq
+		}
+		ss.floor = true
+		if t.floorIdx >= cur.floor {
+			cur.floor = t.floorIdx
+			cur.floorSeg = m.seq
+		}
+	}
+	if t.instIdx > 0 {
+		if t.instIdx > cur.floor {
+			cur.floor = t.instIdx
+		}
+		if t.instIdx > cur.lastIdx {
+			cur.lastIdx = t.instIdx
+			cur.lastSeg = m.seq
+		}
+		ss.install = true
+		if t.instIdx >= cur.instIdx {
+			cur.instIdx = t.instIdx
+			cur.instSeg = m.seq
+		}
+	}
+	if t.tombstone {
+		*cur = coreStreamState{tombSeg: m.seq}
+		m.noteTombstone(t.stream)
+	}
+	if t.seal {
+		cur.sealSeg = m.seq
+		ss.seal = true
+	}
+}
+
+func (s *segments) applyWriteTouchLocked(m *segMeta, t writeTouch, wseq uint64) {
+	if t.lastIdx == 0 && !t.hasCell && t.floorIdx == 0 && t.instIdx == 0 && !t.tombstone && !t.seal {
+		return
+	}
+	st := s.stream(t.stream)
+	before := st.cur
+	applyCoreTouch(m, &st.cur, t)
+	st.recordPreTransition(before, wseq, s.syncedMirror.Load())
 }
 
 type batchRecord struct {
@@ -2624,7 +2814,7 @@ func (s *segments) writeBatch(rawSlab []byte, items []batchRecord) error {
 	if err := s.poisonErr(); err != nil {
 		return err
 	}
-	if s.f == nil {
+	if s.f == nil || s.closed.Load() {
 		return ErrClosed
 	}
 	encOver := int64(0)
@@ -2700,8 +2890,9 @@ func (s *segments) writeBatch(rawSlab []byte, items []batchRecord) error {
 		s.size += int64(len(buf))
 		s.bytes.Add(int64(len(buf)))
 		s.liveBytes.Add(int64(len(buf)))
+		baseSeq := s.writeSeq.Load()
 		for k := i; k < j; k++ {
-			s.applyWriteTouchLocked(s.active, items[k].t)
+			s.applyWriteTouchLocked(s.active, items[k].t, baseSeq+uint64(k-i+1))
 		}
 		s.writeSeq.Add(uint64(j - i))
 		i = j
@@ -2727,10 +2918,7 @@ func (s *segments) writeBatch(rawSlab []byte, items []batchRecord) error {
 // the flush it precedes — before lastBatch falls back to 1 and the
 // skip resumes.
 func (s *segments) waveFormation() {
-	if s.pipe {
-		// Pipe mode has its own batching window (the flusher's,
-		// windowedWait); eager pipe is DELIBERATELY window-free — an
-		// attribution knob — and must stay so.
+	if s.pipe || s.sy.poisoned.Load() || s.closed.Load() {
 		return
 	}
 	// synced first: with sole leadership nothing advances it under
@@ -2772,7 +2960,7 @@ func (s *segments) waveFormation() {
 	quiet := 0
 	for n := 0; n < capPolls; n++ {
 		runtime.Gosched()
-		if !time.Now().Before(deadline) {
+		if s.sy.poisoned.Load() || s.closed.Load() || !time.Now().Before(deadline) {
 			return
 		}
 		cur := s.writeSeq.Load()
@@ -2799,8 +2987,15 @@ func (s *segments) synced() uint64 {
 // every flush error is therefore a real device fault and poisons.
 // Returns false when the store is poisoned.
 func (s *segments) leadOneWave() bool {
+	if s.sy.poisoned.Load() {
+		return false
+	}
 	s.waveFormation()
 	s.mu.Lock()
+	if s.sy.poisoned.Load() {
+		s.mu.Unlock()
+		return false
+	}
 	f := s.f
 	target := s.writeSeq.Load()
 	s.flushRefs.Add(1)
@@ -2810,10 +3005,10 @@ func (s *segments) leadOneWave() bool {
 	}
 	// An Append still in flight when Close begins breaches the §7
 	// caller contract; its behavior is undefined, but undefined must
-	// not mean memory-unsafe: a released file fails the wave through
-	// the ordinary error latch (no durability ack) instead of
-	// dereferencing nil.
-	err := ErrClosed
+	// not mean memory-unsafe: a released file fails the wave with
+	// ErrClosed (no durability ack) without dereferencing nil or
+	// manufacturing a fake device poison latch.
+	var err error = ErrClosed
 	if f != nil {
 		t0 := time.Now()
 		err = s.syncFile(f)
@@ -2833,13 +3028,21 @@ func (s *segments) leadOneWave() bool {
 	sy.mu.Lock()
 	defer sy.mu.Unlock()
 	switch {
-	case err == nil:
+	case err == nil && sy.err == nil:
 		if target > sy.synced {
 			s.lastBatch.Store(target - sy.synced)
 			sy.synced = target
 			s.syncedMirror.Store(target)
 		}
 		s.fireCompsLocked()
+	case err == nil:
+		// Poison latched concurrently while this wave flushed: poison
+		// already failed outstanding completions and must never have
+		// DurableSeq advance past it.
+	case f == nil && sy.closing:
+		s.failCompsLocked(ErrClosed)
+		sy.cond.Broadcast()
+		return false
 	default:
 		if sy.err == nil {
 			sy.err = err
@@ -2866,6 +3069,10 @@ func (s *segments) sync(seq uint64) error {
 			sy.mu.Unlock()
 			return nil
 		}
+		if sy.closing {
+			sy.mu.Unlock()
+			return ErrClosed
+		}
 		if s.pipe {
 			sy.work.Signal() // wake the flusher; it may be idle
 			sy.cond.Wait()   // woken by leadOneWave's progress broadcast
@@ -2881,6 +3088,9 @@ func (s *segments) sync(seq uint64) error {
 			sy.mu.Lock()
 			sy.syncing = false
 			err := sy.err
+			if err == nil && sy.closing {
+				err = ErrClosed
+			}
 			sy.cond.Broadcast()
 			sy.mu.Unlock()
 			return err
@@ -2945,7 +3155,13 @@ func (s *segments) windowedWait(w time.Duration) {
 	}
 	prev := s.writeSeq.Load()
 	for {
+		if s.closed.Load() || s.sy.poisoned.Load() {
+			return
+		}
 		time.Sleep(step)
+		if s.closed.Load() || s.sy.poisoned.Load() {
+			return
+		}
 		cur := s.writeSeq.Load()
 		if cur == prev || !time.Now().Before(deadline) {
 			return
@@ -3093,16 +3309,16 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 				if live == nil {
 					continue
 				}
-				if ss.cell && live.cellSeg == m.seq {
+				if ss.cell && live.cur.cellSeg == m.seq {
 					report.cellStreams = append(report.cellStreams, g)
 				}
-				if ss.floor && live.floorSeg == m.seq {
+				if ss.floor && live.cur.floorSeg == m.seq {
 					report.floorStreams = append(report.floorStreams, g)
 				}
-				if ss.seal && live.sealSeg == m.seq {
+				if ss.seal && live.cur.sealSeg == m.seq {
 					report.sealStreams = append(report.sealStreams, g)
 				}
-				if ss.install && live.instSeg == m.seq {
+				if ss.install && live.cur.instSeg == m.seq {
 					report.instStreams = append(report.instStreams, g)
 				}
 			}
@@ -3161,9 +3377,11 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 			if !ss.tomb {
 				continue
 			}
-			if st := s.streams[g]; st != nil && st.tombSeg == m.seq {
-				st.tombSeg = 0
-				if *st == (streamState{}) {
+			if st := s.streams[g]; st != nil && st.cur.tombSeg == m.seq {
+				st.cur.tombSeg = 0
+				synced := s.syncedMirror.Load()
+				st.pruneFlushed(synced)
+				if st.cur == (coreStreamState{}) && !st.hasUnflushed(synced) {
 					delete(s.streams, g)
 				}
 			}
@@ -3194,35 +3412,42 @@ func (s *segments) removeDeletable() (int64, pinReport, error) {
 // exist. Strictly newer keeps a recreated life honest — records a revived
 // stream wrote into the tombstone's own segment (after it, by same-stream
 // ordering) re-added meta there and must be judged normally.
-func effectiveMaxIdx(maxIdx uint64, st streamState) uint64 {
-	if st.lastIdx > 0 && st.lastIdx < maxIdx {
+func effectiveMaxIdx(seq int, maxIdx uint64, st coreStreamState) uint64 {
+	if st.lastSeg > seq && st.lastIdx > 0 && st.lastIdx < maxIdx {
 		return st.lastIdx
 	}
 	return maxIdx
 }
 
-func streamEntriesBlockSegment(seq int, ss *segStream, lp *streamState) bool {
+func streamEntriesBlockCore(seq int, ss *segStream, lp *coreStreamState) bool {
 	if ss.maxIdx == 0 {
 		return false
 	}
-	var st streamState
+	var st coreStreamState
 	if lp != nil {
 		if lp.tombSeg > seq {
 			return false
 		}
 		st = *lp
 	}
-	return st.floor < effectiveMaxIdx(ss.maxIdx, st)
+	return st.floor < effectiveMaxIdx(seq, ss.maxIdx, st)
 }
 
-func streamBlocksSegment(seq int, ss *segStream, lp *streamState) bool {
+func streamEntriesBlockSegment(seq int, ss *segStream, lp *streamState) bool {
+	if lp == nil {
+		return streamEntriesBlockCore(seq, ss, nil)
+	}
+	return streamEntriesBlockCore(seq, ss, &lp.cur)
+}
+
+func streamBlocksCore(seq int, ss *segStream, lp *coreStreamState) bool {
 	if lp != nil && lp.tombSeg > seq {
 		return false // a later tombstone killed every record here
 	}
-	if streamEntriesBlockSegment(seq, ss, lp) {
+	if streamEntriesBlockCore(seq, ss, lp) {
 		return true
 	}
-	var st streamState
+	var st coreStreamState
 	if lp != nil {
 		st = *lp
 	}
@@ -3241,9 +3466,47 @@ func streamBlocksSegment(seq int, ss *segStream, lp *streamState) bool {
 	return false
 }
 
+func streamBlocksSegment(seq int, ss *segStream, lp *streamState) bool {
+	if lp == nil {
+		return streamBlocksCore(seq, ss, nil)
+	}
+	return streamBlocksCore(seq, ss, &lp.cur)
+}
+
+func streamBlocksDurable(seq int, ss *segStream, lp *streamState, synced uint64) bool {
+	if lp == nil {
+		return streamBlocksCore(seq, ss, nil)
+	}
+	if streamBlocksCore(seq, ss, &lp.cur) {
+		return true
+	}
+	if lp.prevSeq > synced && streamBlocksCore(seq, ss, &lp.prev) {
+		return true
+	}
+	for i := range lp.pend {
+		if lp.pend[i].wseq > synced && streamBlocksCore(seq, ss, &lp.pend[i].state) {
+			return true
+		}
+	}
+	return false
+}
+
 func deletableLive(m *segMeta, live map[uint64]*streamState) bool {
 	for g, ss := range m.streams {
 		if streamBlocksSegment(m.seq, ss, live[g]) {
+			return false
+		}
+	}
+	return true
+}
+
+// deletableDurableLocked reports whether m is fully dead with respect to both
+// live in-memory state and all not-yet-flushed pin/floor transitions. Caller
+// holds s.mu.
+func (s *segments) deletableDurableLocked(m *segMeta) bool {
+	synced := s.syncedMirror.Load()
+	for g, ss := range m.streams {
+		if streamBlocksDurable(m.seq, ss, s.streams[g], synced) {
 			return false
 		}
 	}
@@ -3265,14 +3528,20 @@ func floorsSatisfied(m *segMeta, live map[uint64]*streamState) bool {
 
 // reclaimBlockers reports len(s.sealed) and appends into dst[:0] the sorted
 // ascending IDs of all non-tombstoned streams whose non-superseded entries in
-// s.sealed[0] exceed their live floor (REQ-wal-reclaim-blockers). Streams
-// pinning s.sealed[0] solely via metadata pins (cell, floor, install, seal)
-// are excluded.
+// s.sealed[0] exceed their live floor. Streams pinning s.sealed[0] solely via
+// metadata pins (cell, floor, install, seal) are excluded.
 func (s *segments) reclaimBlockers(dst []uint64) ([]uint64, int, error) {
-	if err := s.poisonErr(); err != nil {
+	if err := s.readErr(); err != nil {
 		return nil, 0, err
 	}
 	s.mu.Lock()
+	if s.f == nil || s.closed.Load() {
+		s.mu.Unlock()
+		if err := s.poisonErr(); err != nil {
+			return nil, 0, err
+		}
+		return nil, 0, ErrClosed
+	}
 	sealedN := len(s.sealed)
 	if sealedN == 0 {
 		s.mu.Unlock()
@@ -3324,9 +3593,13 @@ func (s *segments) syncDir(f File) error {
 	return nil
 }
 
+func (s *segments) sinceEpoch() int64 {
+	return max(int64(time.Since(s.epoch)), 1)
+}
+
 func (s *segments) flushBegin() {
 	if s.flushInFlight.Add(1) == 1 {
-		s.flushSince.Store(int64(time.Since(walEpoch)))
+		s.flushSince.Store(s.sinceEpoch())
 	}
 }
 
@@ -3337,30 +3610,31 @@ func (s *segments) flushEnd() {
 	}
 	// A completion with work still outstanding is progress: reset the
 	// no-progress clock (see the field doc for the trade).
-	s.flushSince.Store(int64(time.Since(walEpoch)))
+	s.flushSince.Store(s.sinceEpoch())
 }
 
-// walEpoch anchors the in-flight instrument's monotonic arithmetic:
-// time.Since against a fixed start reads the monotonic clock, immune
-// to wall-clock steps.
-var walEpoch = time.Now()
-
-// poisonErr reports the store's poison state (docs/specs/wal.md §8: a
-// poisoned store fails every subsequent operation — including reads,
-// which otherwise could serve an unflushed state advance whose
-// subsequent flush failed).
+// poisonErr reports the store's poison state: a poisoned store fails every
+// subsequent operation — including reads, which otherwise could serve an
+// unflushed state advance whose subsequent flush failed.
 func (s *segments) poisonErr() error {
-	// The un-poisoned fast path: one atomic load on every ns-scale
-	// read (the gate was ~29% of an index read as a mutex round).
-	// The latch is write-once, and the flag's in-critical-section
-	// store (see sy.poisoned) carries the happens-after refusal
-	// contract; the mutex remains for reading the cause.
 	if !s.sy.poisoned.Load() {
 		return nil
 	}
 	s.sy.mu.Lock()
 	defer s.sy.mu.Unlock()
 	return s.sy.err
+}
+
+// readErr reports the store's read-path refusal state: any sticky poison latch
+// takes precedence, followed by ErrClosed once Close begins.
+func (s *segments) readErr() error {
+	if s.sy.poisoned.Load() {
+		return s.poisonErr()
+	}
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	return nil
 }
 
 func (s *segments) statsInto(st *Stats) {
@@ -3370,6 +3644,7 @@ func (s *segments) statsInto(st *Stats) {
 }
 
 func (s *segments) close() error {
+	s.closed.Store(true)
 	s.sy.mu.Lock()
 	s.sy.closing = true
 	// Outstanding async completions at Close breach the §7 caller
@@ -3410,43 +3685,38 @@ func (s *segments) close() error {
 	}()
 	if perr := s.poisonErr(); perr != nil {
 		// A poisoned Close must not flush-and-ack: the final flush could
-		// succeed and vouch for durability the failed one already lost
-		// (§8's retried-fsync trap) — and §2's clean-Close lazy-write
-		// promise must not be extended by it. Release handles
-		// best-effort; the latched cause is the result.
+		// succeed and vouch for durability the failed one already lost.
+		// Release handles best-effort; the latched cause is the result.
 		if s.f != nil {
-			// The fd fence, exactly as rotation's seal: a leader may
-			// hold this fd in an in-flight flush, and new leaders
-			// cannot appear (they capture under s.mu, held here). A
-			// deliberate trade: a leader wedged in a flush on the
-			// poisoned device holds this Close until the syscall
-			// returns — slower than abandoning the fd, but never a
-			// flush landing on a closed (possibly reused) descriptor.
 			s.flushRefs.Wait()
 			_ = s.f.Close()
-			_ = s.dirf.Close()
 			s.setActiveFileLocked(nil)
+		}
+		if s.dirf != nil {
+			_ = s.dirf.Close()
+			s.dirf = nil
 		}
 		return perr
 	}
 	if s.f == nil {
+		if s.dirf != nil {
+			err := s.dirf.Close()
+			s.dirf = nil
+			return err
+		}
 		return nil
 	}
 	err := s.syncFile(s.f)
-	// The fd fence, exactly as rotation's seal (leadOneWave): a
-	// Close-straddling append's wave leader may hold this fd in an
-	// in-flight flush; closing it under the leader would turn the §7
-	// contract breach into an EBADF masquerading as a device fault.
-	// New leaders cannot appear — they capture under s.mu, held here —
-	// so after the Wait the fd is unreferenced and the straddler fails
-	// its NEXT wave on the nil file: ErrClosed, the hardened shape.
 	s.flushRefs.Wait()
 	if cerr := s.f.Close(); err == nil {
 		err = cerr
 	}
-	if cerr := s.dirf.Close(); err == nil {
-		err = cerr
-	}
 	s.setActiveFileLocked(nil)
+	if s.dirf != nil {
+		if cerr := s.dirf.Close(); err == nil {
+			err = cerr
+		}
+		s.dirf = nil
+	}
 	return err
 }

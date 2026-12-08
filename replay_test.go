@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -54,7 +55,7 @@ func TestCorruptReplayPayloadsRefusedWithoutPanic(t *testing.T) {
 			installPayload(nil, 1, 10, 2, []byte("snap10")),
 			appendPayload(nil, 1, []Entry{ent(5, 1, []byte("stale"))}, nil, 0),
 		)
-		if _, err := Open(dir, testOptions(Options{
+		if _, err := Open(context.Background(), dir, testOptions(Options{
 			SegmentSize: 4096,
 			CacheBytes:  64 << 10,
 		})); err == nil {
@@ -90,7 +91,7 @@ func TestCorruptReplayPayloadsRefusedWithoutPanic(t *testing.T) {
 			}
 			dir := testStoreDir(t)
 			writeRawSegment(t, dir, tc.pay)
-			if _, err := Open(dir, testOptions(Options{
+			if _, err := Open(context.Background(), dir, testOptions(Options{
 				SegmentSize: 4096,
 				CacheBytes:  64 << 10,
 			})); err == nil {
@@ -139,7 +140,7 @@ func fillSegments(t *testing.T, st *Store, min int, dir string) {
 // chain stops before the header's seal point (§5.3).
 func TestCorruptFreshSealedSegmentRefuses(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -165,7 +166,7 @@ func TestCorruptFreshSealedSegmentRefuses(t *testing.T) {
 	}
 	_ = f.Close()
 
-	if _, err := Open(dir, testOptions(Options{SegmentSize: 512})); err == nil {
+	if _, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512})); err == nil {
 		t.Fatal("open over a corrupt fresh sealed segment succeeded")
 	}
 }
@@ -179,7 +180,7 @@ func TestCorruptFreshSealedSegmentRefuses(t *testing.T) {
 func TestCorruptionWithoutContradictionRefuses(t *testing.T) {
 	const segSize = int64(512)
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -281,7 +282,7 @@ func TestCorruptionWithoutContradictionRefuses(t *testing.T) {
 	}
 	_ = f.Close()
 
-	_, err = Open(dir, testOptions(Options{SegmentSize: segSize}))
+	_, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err == nil {
 		t.Fatal("open over a contradiction-free corrupt record succeeded")
 	}
@@ -297,7 +298,7 @@ func TestCorruptionWithoutContradictionRefuses(t *testing.T) {
 // crash.
 func TestCorruptRecycledSealedSegmentRefuses(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -368,7 +369,7 @@ func TestCorruptRecycledSealedSegmentRefuses(t *testing.T) {
 	}
 	_ = f.Close()
 
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err == nil {
 		last, _ := st2.Last(1)
 		_ = st2.Close()
@@ -388,7 +389,7 @@ func TestBadHeaderNonFinalRefuses(t *testing.T) {
 	for _, shape := range []string{"broken-magic", "rotted-version"} {
 		t.Run(shape, func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+			st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -418,7 +419,7 @@ func TestBadHeaderNonFinalRefuses(t *testing.T) {
 				}
 			}
 			_ = f.Close()
-			_, err = Open(dir, testOptions(Options{SegmentSize: 512}))
+			_, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 			if err == nil {
 				t.Fatal("open accepted a non-final segment with an invalid header")
 			}
@@ -438,7 +439,7 @@ func TestBadHeaderNonFinalRefuses(t *testing.T) {
 // directory violates the crash model (§4.4's no-flush shapes).
 func TestUnsealedNonFinalRefuses(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -456,7 +457,7 @@ func TestUnsealedNonFinalRefuses(t *testing.T) {
 		t.Fatalf("erase stamp: %v", err)
 	}
 	_ = f.Close()
-	_, err = Open(dir, testOptions(Options{SegmentSize: 512}))
+	_, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err == nil {
 		t.Fatal("open accepted an unsealed non-final segment")
 	}
@@ -470,7 +471,7 @@ func TestUnsealedNonFinalRefuses(t *testing.T) {
 // stream's live window loses provider coverage.
 func TestMissingSegmentRefused(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -483,7 +484,7 @@ func TestMissingSegmentRefused(t *testing.T) {
 	if err := os.Remove(segs[1]); err != nil { // a middle segment
 		t.Fatalf("remove: %v", err)
 	}
-	_, err = Open(dir, testOptions(Options{SegmentSize: 512}))
+	_, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err == nil {
 		t.Fatal("open over a missing segment succeeded")
 	}
@@ -497,7 +498,7 @@ func TestMissingSegmentRefused(t *testing.T) {
 // format's segment and an old reader must never destroy it.
 func TestUnknownVersionRefusesNeverDiscards(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -522,7 +523,7 @@ func TestUnknownVersionRefusesNeverDiscards(t *testing.T) {
 		t.Fatalf("write newer segment: %v", err)
 	}
 
-	if _, err := Open(dir, testOptions(Options{SegmentSize: 512})); err == nil {
+	if _, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512})); err == nil {
 		t.Fatal("open destroyed or accepted a newer-format segment")
 	}
 	if _, err := os.Stat(newer); err != nil {
@@ -538,7 +539,7 @@ func TestRotationCrashResidueDiscarded(t *testing.T) {
 	for _, shape := range []string{"zeros", "old-epoch", "torn-at-version"} {
 		t.Run(shape, func(t *testing.T) {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+			st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -584,7 +585,7 @@ func TestRotationCrashResidueDiscarded(t *testing.T) {
 					t.Fatalf("write residue: %v", err)
 				}
 			}
-			st2, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+			st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 			if err != nil {
 				t.Fatalf("reopen over residue refused: %v", err)
 			}
@@ -607,7 +608,7 @@ func TestRotationCrashResidueDiscarded(t *testing.T) {
 // skipped as residue (unknown VERSIONS are refused at the header, §5.2).
 func TestUnknownRecordKindRefuses(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -654,7 +655,7 @@ func TestUnknownRecordKindRefuses(t *testing.T) {
 	}
 	_ = f.Close()
 
-	_, err = Open(dir, testOptions(Options{SegmentSize: 512}))
+	_, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err == nil {
 		t.Fatal("open skipped a verified frame with an unknown kind")
 	}
@@ -727,7 +728,7 @@ func TestCorruptionRefusalProperty(t *testing.T) {
 		// otherwise accumulate across the whole run (preallocated
 		// segments on a tmpfs).
 		defer os.RemoveAll(dir)
-		st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 		if err != nil {
 			rt.Fatalf("open: %v", err)
 		}
@@ -847,7 +848,7 @@ func TestCorruptionRefusalProperty(t *testing.T) {
 			}
 		}
 
-		st2, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+		st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 		if err != nil {
 			return // refused: always legal under damage
 		}
@@ -908,7 +909,7 @@ func TestCorruptionRefusalProperty(t *testing.T) {
 func TestReplayReadsOnlyRecordArea(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 16 << 20
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -924,7 +925,7 @@ func TestReplayReadsOnlyRecordArea(t *testing.T) {
 	}
 
 	var read atomic.Int64
-	st, err = Open(dir, testOptions(Options{
+	st, err = Open(context.Background(), dir, testOptions(Options{
 		SegmentSize: segSize,
 		FS:          &countingReadFS{FS: testFS(), readBytes: &read},
 	}))
@@ -953,7 +954,7 @@ func TestReplayReadsOnlyRecordArea(t *testing.T) {
 func TestReplayRecordsStraddleChunkBoundaries(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 16 << 20
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -976,7 +977,7 @@ func TestReplayRecordsStraddleChunkBoundaries(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st, err = Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1016,7 +1017,7 @@ func TestReplayRecordsStraddleChunkBoundaries(t *testing.T) {
 // stamped record area recovers everything the stamp covers.
 func TestSealedSegmentsReopenServing(t *testing.T) {
 	fx := sealedSegmentFixture(t)
-	st, err := Open(fx.dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), fx.dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1038,7 +1039,7 @@ func TestSealedSegmentsReopenServing(t *testing.T) {
 func TestSealedSegmentOversizedStampRefused(t *testing.T) {
 	fx := sealedSegmentFixture(t)
 	fx.stamp(t, 1<<60)
-	if _, err := Open(fx.dir, testOptions(Options{SegmentSize: 512})); err == nil {
+	if _, err := Open(context.Background(), fx.dir, testOptions(Options{SegmentSize: 512})); err == nil {
 		t.Fatal("open accepted a sealed segment stamped past its end")
 	}
 }
@@ -1053,7 +1054,7 @@ func TestSealedSegmentTruncatedBelowStampRefused(t *testing.T) {
 	if err := os.Truncate(fx.seg, fx.lastFrame); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
-	if _, err := Open(fx.dir, testOptions(Options{SegmentSize: 512})); err == nil {
+	if _, err := Open(context.Background(), fx.dir, testOptions(Options{SegmentSize: 512})); err == nil {
 		t.Fatal("open accepted a sealed segment truncated below its stamp")
 	}
 }
@@ -1066,7 +1067,7 @@ func TestSealedSegmentTruncatedBelowStampRefused(t *testing.T) {
 func TestSealedSegmentStampRegressionRefused(t *testing.T) {
 	fx := sealedSegmentFixture(t)
 	fx.stamp(t, uint64(fx.lastFrame))
-	_, err := Open(fx.dir, testOptions(Options{SegmentSize: 512}))
+	_, err := Open(context.Background(), fx.dir, testOptions(Options{SegmentSize: 512}))
 	if err == nil {
 		t.Fatal("open accepted a sealed segment with its stamp regressed over a verifying record")
 	}
@@ -1088,7 +1089,7 @@ func TestSealedSegmentFileEndingAtStampServes(t *testing.T) {
 	if err := os.Truncate(fx.seg, sealPt+4); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
-	st, err := Open(fx.dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), fx.dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open refused a segment ending at its stamp: %v", err)
 	}
@@ -1104,7 +1105,7 @@ func TestSealedSegmentFileEndingAtStampServes(t *testing.T) {
 func TestSealedSegmentStampRegressionRefusedLargeRecord(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 8 << 20
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1137,7 +1138,7 @@ func TestSealedSegmentStampRegressionRefusedLargeRecord(t *testing.T) {
 	last := lastFrameStart(t, segs[0], 9)
 	fx := sealedFixture{dir: dir, seg: segs[0]}
 	fx.stamp(t, uint64(last))
-	_, err = Open(dir, testOptions(Options{SegmentSize: segSize}))
+	_, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err == nil {
 		t.Fatal("open accepted a stamp regressed over a chunk-spanning record")
 	}
@@ -1206,7 +1207,7 @@ func (fx sealedFixture) stamp(t *testing.T, pt uint64) {
 func sealedSegmentFixture(t *testing.T) sealedFixture {
 	t.Helper()
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1243,7 +1244,7 @@ func sealedSegmentFixture(t *testing.T) sealedFixture {
 func TestReplayFillsTailCache(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 16 << 20
-	st, err := Open(dir, testOptions(Options{SegmentSize: segSize}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: segSize}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1259,7 +1260,7 @@ func TestReplayFillsTailCache(t *testing.T) {
 	}
 
 	var read atomic.Int64
-	st, err = Open(dir, testOptions(Options{
+	st, err = Open(context.Background(), dir, testOptions(Options{
 		SegmentSize: segSize,
 		FS:          &countingReadFS{FS: testFS(), readBytes: &read},
 	}))
@@ -1290,7 +1291,7 @@ func TestReplayFillBoundedByBudget(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 1 << 20
 	o := testOptions(Options{SegmentSize: segSize, CacheBytes: 32 << 10})
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1305,7 +1306,7 @@ func TestReplayFillBoundedByBudget(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st, err = Open(dir, o)
+	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1335,7 +1336,7 @@ func TestReplayFillDetachesFromScanBuffers(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 8 << 20
 	o := testOptions(Options{SegmentSize: segSize, CacheBytes: 64 << 10})
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1353,7 +1354,7 @@ func TestReplayFillDetachesFromScanBuffers(t *testing.T) {
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
-	st, err = Open(dir, o)
+	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1377,7 +1378,7 @@ func TestReplayFillSurvivesResidueDiscard(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 64 << 10
 	o := testOptions(Options{SegmentSize: segSize, CacheBytes: 32 << 10})
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1410,7 +1411,7 @@ func TestReplayFillSurvivesResidueDiscard(t *testing.T) {
 	_ = f.Close()
 
 	var read atomic.Int64
-	st, err = Open(dir, testOptions(Options{
+	st, err = Open(context.Background(), dir, testOptions(Options{
 		SegmentSize: segSize, CacheBytes: 32 << 10,
 		FS: &countingReadFS{FS: testFS(), readBytes: &read},
 	}))
@@ -1438,7 +1439,7 @@ func TestReplayFillSurvivesResidueDiscard(t *testing.T) {
 func TestReplayNoFillWhenCacheDisabled(t *testing.T) {
 	dir := testStoreDir(t)
 	o := testOptions(Options{SegmentSize: 1 << 20, CacheBytes: -1})
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1452,7 +1453,7 @@ func TestReplayNoFillWhenCacheDisabled(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st, err = Open(dir, o)
+	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1479,7 +1480,7 @@ func TestReplayFillsSealedTailSegments(t *testing.T) {
 	dir := testStoreDir(t)
 	const segSize = 8 << 10
 	o := testOptions(Options{SegmentSize: segSize, CacheBytes: 1 << 20})
-	st, err := Open(dir, o)
+	st, err := Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1498,7 +1499,7 @@ func TestReplayFillsSealedTailSegments(t *testing.T) {
 	}
 
 	var read atomic.Int64
-	st, err = Open(dir, testOptions(Options{
+	st, err = Open(context.Background(), dir, testOptions(Options{
 		SegmentSize: segSize, CacheBytes: 1 << 20,
 		FS: &countingReadFS{FS: testFS(), readBytes: &read},
 	}))
@@ -1523,7 +1524,7 @@ func TestReplayFillsSealedTailSegments(t *testing.T) {
 }
 
 func TestSealedSegmentCorruptExtremeSealPointRefuses(t *testing.T) {
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x7c)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x7c)} {
 		for _, badSeal := range []uint64{
 			1,
 			headerLen - 1,
@@ -1533,7 +1534,7 @@ func TestSealedSegmentCorruptExtremeSealPointRefuses(t *testing.T) {
 			^uint64(0),
 		} {
 			dir := testStoreDir(t)
-			st, err := Open(dir, testOptions(Options{
+			st, err := Open(context.Background(), dir, testOptions(Options{
 				SegmentSize:   512,
 				CacheBytes:    -1,
 				EncryptionKey: encKey,
@@ -1563,7 +1564,7 @@ func TestSealedSegmentCorruptExtremeSealPointRefuses(t *testing.T) {
 			if err := os.WriteFile(segs[0], corrupt0, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			rep, serr := st.Scrub()
+			rep, serr := st.Scrub(context.Background())
 			if serr == nil {
 				t.Fatalf("Scrub(badSeal=%#x) returned nil error, want poisoning refutation", badSeal)
 			}
@@ -1574,7 +1575,7 @@ func TestSealedSegmentCorruptExtremeSealPointRefuses(t *testing.T) {
 
 			// 2. Reopen must refuse cleanly as a refutation error (never a panic
 			// or ErrInvalidKey).
-			_, oerr := Open(dir, testOptions(Options{
+			_, oerr := Open(context.Background(), dir, testOptions(Options{
 				SegmentSize:   512,
 				CacheBytes:    -1,
 				EncryptionKey: encKey,
@@ -1596,7 +1597,7 @@ func TestSealedSegmentCorruptExtremeSealPointRefuses(t *testing.T) {
 // numeric seqs, and trailing characters matching *.seg / *.pool.
 func TestOpenRefusesNonCanonicalSegmentAndPoolNames(t *testing.T) {
 	seedDir := testStoreDir(t)
-	st, err := Open(seedDir, testOptions(Options{SegmentSize: 1024}))
+	st, err := Open(context.Background(), seedDir, testOptions(Options{SegmentSize: 1024}))
 	if err != nil {
 		t.Fatalf("seed open: %v", err)
 	}
@@ -1687,7 +1688,7 @@ func TestOpenRefusesNonCanonicalSegmentAndPoolNames(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			s, oerr := Open(dir, testOptions(Options{SegmentSize: 1024}))
+			s, oerr := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1024}))
 			if oerr == nil {
 				_ = s.Close()
 				t.Fatalf("Open(%s) succeeded on non-canonical filename", tc.name)
@@ -1700,10 +1701,10 @@ func TestOpenRefusesNonCanonicalSegmentAndPoolNames(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(seedDir, "LOCK"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if sum, ierr := Inspect(seedDir, Options{}); ierr != nil || sum.Streams[1].Last != 2 {
+	if sum, ierr := Inspect(context.Background(), seedDir, Options{}); ierr != nil || sum.Streams[1].Last != 2 {
 		t.Fatalf("Inspect with LOCK file = (%+v, %v), want Last=2", sum, ierr)
 	}
-	sOK, oerr := Open(seedDir, testOptions(Options{SegmentSize: 1024}))
+	sOK, oerr := Open(context.Background(), seedDir, testOptions(Options{SegmentSize: 1024}))
 	if oerr != nil {
 		t.Fatalf("Open with LOCK file failed: %v", oerr)
 	}

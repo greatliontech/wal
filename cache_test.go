@@ -3,6 +3,7 @@ package wal
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -326,7 +327,7 @@ func TestCacheFloorDropKeepsContainer(t *testing.T) {
 // retention cap after multi-MB writes, and peer-stream cache preservation
 // under both moderate (admitLimit < cost <= budget) and >budget batch bypasses.
 func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x3c)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x3c)} {
 		name := "plain"
 		if encKey != nil {
 			name = "encrypted"
@@ -345,7 +346,7 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 				CacheBytes:    cacheBytes,
 				EncryptionKey: encKey,
 			})
-			st, err := Open(dir, opts)
+			st, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -433,13 +434,13 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 			// record, which forces walkSealed's work buffer > maxRetainedScanBuf):
 			// must stream cleanly AND drop the >16 MiB buffer rather than retaining
 			// it in st.scrubBuf.
-			rep, err := st.Scrub()
+			rep, err := st.Scrub(context.Background())
 			if err != nil || rep.Segments < 2 || rep.Bytes < 38<<20 || len(rep.Findings) != 0 {
 				t.Fatalf("Scrub = (%+v, %v), want >= 38 MiB across >= 2 segments clean", rep, err)
 			}
-			st.scrubMu.Lock()
+			st.scrubSem <- struct{}{}
 			scrubCap := cap(st.scrubBuf)
-			st.scrubMu.Unlock()
+			<-st.scrubSem
 			if scrubCap > maxRetainedScanBuf {
 				t.Fatalf("st.scrubBuf retained %d bytes > maxRetainedScanBuf (%d)", scrubCap, maxRetainedScanBuf)
 			}
@@ -450,7 +451,7 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 
 			// 3. Reopen: parallel streaming walkSealed + scanFinal (including
 			// active segment 3's 18 MiB single record > replayChunk) + admitLimit bypass.
-			st2, err := Open(dir, opts)
+			st2, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}
@@ -505,7 +506,7 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = f.Close()
-			if _, err := Open(dir, opts); err == nil {
+			if _, err := Open(context.Background(), dir, opts); err == nil {
 				t.Fatal("streaming walkSealed accepted corruption at 10 MiB offset")
 			}
 		})
@@ -517,7 +518,7 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 // branch on a subsequent SetFloor(6).
 func TestFloorStraddlingRewindPreservesHotTail(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{
+	st, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize: 64 << 10,
 		CacheBytes:  64 << 10,
 	}))
@@ -581,7 +582,7 @@ func TestFloorStraddlingRewindPreservesHotTail(t *testing.T) {
 // while accounting never exceeds the budget.
 func TestCacheBudget(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: 8 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: 8 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -65,31 +66,34 @@ type Store struct {
 	refreshSlab  []byte
 	refreshItems []batchRecord
 
-	// scrubMu serializes scrub passes (REQ-wal-scrub); scrubStop and
-	// scrubDone are the background cadence's lifecycle
-	// (Options.ScrubEvery) — the loop stops before the segments
-	// release, so a pass never reads released state. closeOnce keeps
-	// a sequential double Close from re-closing the stop channel.
-	scrubMu      sync.Mutex
+	// scrubSem serializes scrub passes while allowing callers waiting on an
+	// active pass to abort promptly on context cancellation; scrubCancel and
+	// scrubDone govern Options.ScrubEvery's background cadence so the loop
+	// aborts and drains before segments release.
+	scrubSem     chan struct{}
+	scrubRan     atomic.Bool
 	scrubBuf     []byte
 	scrubTargets []scrubTarget
-	scrubStop    chan struct{}
+	scrubCancel  context.CancelFunc
 	scrubDone    chan struct{}
-	closeOnce    sync.Once
 
 	// scrubVerdictGate is a test seam: called (when non-nil) after a
 	// segment's walk refuted it and before the verdict takes the
 	// lock — the window in which reclamation can retire the segment,
-	// which the verdict's still-in-service re-check must honor
-	// (REQ-wal-scrub: reclaimed mid-pass is judged by neither side).
+	// which the verdict's still-in-service re-check must honor.
 	scrubVerdictGate func(path string)
 }
 
-// enterStreamOp takes stream's write-op token, panicking on overlap
-// (the §7 trap above); the caller releases it at the op's exit with
-// Store(false) — returned as the token itself, not a closure, so a
-// `defer w.enterStreamOp(...).Store(false)` costs no allocation (the
-// deferred call's receiver is evaluated at the defer statement).
+func (w *Store) checkInit() {
+	if w == nil || w.seg == nil {
+		panic("wal: nil or uninitialized Store")
+	}
+}
+
+// enterStreamOp takes stream's write-op token, panicking on overlap;
+// the caller releases it at the op's exit with Store(false) — returned
+// as the token itself, not a closure, so a `defer w.enterStreamOp(...).Store(false)`
+// costs no allocation.
 func (w *Store) enterStreamOp(stream uint64, op string) *atomic.Bool {
 	// Load-first: after a stream's first op the token lives in the
 	// read-only map, and the hot path pays one lock-free hit.
@@ -99,14 +103,17 @@ func (w *Store) enterStreamOp(stream uint64, op string) *atomic.Bool {
 	}
 	b := v.(*atomic.Bool)
 	if !b.CompareAndSwap(false, true) {
-		panic(fmt.Sprintf("wal: concurrent same-stream %s on stream %d — same-stream write operations are caller-serialized (docs/specs/wal.md §7)", op, stream))
+		panic(fmt.Sprintf("wal: concurrent same-stream %s on stream %d — same-stream write operations must be serialized by the caller", op, stream))
 	}
 	return b
 }
 
 // Open opens (or replays) the store in dir.
-func Open(dir string, o Options) (*Store, error) {
-	seg, cellsRS, ix, err := open(dir, o)
+func Open(ctx context.Context, dir string, o Options) (*Store, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	seg, cellsRS, ix, err := open(ctx, dir, o)
 	if err != nil {
 		return nil, err
 	}
@@ -116,11 +123,17 @@ func Open(dir string, o Options) (*Store, error) {
 	}
 	ix.seg = seg
 	ix.cl = cl
-	w := &Store{seg: seg, cl: cl, ix: ix}
+	w := &Store{
+		seg:      seg,
+		cl:       cl,
+		ix:       ix,
+		scrubSem: make(chan struct{}, 1),
+	}
 	if o.ScrubEvery > 0 {
-		w.scrubStop = make(chan struct{})
+		scrubCtx, scrubCancel := context.WithCancel(context.Background())
+		w.scrubCancel = scrubCancel
 		w.scrubDone = make(chan struct{})
-		go w.scrubLoop(o.ScrubEvery)
+		go w.scrubLoop(scrubCtx, o.ScrubEvery)
 	}
 	return w, nil
 }
@@ -129,29 +142,31 @@ func Open(dir string, o Options) (*Store, error) {
 // read-only OpenDir probe (closed immediately without locking or syncing),
 // Glob, and OpenRead on the filesystem seam, without creating directories,
 // opening writable handles, acquiring exclusive directory locks, removing
-// residue or spare files, or issuing device flushes (docs/specs/wal.md §5.1,
-// REQ-wal-inspect). Only Options.FS, Options.EncryptionKey, and
-// Options.SegmentSize (optional buffer-sizing hint; 0 uses the default bounded
-// scan window) are consulted.
+// residue or spare files, or issuing device flushes. Only Options.FS,
+// Options.EncryptionKey, and Options.SegmentSize (optional buffer-sizing hint,
+// where 0 uses the default bounded scan window) are consulted.
 //
 // Inspect returns an error wrapping fs.ErrNotExist when dir does not exist, an
 // error when dir cannot be opened as a directory (for example, a regular file
-// path), ErrInvalidKey on encryption key or mode mismatch against a surviving
-// segment, and the same refusal errors as Open on format-version or corruption
-// violations. Otherwise Summary.Streams maps each live stream to its recovered
-// metadata (empty when no surviving segments or live streams exist) and
-// Summary.TornTail reports whether the final .seg file fell to rotation-crash
-// residue (including when it is the sole .seg file) or stopped at non-zero
-// bytes rather than EOF or the zeroed-tail sentinel.
-func Inspect(dir string, o Options) (Summary, error) {
-	return inspect(dir, o)
+// path), ErrInvalidKey on encryption key length, key, or mode mismatch against
+// a surviving segment, and the same refusal errors as Open on format-version
+// or corruption violations (wrapping ErrCorrupt). Otherwise Summary.Streams
+// maps each live stream to its recovered metadata (empty when no surviving
+// segments or live streams exist) and Summary.TornTail reports whether the
+// final .seg file fell to rotation-crash residue (including when it is the
+// sole .seg file) or stopped at non-zero bytes rather than EOF or the
+// zeroed-tail sentinel.
+func Inspect(ctx context.Context, dir string, o Options) (Summary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return inspect(ctx, dir, o)
 }
 
 // appendSubmit is the shared submit stage of Append and AppendAsync:
 // the record written and indexed under the stream's serialized
 // region. Returns the record's flush seq; needsFlush is false for a
-// Lazy append (it rides unsynced until the next durable barrier — a
-// crash may lose it, docs/specs/wal.md §4.2).
+// Lazy append.
 func (w *Store) appendSubmit(stream uint64, ents []Entry, cell *Cell, class Class) (seq uint64, needsFlush bool, err error) {
 	defer w.enterStreamOp(stream, "append").Store(false)
 	if w.submitGate != nil {
@@ -163,13 +178,12 @@ func (w *Store) appendSubmit(stream uint64, ents []Entry, cell *Cell, class Clas
 	if w.seg.isClosed() {
 		return 0, false, ErrClosed
 	}
+	if class != Durable && class != Lazy {
+		return 0, false, fmt.Errorf("wal: invalid append class %d", class)
+	}
 	if class == Lazy && len(ents) > 0 {
 		return 0, false, fmt.Errorf("wal: lazy appends may not carry entries")
 	}
-	// The seal fence (REQ-wal-seal): a sealed stream refuses the whole Append
-	// surface — entries and cells, either class — until removal. No
-	// TOCTOU under the §7 contract: same-stream write calls are
-	// caller-serialized, so Seal cannot race this check.
 	if w.ix.isSealed(stream) {
 		return 0, false, ErrSealed
 	}
@@ -194,19 +208,17 @@ func (w *Store) appendSubmit(stream uint64, ents []Entry, cell *Cell, class Clas
 		return 0, false, err
 	}
 	if len(ents) > 0 || cell != nil {
-		w.ix.commitAppend(stream, ents, loc, cell, rev, true)
+		w.ix.commitAppend(stream, ents, loc, cell, rev, true, false)
 	}
 	return seq, class != Lazy, nil
 }
 
-// Append appends entries and optionally the stream's cell, as one record
-// (docs/specs/wal.md §2). A Durable append returns only after the record
-// is flush-covered; a Lazy append may ride unflushed until the next
-// durable barrier and is legal only cell-only. The caller is a flush
-// WAITER: in wave mode it participates in wave leadership itself
-// (the completion protocol is the one place Append and AppendAsync
-// differ — the submit stage is one body).
+// Append appends entries and optionally the stream's cell, as one record.
+// A Durable append returns only after the record is flush-covered; a Lazy
+// append may ride unflushed until the next durable barrier and is legal only
+// cell-only.
 func (w *Store) Append(stream uint64, ents []Entry, cell *Cell, class Class) error {
+	w.checkInit()
 	seq, needsFlush, err := w.appendSubmit(stream, ents, cell, class)
 	if err != nil || !needsFlush {
 		return err
@@ -218,21 +230,13 @@ func (w *Store) Append(stream uint64, ents []Entry, cell *Cell, class Class) err
 }
 
 // AppendAsync is Append's submit stage: at return the record is
-// written and indexed, and the stream's serialized region (§7) is
+// written and indexed, and the stream's serialized region is
 // over — the flush wait is the store's own. The returned channel
 // resolves exactly once: nil when the record is flush-covered, the
-// poison latch's ORIGINAL error if the store poisons
-// (REQ-wal-poison-latch), or ErrClosed if the store closes over the
-// outstanding wait (a §7 caller breach made loud). Completions
-// resolve in submission order per stream — the durable watermark is
-// monotone and same-stream submits are caller-serialized, so a
-// resolved completion covers every earlier submit of its stream.
-// seq is the record's flush sequence: DurableSeq() >= seq is the
-// lock-free already-durable fast check (zero for a no-flush append,
-// which resolves immediately). Submit-stage refusals (seal fence,
-// index refusal, ErrRecordTooLarge, write error) return err with no
-// channel.
+// poison latch's ORIGINAL error if the store poisons, or ErrClosed if
+// the store closes over the outstanding wait.
 func (w *Store) AppendAsync(stream uint64, ents []Entry, cell *Cell, class Class) (seq uint64, done <-chan error, err error) {
+	w.checkInit()
 	seq, needsFlush, err := w.appendSubmit(stream, ents, cell, class)
 	if err != nil {
 		return 0, nil, err
@@ -249,37 +253,35 @@ func (w *Store) AppendAsync(stream uint64, ents []Entry, cell *Cell, class Class
 }
 
 // FlushEMA reports the store's observed flush-duration EMA in
-// nanoseconds (zero before the first flush), lock-free — the
-// caller's medium-adaptive submit gates on it (a µs-class medium
-// flushes inline; a ms-class one pipelines).
-func (w *Store) FlushEMA() int64 { return w.seg.flushEMA.Load() }
+// nanoseconds (zero before the first flush), lock-free.
+func (w *Store) FlushEMA() int64 {
+	w.checkInit()
+	return w.seg.flushEMA.Load()
+}
 
 // DurableSeq reports the store's durable flush watermark, lock-free:
 // every write whose AppendAsync seq is at or below it is
 // flush-covered. It advances only on flush SUCCESS — poison and
-// close never advance it; their completions surface through the
-// channels alone. A caller acknowledging on the watermark instead
-// of the channel therefore checks Poisoned too: a clear latch makes
-// the watermark verdict equivalent to the channel's.
-func (w *Store) DurableSeq() uint64 { return w.seg.syncedMirror.Load() }
+// close never advance it.
+func (w *Store) DurableSeq() uint64 {
+	w.checkInit()
+	return w.seg.syncedMirror.Load()
+}
 
 // Poisoned reports the store's poison latch, lock-free. Sticky: once
-// set it never clears (REQ-wal-poison-latch).
-func (w *Store) Poisoned() bool { return w.seg.sy.poisoned.Load() }
+// set it never clears.
+func (w *Store) Poisoned() bool {
+	w.checkInit()
+	return w.seg.sy.poisoned.Load()
+}
 
-// Install applies a snapshot installation (REQ-wal-install): one
-// atomic record raises the floor to index with the supplied epoch —
-// past last is legal, the entry need not exist — replaces the
-// stream's entries with the empty suffix above index, and retains
-// meta verbatim as the stream's floor metadata (one fold with
-// SetFloor's — the newest floor-raising record's metadata is the
-// recovery summary FloorMeta serves) until a later floor raise or
-// removal. The state cell is untouched.
+// Install applies a snapshot installation: one atomic record raises the floor
+// to index with the supplied epoch — past last is legal, the entry need not
+// exist — and retains meta verbatim as the stream's floor metadata until a
+// later floor raise or removal. The state cell is untouched.
 func (w *Store) Install(stream, index, epoch uint64, meta []byte) error {
+	w.checkInit()
 	defer w.enterStreamOp(stream, "install").Store(false)
-	// The poison gate precedes every state answer (REQ-wal-poison-latch):
-	// a phantom-advanced floor after a failed sync must surface the
-	// latched error, never an already-compacted verdict.
 	if err := w.seg.poisonErr(); err != nil {
 		return err
 	}
@@ -320,23 +322,19 @@ func (w *Store) Install(stream, index, epoch uint64, meta []byte) error {
 // record exists, distinguishing an empty metadata payload from no
 // metadata at all.
 func (w *Store) FloorMeta(stream uint64) (meta []byte, ok bool, err error) {
-	if err := w.seg.poisonErr(); err != nil {
+	w.checkInit()
+	if err := w.seg.readErr(); err != nil {
 		return nil, false, err
 	}
 	_, _, meta, ok = w.ix.floorMeta(stream)
 	return meta, ok, nil
 }
 
-// SetFloor raises the stream's floor to index (docs/specs/wal.md §2):
-// at or below the current floor reports ErrCompacted; above the last
-// entry is a caller contract violation. The epoch at the floor is
-// resolved from the store's own entries and carried in the floor
-// record alongside meta — the caller's recovery summary at the floor,
-// retained and served back by FloorMeta exactly as an installation's
-// metadata is: recovery state whose log context is reclaimed must
-// ride the record that reclaims it. Raising the floor triggers
-// reclamation.
+// SetFloor raises the stream's floor to index: at or below the current floor
+// reports ErrCompacted; above the last entry panics as a caller contract
+// violation. Raising the floor triggers prefix segment reclamation.
 func (w *Store) SetFloor(stream uint64, index uint64, meta []byte) error {
+	w.checkInit()
 	defer w.enterStreamOp(stream, "set-floor").Store(false)
 	if err := w.seg.poisonErr(); err != nil {
 		return err
@@ -496,19 +494,14 @@ func (w *Store) refreshPins(rep pinReport) error {
 	return w.seg.writeBatch(rawSlab, items)
 }
 
-// Seal durably fences the stream (docs/specs/wal.md §2, REQ-wal-seal): the
-// seal record is flush-covered before Seal acks, and every subsequent
-// Append — entries or cell, either class — fails with ErrSealed, across
-// restarts, until the stream is removed. Reads, SetFloor, and Remove
-// stay legal: a fenced stream can still be drained, compacted, and
-// retired. Sealing an already-sealed stream is a no-op; sealing a
+// Seal durably fences the stream: the seal record is flush-covered before
+// Seal acks, and every subsequent Append or Install fails with ErrSealed,
+// across restarts, until the stream is removed. Reads, SetFloor, and Remove
+// stay legal. Sealing an already-sealed stream is a no-op; sealing a
 // never-written stream fences the id preemptively.
 func (w *Store) Seal(stream uint64) error {
+	w.checkInit()
 	defer w.enterStreamOp(stream, "seal").Store(false)
-	// The poison gate must precede the no-op check: a Seal whose flush
-	// failed leaves sealSeg set in memory with a possibly-phantom record
-	// — a retry hitting the no-op path would ack a fence the crash image
-	// may not carry (REQ-wal-seal, §8).
 	if err := w.seg.poisonErr(); err != nil {
 		return err
 	}
@@ -525,9 +518,6 @@ func (w *Store) Seal(stream uint64) error {
 		return err
 	}
 	w.ix.noteSeal(stream)
-	// Always flush: an unflushed seal would silently un-fence the stream
-	// at the next crash — the fencing half of chain-rebind must hold
-	// durably once acked.
 	return w.seg.sync(seq)
 }
 
@@ -536,9 +526,24 @@ func (w *Store) Seal(stream uint64) error {
 // records, and it reads as never-written. The closing reclamation pass
 // reclaims whatever the removal unblocked.
 func (w *Store) Remove(stream uint64) error {
-	defer w.enterStreamOp(stream, "remove").Store(false)
+	w.checkInit()
+	tok := w.enterStreamOp(stream, "remove")
+	retireToken := false
+	defer func() {
+		if retireToken {
+			// Delete the map entry so ephemeral stream IDs do not accumulate
+			// in streamOps while keeping tok == true so any concurrent racer
+			// that loaded tok before Delete still traps with a panic.
+			w.streamOps.Delete(stream)
+			return
+		}
+		tok.Store(false)
+	}()
 	if err := w.seg.poisonErr(); err != nil {
 		return err
+	}
+	if w.seg.isClosed() {
+		return ErrClosed
 	}
 	w.refreshMu.Lock()
 	seq, _, err := w.seg.writeSized(controlWireLen(w.seg.cipher != nil), func(buf []byte) []byte {
@@ -546,13 +551,12 @@ func (w *Store) Remove(stream uint64) error {
 	}, writeTouch{stream: stream, tombstone: true})
 	if err == nil {
 		w.ix.removeStream(stream)
+		retireToken = true
 	}
 	w.refreshMu.Unlock()
 	if err != nil {
 		return err
 	}
-	// Always flush: a lost tombstone silently resurrects the stream on
-	// reopen (removal is not reconstructible the way a lazy cell is).
 	if err := w.seg.sync(seq); err != nil {
 		return err
 	}
@@ -561,7 +565,8 @@ func (w *Store) Remove(stream uint64) error {
 
 // First returns the stream's first readable index (floor+1).
 func (w *Store) First(stream uint64) (uint64, error) {
-	if err := w.seg.poisonErr(); err != nil {
+	w.checkInit()
+	if err := w.seg.readErr(); err != nil {
 		return 0, err
 	}
 	return w.ix.firstIndex(stream), nil
@@ -570,7 +575,8 @@ func (w *Store) First(stream uint64) (uint64, error) {
 // Last returns the stream's last index (the floor itself when no entries
 // remain above it; 0 for a never-written stream).
 func (w *Store) Last(stream uint64) (uint64, error) {
-	if err := w.seg.poisonErr(); err != nil {
+	w.checkInit()
+	if err := w.seg.readErr(); err != nil {
 		return 0, err
 	}
 	return w.ix.lastIndex(stream), nil
@@ -579,7 +585,8 @@ func (w *Store) Last(stream uint64) (uint64, error) {
 // Epoch returns the epoch at index i (the floor answers from the floor
 // record; below it ErrCompacted, above last ErrUnavailable).
 func (w *Store) Epoch(stream, i uint64) (uint64, error) {
-	if err := w.seg.poisonErr(); err != nil {
+	w.checkInit()
+	if err := w.seg.readErr(); err != nil {
 		return 0, err
 	}
 	return w.ix.epoch(stream, i)
@@ -588,7 +595,8 @@ func (w *Store) Epoch(stream, i uint64) (uint64, error) {
 // Entries returns entries [lo, hi) with maxBytes accounted at each
 // entry's persisted size; the first entry is always included.
 func (w *Store) Entries(stream, lo, hi uint64, maxBytes int64) ([]Entry, error) {
-	if err := w.seg.poisonErr(); err != nil {
+	w.checkInit()
+	if err := w.seg.readErr(); err != nil {
 		return nil, err
 	}
 	return w.ix.entries(stream, lo, hi, maxBytes)
@@ -597,18 +605,19 @@ func (w *Store) Entries(stream, lo, hi uint64, maxBytes int64) ([]Entry, error) 
 // CellOf returns the stream's cell. A poisoned store errors: it must
 // never serve a cell whose backing record may be phantom.
 func (w *Store) CellOf(stream uint64) (Cell, bool, error) {
-	if err := w.seg.poisonErr(); err != nil {
+	w.checkInit()
+	if err := w.seg.readErr(); err != nil {
 		return Cell{}, false, err
 	}
 	c, ok := w.ix.cellOf(stream)
 	return c, ok, nil
 }
 
-// Sealed reports whether the stream is fenced (docs/specs/wal.md §2,
-// REQ-wal-seal) — the read-side view of the fence, so a consumer need
-// not probe with a side-effect-bearing Append.
+// Sealed reports whether the stream is fenced — the read-side view of the
+// fence, so a consumer need not probe with a side-effect-bearing Append.
 func (w *Store) Sealed(stream uint64) (bool, error) {
-	if err := w.seg.poisonErr(); err != nil {
+	w.checkInit()
+	if err := w.seg.readErr(); err != nil {
 		return false, err
 	}
 	return w.ix.isSealed(stream), nil
@@ -616,10 +625,10 @@ func (w *Store) Sealed(stream uint64) (bool, error) {
 
 // Streams returns the sorted ascending slice of all live (non-tombstoned)
 // stream identifiers currently holding any live state across entries, floor,
-// installation, state cell, or active/preemptive seal (docs/specs/wal.md §2,
-// REQ-wal-reads).
+// installation, state cell, or active/preemptive seal.
 func (w *Store) Streams() ([]uint64, error) {
-	if err := w.seg.poisonErr(); err != nil {
+	w.checkInit()
+	if err := w.seg.readErr(); err != nil {
 		return nil, err
 	}
 	return w.ix.streamsList(), nil
@@ -628,28 +637,33 @@ func (w *Store) Streams() ([]uint64, error) {
 // ScanLive captures an atomic point-in-time snapshot of all streams' live
 // entry ranges above their floors and delivers every live entry (floor, last]
 // in strictly ascending Index order per stream in a single sequential pass
-// across the referenced segments (docs/specs/wal.md §2, REQ-wal-reads).
-// Entry payloads are detached from internal scan buffers; if fn returns a
-// non-nil error, scanning stops immediately and returns that error.
-func (w *Store) ScanLive(fn func(stream uint64, ents []Entry) error) error {
-	if err := w.seg.poisonErr(); err != nil {
+// across the referenced segments. Entry payloads are detached from internal
+// scan buffers; if ctx is canceled or fn returns a non-nil error, scanning
+// stops immediately and returns that error.
+func (w *Store) ScanLive(ctx context.Context, fn func(stream uint64, ents []Entry) error) error {
+	w.checkInit()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := w.seg.readErr(); err != nil {
 		return err
 	}
-	return w.ix.scanLive(fn)
+	return w.ix.scanLive(ctx, fn)
 }
 
 // ReclaimBlockers reports the current count of sealed segments and appends
 // into dst[:0] the sorted ascending IDs of all non-tombstoned streams whose
 // non-superseded entries in the oldest sealed segment exceed their current
-// floor (docs/specs/wal.md §6.1, REQ-wal-reclaim-blockers). Streams
-// referencing the oldest sealed segment solely through stale metadata pins
-// are excluded.
+// floor. Streams referencing the oldest sealed segment solely through stale
+// metadata pins are excluded.
 func (w *Store) ReclaimBlockers(dst []uint64) (streams []uint64, sealedSegments int, err error) {
+	w.checkInit()
 	return w.seg.reclaimBlockers(dst)
 }
 
 // Stats snapshots the coarse accounting surface.
 func (w *Store) Stats() Stats {
+	w.checkInit()
 	var st Stats
 	w.seg.statsInto(&st)
 	return st
@@ -658,20 +672,20 @@ func (w *Store) Stats() Stats {
 // Close flushes any not-yet-flushed records (a clean Close therefore
 // makes lazy cell writes durable — except under UnsafeNoFsync) and
 // releases the store. On a poisoned store Close does NOT flush — it
-// releases what it can and returns the latched cause (docs/specs/wal.md
-// §8). Close is under the §7 caller contract: no call may still be in
-// flight when it begins.
+// releases what it can and returns the latched cause.
 func (w *Store) Close() error {
-	w.closeOnce.Do(func() {
-		if w.scrubStop != nil {
-			close(w.scrubStop)
-			<-w.scrubDone
-		}
-	})
-	w.scrubMu.Lock()
-	defer w.scrubMu.Unlock()
+	w.checkInit()
+	if w.scrubCancel != nil {
+		w.seg.closed.Store(true)
+		w.scrubCancel()
+		<-w.scrubDone
+	}
 	err := w.seg.close()
-	w.scrubBuf = nil
-	w.scrubTargets = nil
+	if w.scrubRan.Load() {
+		w.scrubSem <- struct{}{}
+		w.scrubBuf = nil
+		w.scrubTargets = nil
+		<-w.scrubSem
+	}
 	return err
 }

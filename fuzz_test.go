@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -181,8 +182,6 @@ func (f *memReadFile) Sync() error { return nil }
 
 func (f *memReadFile) TryLock() error { return nil }
 
-func (f *memReadFile) eof(n int) bool { return int64(n) >= f.r.Size() }
-
 // FuzzWalkSealedAndScanFinal fuzzes segment-header, chained-frame, seal-stamp,
 // and stamp-regression verification across arbitrary/forged byte images
 // (including frames forged with valid XXH3 digests over arbitrary payloads),
@@ -246,9 +245,10 @@ func FuzzWalkSealedAndScanFinal(f *testing.F) {
 		mfs := memReadFS{data: img}
 		const maxSz = 1 << 20
 		// Scrub (nil callbacks) vs replay (non-nil callbacks) must agree on
-		// acceptance and verified byte length.
-		vScrub, errScrub := walkSealed(mfs, "0000000000000001.seg", 1, maxSz, nil, &scratch, nil, nil, nil, nil, nil)
-		vReplay, errReplay := walkSealed(mfs, "0000000000000001.seg", 1, maxSz, nil, &scratch,
+		// acceptance and verified byte length, and every in-memory refutation
+		// must wrap ErrCorrupt.
+		vScrub, errScrub := walkSealed(context.Background(), mfs, "0000000000000001.seg", 1, maxSz, nil, &scratch, nil, nil, nil, nil, nil)
+		vReplay, errReplay := walkSealed(context.Background(), mfs, "0000000000000001.seg", 1, maxSz, nil, &scratch,
 			func(appendRec, int64, uint64, uint64) error { return nil },
 			func(floorRec) error { return nil },
 			func(uint64) error { return nil },
@@ -258,19 +258,91 @@ func FuzzWalkSealedAndScanFinal(f *testing.F) {
 		if (errScrub == nil) != (errReplay == nil) || (errScrub == nil && vScrub != vReplay) {
 			t.Fatalf("walkSealed scrub (%d, %v) != replay (%d, %v)", vScrub, errScrub, vReplay, errReplay)
 		}
+		if errScrub != nil && !errors.Is(errScrub, ErrCorrupt) {
+			t.Fatalf("walkSealed refutation did not wrap ErrCorrupt: %v", errScrub)
+		}
 		if len(img) >= headerLen {
+			activeEnd := int64(len(img))
+			if _, aerr := walkActivePrefix(context.Background(), mfs, "0000000000000001.seg", 1, activeEnd, maxSz, nil, &scratch); aerr != nil && !errors.Is(aerr, ErrCorrupt) {
+				t.Fatalf("walkActivePrefix refutation did not wrap ErrCorrupt: %v", aerr)
+			}
 			mf := &memReadFile{r: bytes.NewReader(img)}
 			initCap := min(len(img)-headerLen, 256)
 			initial := bytes.Clone(img[headerLen : headerLen+initCap])
-			_, _, _, _, err := scanFinal(mf, 1, 1, nil, initial, headerLen+initCap >= len(img),
+			_, _, _, _, err := scanFinal(context.Background(), mf, 1, 1, nil, initial, headerLen+initCap >= len(img),
 				func(appendRec, int64, uint64, uint64) error { return nil },
 				func(floorRec) error { return nil },
 				func(uint64) error { return nil },
 				func(uint64) error { return nil },
 				func(installRec) error { return nil },
 			)
-			if err != nil && errors.Is(err, io.EOF) {
-				t.Fatalf("scanFinal leaked raw io.EOF: %v", err)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					t.Fatalf("scanFinal leaked raw io.EOF: %v", err)
+				}
+				if !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("scanFinal refutation did not wrap ErrCorrupt: %v", err)
+				}
+			}
+		}
+
+		// Encrypted arm: exercise cipher header & AEAD authentication under
+		// walkSealed, walkActivePrefix, and scanFinal.
+		encCiph, cerr := newXAESCipher([32]byte(testEncKey(0x5a)), [xaesWalIDSize]byte{1, 2, 3, 4})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		defer encCiph.zero()
+		encImg := bytes.Clone(raw)
+		if ForgeDigest && len(encImg) >= headerLen+recHdrLen+1 {
+			binary.LittleEndian.PutUint64(encImg[0:8], segMagic)
+			binary.LittleEndian.PutUint16(encImg[8:10], formatVer)
+			encImg[10] &= 1
+			encImg[11] = 1
+			clear(encImg[12:16])
+			copy(encImg[walIDOff:walIDOff+xaesWalIDSize], encCiph.walID[:])
+			copy(encImg[keyCheckOff:keyCheckOff+xaesKeyCheckSize], encCiph.keyCheck[:])
+			binary.LittleEndian.PutUint64(encImg[epochOff:], 1)
+			maxPlen := len(encImg) - headerLen - recHdrLen
+			plen := int(binary.LittleEndian.Uint32(encImg[headerLen:])) % (maxPlen + 1)
+			if plen > 0 {
+				d := xxh3.HashSeed(encImg[headerLen+recHdrLen:headerLen+recHdrLen+plen], 1)
+				binary.LittleEndian.PutUint32(encImg[headerLen:], uint32(plen))
+				binary.LittleEndian.PutUint64(encImg[headerLen+4:], d)
+				binary.LittleEndian.PutUint64(encImg[sealOff:], uint64(headerLen+recHdrLen+plen))
+			}
+		}
+		emfs := memReadFS{data: encImg}
+		ev1, eerr1 := walkSealed(context.Background(), emfs, "0000000000000001.seg", 1, maxSz, encCiph, &scratch, nil, nil, nil, nil, nil)
+		ev2, eerr2 := walkSealed(context.Background(), emfs, "0000000000000001.seg", 1, maxSz, encCiph, &scratch,
+			func(appendRec, int64, uint64, uint64) error { return nil },
+			func(floorRec) error { return nil },
+			func(uint64) error { return nil },
+			func(uint64) error { return nil },
+			func(installRec) error { return nil },
+		)
+		if (eerr1 == nil) != (eerr2 == nil) || (eerr1 == nil && ev1 != ev2) {
+			t.Fatalf("encrypted walkSealed scrub (%d, %v) != replay (%d, %v)", ev1, eerr1, ev2, eerr2)
+		}
+		if eerr1 != nil && !errors.Is(eerr1, ErrCorrupt) {
+			t.Fatalf("encrypted walkSealed refutation did not wrap ErrCorrupt: %v", eerr1)
+		}
+		if len(encImg) >= headerLen {
+			if _, eaerr := walkActivePrefix(context.Background(), emfs, "0000000000000001.seg", 1, int64(len(encImg)), maxSz, encCiph, &scratch); eaerr != nil && !errors.Is(eaerr, ErrCorrupt) {
+				t.Fatalf("encrypted walkActivePrefix refutation did not wrap ErrCorrupt: %v", eaerr)
+			}
+			emf := &memReadFile{r: bytes.NewReader(encImg)}
+			initCap := min(len(encImg)-headerLen, 256)
+			initial := bytes.Clone(encImg[headerLen : headerLen+initCap])
+			_, _, _, _, err := scanFinal(context.Background(), emf, 1, 1, encCiph, initial, headerLen+initCap >= len(encImg),
+				func(appendRec, int64, uint64, uint64) error { return nil },
+				func(floorRec) error { return nil },
+				func(uint64) error { return nil },
+				func(uint64) error { return nil },
+				func(installRec) error { return nil },
+			)
+			if err != nil && !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("encrypted scanFinal refutation did not wrap ErrCorrupt: %v", err)
 			}
 		}
 	})
@@ -284,9 +356,9 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 	key1 := testEncKey(0x41)
 	key2 := testEncKey(0x42)
 
-	buildSeed := func(encKey *[32]byte, rotate bool) []byte {
+	buildSeed := func(encKey []byte, rotate bool) []byte {
 		dir := f.TempDir()
-		st, err := Open(dir, testOptions(Options{SegmentSize: 512, EncryptionKey: encKey}))
+		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512, EncryptionKey: encKey}))
 		if err != nil {
 			f.Fatal(err)
 		}
@@ -346,11 +418,11 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 			return
 		}
 		dir := t.TempDir()
-		segSize := int64(max(len(segBytes), headerLen+64))
+		segSize := max(int64(len(segBytes)), MinSegmentSize)
 		if err := os.WriteFile(filepath.Join(dir, "0000000000000001.seg"), segBytes, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		var encKey *[32]byte
+		var encKey []byte
 		switch mode % 3 {
 		case 0:
 			encKey = nil
@@ -369,7 +441,7 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 				copy(seg2[walIDOff:sealOff], segBytes[walIDOff:sealOff])
 			} else if encKey != nil {
 				seg2[11] = 1
-				c2, _ := newXAESCipher(*encKey, [xaesWalIDSize]byte{1, 2, 3})
+				c2, _ := newXAESCipher([32]byte(encKey), [xaesWalIDSize]byte{1, 2, 3})
 				copy(seg2[walIDOff:walIDOff+xaesWalIDSize], c2.walID[:])
 				copy(seg2[keyCheckOff:keyCheckOff+xaesKeyCheckSize], c2.keyCheck[:])
 			}
@@ -386,7 +458,7 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 			if segEncrypted != hasKey {
 				wantInvalidKey = true
 			} else if segEncrypted && hasKey {
-				wantCiph, cerr := newXAESCipher(*encKey, [xaesWalIDSize]byte(segBytes[walIDOff:walIDOff+xaesWalIDSize]))
+				wantCiph, cerr := newXAESCipher([32]byte(encKey), [xaesWalIDSize]byte(segBytes[walIDOff:walIDOff+xaesWalIDSize]))
 				if cerr == nil && !wantCiph.verifyKeyCheck(segBytes[keyCheckOff:keyCheckOff+xaesKeyCheckSize]) {
 					wantInvalidKey = true
 				}
@@ -397,10 +469,10 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 		if (mode & 8) != 0 {
 			cacheBytes = 64 << 10
 		}
-		sum, ierr := Inspect(dir, testOptions(Options{
+		sum, ierr := Inspect(context.Background(), dir, testOptions(Options{
 			EncryptionKey: encKey,
 		}))
-		st, err := Open(dir, testOptions(Options{
+		st, err := Open(context.Background(), dir, testOptions(Options{
 			SegmentSize:   segSize,
 			CacheBytes:    cacheBytes,
 			EncryptionKey: encKey,
@@ -443,7 +515,7 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 					id, ss, last, first-1, sealed, cell, hasCell)
 			}
 		}
-		_, _ = st.Scrub()
+		_, _ = st.Scrub(context.Background())
 		if last, err := st.Last(1); err == nil {
 			if first, ferr := st.First(1); ferr == nil && last >= first {
 				_, _ = st.Entries(1, first, min(last+1, first+16), 4096)

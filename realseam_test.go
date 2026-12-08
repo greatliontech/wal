@@ -4,6 +4,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"os"
 	"runtime"
@@ -33,7 +34,7 @@ func realSeamTempDir(t *testing.T, pattern string) string {
 // evidence on a persistent backing device (/var/tmp on Unix, never tmpfs).
 func TestRealSeamSmoke(t *testing.T) {
 	dir := realSeamTempDir(t, "wal-realseam-*")
-	st, err := Open(dir, Options{SegmentSize: 4 << 10})
+	st, err := Open(context.Background(), dir, Options{SegmentSize: 4 << 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +44,7 @@ func TestRealSeamSmoke(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	st, err = Open(dir, Options{SegmentSize: 4 << 10})
+	st, err = Open(context.Background(), dir, Options{SegmentSize: 4 << 10})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -61,7 +62,7 @@ func TestRealSeamVectoredPwritevAndMaxIov(t *testing.T) {
 	dir := realSeamTempDir(t, "wal-realseam-vec-*")
 
 	opts := Options{SegmentSize: 4 << 20, CacheBytes: -1}
-	st, err := Open(dir, opts)
+	st, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +93,7 @@ func TestRealSeamVectoredPwritevAndMaxIov(t *testing.T) {
 		_ = st.Close()
 		t.Fatalf("append rotation 2MiB: %v", err)
 	}
-	if rep, err := st.Scrub(); err != nil || rep.Segments < 1 || len(rep.Findings) != 0 {
+	if rep, err := st.Scrub(context.Background()); err != nil || rep.Segments < 1 || len(rep.Findings) != 0 {
 		_ = st.Close()
 		t.Fatalf("scrub: (%+v, %v)", rep, err)
 	}
@@ -100,7 +101,7 @@ func TestRealSeamVectoredPwritevAndMaxIov(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st2, err := Open(dir, opts)
+	st2, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}

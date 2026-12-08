@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -34,7 +35,7 @@ func TestAsyncAppendAckAfterFlushOnly(t *testing.T) {
 		pipe bool
 	}{{"wave", false}, {"pipe", true}} {
 		t.Run(mode.name, func(t *testing.T) {
-			st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10, Pipe: mode.pipe}))
+			st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10, Pipe: mode.pipe}))
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -78,7 +79,7 @@ func TestAsyncAppendAloneMakesProgress(t *testing.T) {
 		pipe bool
 	}{{"wave", false}, {"pipe", true}} {
 		t.Run(mode.name, func(t *testing.T) {
-			st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10, Pipe: mode.pipe}))
+			st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10, Pipe: mode.pipe}))
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -106,7 +107,7 @@ func TestAsyncAppendAloneMakesProgress(t *testing.T) {
 // 1's release must resolve A alone, with wave 2 (B's) parked to
 // hold the observation window open deterministically.
 func TestAsyncAppendCompletionCoversOnlyFlushed(t *testing.T) {
-	st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -163,7 +164,7 @@ func TestAsyncAppendCompletionCoversOnlyFlushed(t *testing.T) {
 // entailed ordering, pinned). Interleaved across streams from one
 // caller (same-stream serialization is the caller's).
 func TestAsyncAppendCompletionOrder(t *testing.T) {
-	st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 64 << 10}))
+	st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 64 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -311,7 +312,7 @@ func TestAsyncAppendCrossStreamPoisonCompletesOutstanding(t *testing.T) {
 // completion is a §7 caller breach — loud and safe, never silent:
 // the completion resolves ErrClosed, no durability ack.
 func TestAsyncAppendCloseFailsOutstanding(t *testing.T) {
-	st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -350,7 +351,7 @@ func TestAsyncAppendCloseFailsOutstanding(t *testing.T) {
 // one group's stream seals while sibling groups' async traffic is
 // in flight on the same store.
 func TestAsyncAppendCompletionsSurviveCrossStreamSeal(t *testing.T) {
-	st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -431,49 +432,59 @@ func TestAsyncAppendCompletionsSurviveCrossStreamSeal(t *testing.T) {
 //     exploration under the dst toolchain).
 
 func TestCloseStraddleSyncStageFailsLoud(t *testing.T) {
-	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if err := st.Append(9, []Entry{ent(1, 1, []byte{1}), ent(2, 1, []byte{2}), ent(3, 1, []byte{3})}, nil, Durable); err != nil {
-		t.Fatalf("seed append: %v", err)
-	}
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	st.syncGate = func() {
-		once.Do(func() {
-			close(entered)
-			<-release
+	for _, mode := range []struct {
+		name string
+		pipe bool
+	}{{"wave", false}, {"pipe", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10, Pipe: mode.pipe}))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			if err := st.Append(9, []Entry{ent(1, 1, []byte{1}), ent(2, 1, []byte{2}), ent(3, 1, []byte{3})}, nil, Durable); err != nil {
+				t.Fatalf("seed append: %v", err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			st.syncGate = func() {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+			var appendErr error
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				appendErr = st.Append(9, []Entry{ent(4, 1, []byte{4})}, nil, Durable)
+			}()
+			<-entered // record 4 written; durability wave pending
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			close(release)
+			wg.Wait()
+			if !errors.Is(appendErr, ErrClosed) {
+				t.Fatalf("straddled append = %v, want ErrClosed (loud, no ack)", appendErr)
+			}
+			if st.Poisoned() {
+				t.Fatal("straddled Close poisoned the store instead of returning ErrClosed cleanly")
+			}
+			// The record was written before Close's final flush, so it is
+			// durable — the loud failure withheld the ACK, not the bytes.
+			st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10, Pipe: mode.pipe}))
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+			last, err := st2.Last(9)
+			if err != nil || last != 4 {
+				t.Fatalf("reopen last = %d, %v; want 4 (written before Close's flush)", last, err)
+			}
 		})
-	}
-	var appendErr error
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		appendErr = st.Append(9, []Entry{ent(4, 1, []byte{4})}, nil, Durable)
-	}()
-	<-entered // record 4 written; durability wave pending
-	if err := st.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-	close(release)
-	wg.Wait()
-	if !errors.Is(appendErr, ErrClosed) {
-		t.Fatalf("straddled append = %v, want ErrClosed (loud, no ack)", appendErr)
-	}
-	// The record was written before Close's final flush, so it is
-	// durable — the loud failure withheld the ACK, not the bytes.
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	defer func() { _ = st2.Close() }()
-	last, err := st2.Last(9)
-	if err != nil || last != 4 {
-		t.Fatalf("reopen last = %d, %v; want 4 (written before Close's flush)", last, err)
 	}
 }
 
@@ -484,7 +495,7 @@ func TestCloseWaitsOutInFlightFlush(t *testing.T) {
 	// NoSyncFS elides exactly that flush — under it a broken fence is
 	// unobservable. EBADF comes from fd validity, not the medium, so
 	// the tempdir is fine.
-	st, err := Open(dir, Options{SegmentSize: 4 << 10, FS: ConfinedFS(os.TempDir(), OSFS())})
+	st, err := Open(context.Background(), dir, Options{SegmentSize: 4 << 10, FS: ConfinedFS(os.TempDir(), OSFS())})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -532,7 +543,7 @@ func TestCloseWaitsOutInFlightFlush(t *testing.T) {
 	if appendErr != nil {
 		t.Fatalf("append under a fenced close = %v, want clean ack (its flush ran on a live fd)", appendErr)
 	}
-	st2, err := Open(dir, Options{SegmentSize: 4 << 10, FS: ConfinedFS(os.TempDir(), OSFS())})
+	st2, err := Open(context.Background(), dir, Options{SegmentSize: 4 << 10, FS: ConfinedFS(os.TempDir(), OSFS())})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -632,7 +643,7 @@ func TestFlushProgressProperty(t *testing.T) {
 	}{{"wave", false}, {"pipe", true}} {
 		t.Run(mode.name, func(t *testing.T) {
 			rapid.Check(t, func(rt *rapid.T) {
-				st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 1 << 20, Pipe: mode.pipe}))
+				st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 1 << 20, Pipe: mode.pipe}))
 				if err != nil {
 					rt.Fatalf("open: %v", err)
 				}
@@ -676,7 +687,7 @@ func TestFlushProgressConcurrentBurst(t *testing.T) {
 		pipe bool
 	}{{"wave", false}, {"pipe", true}} {
 		t.Run(mode.name, func(t *testing.T) {
-			st, err := Open(testStoreDir(t), testOptions(Options{SegmentSize: 1 << 20, Pipe: mode.pipe}))
+			st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 1 << 20, Pipe: mode.pipe}))
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -729,7 +740,7 @@ func TestAppendAsyncEncryptedPipeProperty(t *testing.T) {
 			Pipe:          rapid.Bool().Draw(rt, "pipe"),
 			EncryptionKey: key,
 		})
-		st, err := Open(dir, opts)
+		st, err := Open(context.Background(), dir, opts)
 		if err != nil {
 			rt.Fatalf("Open: %v", err)
 		}
@@ -822,7 +833,7 @@ func TestAppendAsyncEncryptedPipeProperty(t *testing.T) {
 			}
 		}
 
-		if _, err := st.Scrub(); err != nil {
+		if _, err := st.Scrub(context.Background()); err != nil {
 			rt.Fatalf("Scrub: %v", err)
 		}
 		if err := st.Close(); err != nil {
@@ -831,13 +842,13 @@ func TestAppendAsyncEncryptedPipeProperty(t *testing.T) {
 		closed = true
 
 		// Wrong key must fail with ErrInvalidKey before reopening with the right key.
-		wrongKey := *key
+		wrongKey := bytes.Clone(key)
 		wrongKey[0] ^= 0xff
-		if _, err := Open(dir, testOptions(Options{SegmentSize: 1024, EncryptionKey: &wrongKey})); !errors.Is(err, ErrInvalidKey) {
+		if _, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1024, EncryptionKey: wrongKey})); !errors.Is(err, ErrInvalidKey) {
 			rt.Fatalf("Open with wrong key = %v, want ErrInvalidKey", err)
 		}
 
-		st2, err := Open(dir, opts)
+		st2, err := Open(context.Background(), dir, opts)
 		if err != nil {
 			rt.Fatalf("Reopen: %v", err)
 		}
@@ -991,7 +1002,7 @@ func TestOversizedAppendVectoredAndPooledStoreLifecycle(t *testing.T) {
 			CacheBytes:  -1,
 			FS:          NoSyncFS(vfs), // exercises NoSyncFS -> steppedVectoredFile unwrapping!
 		}
-		st, err := Open(dir, opts)
+		st, err := Open(context.Background(), dir, opts)
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
@@ -1040,20 +1051,20 @@ func TestOversizedAppendVectoredAndPooledStoreLifecycle(t *testing.T) {
 			t.Fatalf("Entries(1) = (len=%d, err=%v)", len(got1), err)
 		}
 		scanCount := 0
-		if err := st.ScanLive(func(_ uint64, ents []Entry) error {
+		if err := st.ScanLive(context.Background(), func(_ uint64, ents []Entry) error {
 			scanCount += len(ents)
 			return nil
 		}); err != nil || scanCount != 2121 {
 			t.Fatalf("ScanLive = (count=%d, err=%v)", scanCount, err)
 		}
-		if rep, err := st.Scrub(); err != nil || len(rep.Findings) != 0 {
+		if rep, err := st.Scrub(context.Background()); err != nil || len(rep.Findings) != 0 {
 			t.Fatalf("Scrub = (%+v, %v)", rep, err)
 		}
 		if err := st.Close(); err != nil {
 			t.Fatalf("close: %v", err)
 		}
 
-		st2, err := Open(dir, opts)
+		st2, err := Open(context.Background(), dir, opts)
 		if err != nil {
 			t.Fatalf("reopen: %v", err)
 		}
@@ -1103,7 +1114,7 @@ func TestOversizedAppendVectoredAndPooledStoreLifecycle(t *testing.T) {
 
 	// 5. Encrypted and non-vectored oversized framing across pool buckets (64 KiB+1 .. >16 MiB unpooled)
 	// plus oversized SetFloor / Install metadata (> 64 KiB).
-	for _, encKey := range []*[32]byte{nil, testEncKey(0x88)} {
+	for _, encKey := range [][]byte{nil, testEncKey(0x88)} {
 		mode := "non-vectored-plain"
 		if encKey != nil {
 			mode = "encrypted"
@@ -1118,7 +1129,7 @@ func TestOversizedAppendVectoredAndPooledStoreLifecycle(t *testing.T) {
 				EncryptionKey: encKey,
 				FS:            vfs,
 			}
-			st, err := Open(dir, opts)
+			st, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -1148,7 +1159,7 @@ func TestOversizedAppendVectoredAndPooledStoreLifecycle(t *testing.T) {
 				t.Fatalf("close: %v", err)
 			}
 
-			st2, err := Open(dir, opts)
+			st2, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}
@@ -1172,7 +1183,7 @@ func TestOversizedAppendVectoredAndPooledStoreLifecycle(t *testing.T) {
 // the store honoring both durability classes on cell-only appends.
 func TestLazyCellNoFlush(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1228,7 +1239,7 @@ func TestWindowGate(t *testing.T) {
 // Mutation pin: reverting the replay fold to last-record-wins fails this.
 func TestCellRevisionBeatsFileOrder(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1252,7 +1263,7 @@ func TestCellRevisionBeatsFileOrder(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1297,7 +1308,7 @@ func TestWindowResolution(t *testing.T) {
 // across a crash.
 func TestUnsafeNoFsync(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20, UnsafeNoFsync: true, Prewarm: true}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20, UnsafeNoFsync: true, Prewarm: true}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -1312,7 +1323,7 @@ func TestUnsafeNoFsync(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20, UnsafeNoFsync: true}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20, UnsafeNoFsync: true}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1331,7 +1342,7 @@ func TestUnsafeNoFsync(t *testing.T) {
 func TestCellRevisionOrderProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		dir := testStoreDir(t)
-		st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20}))
+		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20}))
 		if err != nil {
 			rt.Fatalf("open: %v", err)
 		}
@@ -1385,7 +1396,7 @@ func TestCellRevisionOrderProperty(t *testing.T) {
 			rt.Fatalf("close: %v", err)
 		}
 		st = nil
-		st2, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20}))
+		st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20}))
 		if err != nil {
 			rt.Fatalf("reopen: %v", err)
 		}
@@ -1437,7 +1448,7 @@ func (f delaySyncFile) Datasync() error {
 // far outside it.
 func TestWaveFormationCoalescesLockstepRounds(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{
+	st, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize: 1 << 20,
 		FS:          delaySyncFS{FS: testFS(), d: 4 * time.Millisecond},
 	}))
@@ -1491,7 +1502,7 @@ func TestWaveFormationDeadlineBoundsTrickle(t *testing.T) {
 		t.Skip("wall-clock bound; the race runtime distorts both exits")
 	}
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{
+	st, err := Open(context.Background(), dir, testOptions(Options{
 		SegmentSize: 1 << 20,
 		FS:          delaySyncFS{FS: testFS(), d: time.Millisecond},
 	}))

@@ -32,6 +32,7 @@ package wal
 // occurrences; the cell sweep's classes both appear well inside 250.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -98,82 +99,93 @@ func TestDSTExploreCloseSweep(t *testing.T) {
 	if testing.Short() {
 		t.Skip("exploration sweep: off the -short path")
 	}
-	const seed = 2
-	classes := map[string]int{}
-	sut := func() error {
-		var failErr error
-		simulation.Host("db", func() {
-			simulation.Process("wal", func() {
-				// Real FS, real flushes: the fd-fence axis (a flush meeting
-				// a closed descriptor poisons as a fake device fault) is
-				// unobservable under an elided sync.
-				st, err := Open("/wal", Options{SegmentSize: 4 << 10})
-				if err != nil {
-					failErr = fmt.Errorf("open: %w", err)
-					return
-				}
-				if err := st.Append(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
-					failErr = fmt.Errorf("seed append: %w", err)
-					return
-				}
-				var appendErr, closeErr error
-				start := make(chan struct{})
-				done := make(chan struct{}, 2)
-				go func() {
-					<-start
-					closeErr = st.Close()
-					done <- struct{}{}
-				}()
-				go func() {
-					<-start
-					appendErr = st.Append(9, []Entry{ent(2, 1, []byte{2})}, nil, Durable)
-					done <- struct{}{}
-				}()
-				close(start)
-				<-done
-				<-done
-				if closeErr != nil {
-					failErr = fmt.Errorf("close: %w", closeErr)
-					return
-				}
-				st2, err := Open("/wal", Options{SegmentSize: 4 << 10})
-				if err != nil {
-					failErr = fmt.Errorf("reopen: %w", err)
-					return
-				}
-				last, lastErr := st2.Last(9)
-				if err := st2.Close(); err != nil && failErr == nil {
-					failErr = fmt.Errorf("reopen close: %w", err)
-				}
-				// Classify only clean schedules: a failing schedule is
-				// reported through its replayable Failure, and presence
-				// counts must witness HEALTHY coverage of each window.
-				if failErr != nil {
-					return
-				}
-				if lastErr != nil {
-					failErr = fmt.Errorf("last: %w", lastErr)
-					return
-				}
-				switch {
-				case appendErr == nil && last == 2:
-					classes["clean-ack"]++
-				case errors.Is(appendErr, ErrClosed) && last == 2:
-					classes["sync-straddle"]++
-				case errors.Is(appendErr, ErrClosed) && last == 1:
-					classes["write-refusal"]++
-				default:
-					// Acked-but-lost, a non-ErrClosed failure (a poison
-					// latch from a self-inflicted fault), or an impossible
-					// last index.
-					failErr = fmt.Errorf("unexpected appendErr=%v last=%d", appendErr, last)
-				}
-			})
+	for _, mode := range []struct {
+		name string
+		pipe bool
+	}{{"wave", false}, {"pipe", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			const seed = 2
+			classes := map[string]int{}
+			sut := func() error {
+				var failErr error
+				simulation.Host("db", func() {
+					simulation.Process("wal", func() {
+						// Real FS, real flushes: the fd-fence axis (a flush meeting
+						// a closed descriptor poisons as a fake device fault) is
+						// unobservable under an elided sync.
+						st, err := Open(context.Background(), "/wal", Options{SegmentSize: 4 << 10, Pipe: mode.pipe})
+						if err != nil {
+							failErr = fmt.Errorf("open: %w", err)
+							return
+						}
+						if err := st.Append(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
+							failErr = fmt.Errorf("seed append: %w", err)
+							return
+						}
+						var appendErr, closeErr error
+						start := make(chan struct{})
+						done := make(chan struct{}, 2)
+						go func() {
+							<-start
+							closeErr = st.Close()
+							done <- struct{}{}
+						}()
+						go func() {
+							<-start
+							appendErr = st.Append(9, []Entry{ent(2, 1, []byte{2})}, nil, Durable)
+							done <- struct{}{}
+						}()
+						close(start)
+						<-done
+						<-done
+						if closeErr != nil {
+							failErr = fmt.Errorf("close: %w", closeErr)
+							return
+						}
+						if st.Poisoned() {
+							failErr = errors.New("Close-straddled store poisoned itself")
+							return
+						}
+						st2, err := Open(context.Background(), "/wal", Options{SegmentSize: 4 << 10, Pipe: mode.pipe})
+						if err != nil {
+							failErr = fmt.Errorf("reopen: %w", err)
+							return
+						}
+						last, lastErr := st2.Last(9)
+						if err := st2.Close(); err != nil && failErr == nil {
+							failErr = fmt.Errorf("reopen close: %w", err)
+						}
+						// Classify only clean schedules: a failing schedule is
+						// reported through its replayable Failure, and presence
+						// counts must witness HEALTHY coverage of each window.
+						if failErr != nil {
+							return
+						}
+						if lastErr != nil {
+							failErr = fmt.Errorf("last: %w", lastErr)
+							return
+						}
+						switch {
+						case appendErr == nil && last == 2:
+							classes["clean-ack"]++
+						case errors.Is(appendErr, ErrClosed) && last == 2:
+							classes["sync-straddle"]++
+						case errors.Is(appendErr, ErrClosed) && last == 1:
+							classes["write-refusal"]++
+						default:
+							// Acked-but-lost, a non-ErrClosed failure (a poison
+							// latch from a self-inflicted fault), or an impossible
+							// last index.
+							failErr = fmt.Errorf("unexpected appendErr=%v last=%d", appendErr, last)
+						}
+					})
+				})
+				return failErr
+			}
+			res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 2000}, sut)
+			sweepReport(t, seed, res, classes, []string{"clean-ack", "sync-straddle", "write-refusal"})
 		})
-		return failErr
 	}
-	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 2000}, sut)
-	sweepReport(t, seed, res, classes, []string{"clean-ack", "sync-straddle", "write-refusal"})
 }
 
 // TestDSTExploreCellRefreshSweep: the stale pin-refresh relocation
@@ -220,7 +232,7 @@ func TestDSTExploreCellRefreshSweep(t *testing.T) {
 				// integrity, not fd validity, and the smaller access
 				// footprint keeps the run inside the trace budgets.
 				opts := Options{SegmentSize: segSize, FS: NoSyncFS(OSFS())}
-				st, err := Open("/wal", opts)
+				st, err := Open(context.Background(), "/wal", opts)
 				if err != nil {
 					failErr = fmt.Errorf("open: %w", err)
 					return
@@ -291,7 +303,7 @@ func TestDSTExploreCellRefreshSweep(t *testing.T) {
 					failErr = fmt.Errorf("close: %w", err)
 					return
 				}
-				st2, err := Open("/wal", opts)
+				st2, err := Open(context.Background(), "/wal", opts)
 				if err != nil {
 					failErr = fmt.Errorf("reopen: %w", err)
 					return
@@ -347,7 +359,7 @@ func TestDSTExploreSameStreamRewindReadSweep(t *testing.T) {
 					CacheBytes:  900,
 					FS:          NoSyncFS(OSFS()),
 				}
-				st, err := Open("/wal", opts)
+				st, err := Open(context.Background(), "/wal", opts)
 				if err != nil {
 					failErr = fmt.Errorf("open: %w", err)
 					return
@@ -444,7 +456,7 @@ func TestDSTExploreSameStreamReclaimReadSweep(t *testing.T) {
 					CacheBytes:  -1,
 					FS:          NoSyncFS(OSFS()),
 				}
-				st, err := Open("/wal", opts)
+				st, err := Open(context.Background(), "/wal", opts)
 				if err != nil {
 					failErr = fmt.Errorf("open: %w", err)
 					return
@@ -538,7 +550,7 @@ func TestDSTExploreScanLiveReclaimSweep(t *testing.T) {
 					CacheBytes:  -1,
 					FS:          NoSyncFS(OSFS()),
 				}
-				st, err := Open("/wal", opts)
+				st, err := Open(context.Background(), "/wal", opts)
 				if err != nil {
 					failErr = fmt.Errorf("open: %w", err)
 					return
@@ -573,7 +585,7 @@ func TestDSTExploreScanLiveReclaimSweep(t *testing.T) {
 				done := make(chan struct{}, 2)
 				go func() {
 					<-start
-					scanErr = st.ScanLive(func(stream uint64, ents []Entry) error {
+					scanErr = st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
 						if stream == 1 {
 							got1 = append(got1, ents...)
 						}

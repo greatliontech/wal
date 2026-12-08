@@ -3,6 +3,7 @@
 package wal
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -47,7 +48,7 @@ func TestDarwinSyncAndNoFullFsyncPropagation(t *testing.T) {
 		if noFull {
 			dir = filepath.Join(root, "sub-nofull")
 		}
-		st, err := Open(dir, Options{
+		st, err := Open(context.Background(), dir, Options{
 			SegmentSize: 4 << 10,
 			NoFullFsync: noFull,
 			FS:          ConfinedFS(root, OSFS()),

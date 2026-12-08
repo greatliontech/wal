@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"sync"
 
@@ -24,9 +23,9 @@ const (
 
 	walKeyCheckDomain = "greatliontech-wal-v1-keycheck"
 	walAADMagic       = "wal1"
-)
 
-var errAuthFailed = errors.New("wal: record ciphertext authentication failed")
+	errAuthFailed Error = "wal: record ciphertext authentication failed"
+)
 
 type xaesScratch struct {
 	nonce [xaesNonceSize]byte

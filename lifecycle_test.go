@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"errors"
 	"math"
 	"path/filepath"
@@ -15,7 +16,7 @@ import (
 // and appends continue contiguously above the installed floor.
 func TestInstallContract(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +48,7 @@ func TestInstallContract(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	st, err = Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -70,7 +71,7 @@ func TestInstallContract(t *testing.T) {
 // appends or a newer installation (REQ-wal-install).
 func TestInstallReplayOrderRobust(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +97,7 @@ func TestInstallReplayOrderRobust(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	st, err = Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -132,7 +133,7 @@ func TestFloorMetaFoldIsIndexGated(t *testing.T) {
 // re-emission of the floor carries the summary with it.
 func TestFloorMetaSupersedesInstallMeta(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +152,7 @@ func TestFloorMetaSupersedesInstallMeta(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	st, err = Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err = Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -172,7 +173,7 @@ func TestInstallReopenReclamationAndZeroTombstone(t *testing.T) {
 	t.Run("no-wedge-after-pin-advance", func(t *testing.T) {
 		dir := testStoreDir(t)
 		opts := testOptions(Options{SegmentSize: 1024})
-		st, err := Open(dir, opts)
+		st, err := Open(context.Background(), dir, opts)
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
@@ -188,7 +189,7 @@ func TestInstallReopenReclamationAndZeroTombstone(t *testing.T) {
 		if err := st.Close(); err != nil {
 			t.Fatalf("close: %v", err)
 		}
-		st, err = Open(dir, opts)
+		st, err = Open(context.Background(), dir, opts)
 		if err != nil {
 			t.Fatalf("reopen: %v", err)
 		}
@@ -213,7 +214,7 @@ func TestInstallReopenReclamationAndZeroTombstone(t *testing.T) {
 	t.Run("remove-stream-zero-preserves-live-install", func(t *testing.T) {
 		dir := testStoreDir(t)
 		opts := testOptions(Options{SegmentSize: 1024, PoolDepth: -1})
-		st, err := Open(dir, opts)
+		st, err := Open(context.Background(), dir, opts)
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
@@ -232,7 +233,7 @@ func TestInstallReopenReclamationAndZeroTombstone(t *testing.T) {
 		if err := st.Close(); err != nil {
 			t.Fatalf("close: %v", err)
 		}
-		st, err = Open(dir, opts)
+		st, err = Open(context.Background(), dir, opts)
 		if err != nil {
 			t.Fatalf("reopen: %v", err)
 		}
@@ -256,7 +257,7 @@ func TestInstallReopenReclamationAndZeroTombstone(t *testing.T) {
 			t.Fatalf("close 2: %v", err)
 		}
 
-		st2, err := Open(dir, opts)
+		st2, err := Open(context.Background(), dir, opts)
 		if err != nil {
 			t.Fatalf("reopen after Remove(0) failed (lost Install record): %v", err)
 		}
@@ -280,7 +281,7 @@ func TestInstallReopenReclamationAndZeroTombstone(t *testing.T) {
 // tombstone-dead and reclamation proceeds.
 func TestRemoveUnpinsSegments(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -341,7 +342,7 @@ func TestRemoveUnpinsSegments(t *testing.T) {
 // behind it — forever.
 func TestRemoveSameSegmentEntriesReclaim(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -379,7 +380,9 @@ func TestRemoveSameSegmentEntriesReclaim(t *testing.T) {
 // (REQ-wal-tombstone-final).
 func TestRemoveReopenFreshAndRecreate(t *testing.T) {
 	dir := testStoreDir(t)
-	open := func() (*Store, error) { return Open(dir, testOptions(Options{SegmentSize: testSegSize})) }
+	open := func() (*Store, error) {
+		return Open(context.Background(), dir, testOptions(Options{SegmentSize: testSegSize}))
+	}
 	st, err := open()
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -449,7 +452,7 @@ func TestRemoveReopenFreshAndRecreate(t *testing.T) {
 // life, not just dead records).
 func TestRecreatedLifeSurvivesReclaim(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -496,7 +499,7 @@ func TestRecreatedLifeSurvivesReclaim(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 512}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -513,7 +516,7 @@ func TestRecreatedLifeSurvivesReclaim(t *testing.T) {
 // lands (record before tombstone, which replay then kills).
 func TestRemoveExcludesPinRefresh(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -565,7 +568,7 @@ func TestRemoveExcludesPinRefresh(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -587,7 +590,7 @@ func TestRemoveExcludesPinRefresh(t *testing.T) {
 // legal; a removed-then-recreated stream is unsealed.
 func TestSealFencesAppends(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -627,7 +630,7 @@ func TestSealFencesAppends(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -650,7 +653,7 @@ func TestSealFencesAppends(t *testing.T) {
 // ever carried data.
 func TestSealPreemptive(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -677,7 +680,7 @@ func TestSealPreemptive(t *testing.T) {
 // SetFloor racing a Remove — driven directly here.
 func TestRemoveExcludesSealRefresh(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -700,7 +703,7 @@ func TestRemoveExcludesSealRefresh(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -717,7 +720,7 @@ func TestRemoveExcludesSealRefresh(t *testing.T) {
 // reclamation and a reopen.
 func TestSealPinRefreshUnblocksReclamation(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -762,7 +765,7 @@ func TestSealPinRefreshUnblocksReclamation(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	st2, err := Open(dir, testOptions(Options{SegmentSize: 320}))
+	st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 320}))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}

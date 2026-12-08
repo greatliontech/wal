@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -158,7 +159,7 @@ func TestReclamationErrorDoesNotLatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := testStoreDir(t)
 			ffs := newFaultFS()
-			st, err := Open(dir, Options{SegmentSize: 320, FS: ffs})
+			st, err := Open(context.Background(), dir, Options{SegmentSize: 320, FS: ffs})
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -204,7 +205,7 @@ func TestReclamationErrorDoesNotLatch(t *testing.T) {
 			if err := st.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			st2, err := Open(dir, Options{SegmentSize: 320, FS: ffs})
+			st2, err := Open(context.Background(), dir, Options{SegmentSize: 320, FS: ffs})
 			if err != nil {
 				t.Fatalf("reopen after interrupted reclamation: %v", err)
 			}
@@ -279,7 +280,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := Open(dir, Options{SegmentSize: 1 << 20, FS: f}); err == nil || !strings.Contains(err.Error(), "injected") {
+	if _, err := Open(context.Background(), dir, Options{SegmentSize: 1 << 20, FS: f}); err == nil || !strings.Contains(err.Error(), "injected") {
 		t.Fatalf("first-level dirsync fault: open = %v, want the injected refusal", err)
 	}
 
@@ -293,7 +294,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := Open(dir, Options{SegmentSize: 1 << 20, FS: f}); err == nil || !strings.Contains(err.Error(), "injected") {
+	if _, err := Open(context.Background(), dir, Options{SegmentSize: 1 << 20, FS: f}); err == nil || !strings.Contains(err.Error(), "injected") {
 		t.Fatalf("ancestor dirsync fault: open = %v, want the injected refusal", err)
 	}
 
@@ -308,7 +309,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 		}
 		return nil
 	})
-	st, err := Open(dir, Options{SegmentSize: 1 << 20, FS: f})
+	st, err := Open(context.Background(), dir, Options{SegmentSize: 1 << 20, FS: f})
 	if err != nil {
 		t.Fatalf("unopenable ancestor above the first level must be best-effort: %v", err)
 	}
@@ -323,7 +324,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := Open(dir, Options{SegmentSize: 1 << 20, FS: f}); err == nil || !strings.Contains(err.Error(), "injected") {
+	if _, err := Open(context.Background(), dir, Options{SegmentSize: 1 << 20, FS: f}); err == nil || !strings.Contains(err.Error(), "injected") {
 		t.Fatalf("first-level open fault: open = %v, want the injected refusal", err)
 	}
 
@@ -337,7 +338,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := Open(dir, Options{SegmentSize: 1 << 20, FS: f}); err == nil || !strings.Contains(err.Error(), "injected") {
+	if _, err := Open(context.Background(), dir, Options{SegmentSize: 1 << 20, FS: f}); err == nil || !strings.Contains(err.Error(), "injected") {
 		t.Fatalf("first-level close fault: open = %v, want the injected refusal", err)
 	}
 	base, dir = mk(t)
@@ -348,7 +349,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 		}
 		return nil
 	})
-	st, err = Open(dir, Options{SegmentSize: 1 << 20, FS: f})
+	st, err = Open(context.Background(), dir, Options{SegmentSize: 1 << 20, FS: f})
 	if err != nil {
 		t.Fatalf("ancestor close fault above the first level must be best-effort: %v", err)
 	}
@@ -400,7 +401,7 @@ func TestPoisonLatchScheduleProperty(t *testing.T) {
 
 		dir := testStoreDir(t)
 		defer func() { _ = removeAllRetry(dir) }()
-		st, err := Open(dir, Options{SegmentSize: 512, FS: ffs})
+		st, err := Open(context.Background(), dir, Options{SegmentSize: 512, FS: ffs})
 		if err != nil {
 			// The fault fired inside Open itself: a refused open is the
 			// latch's construction-time form.
@@ -520,7 +521,7 @@ func TestPoisonedStoreReadsPreserveOnDiskState(t *testing.T) {
 		SegmentSize: 4 << 10,
 		FS:          ConfinedFS(os.TempDir(), ffs),
 	}
-	st, err := Open(dir, opts)
+	st, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -573,7 +574,7 @@ func TestPoisonedStoreReadsPreserveOnDiskState(t *testing.T) {
 	if _, err := st.Streams(); !errors.Is(err, errInjected) {
 		t.Fatalf("Streams on poisoned store = %v, want %v", err, errInjected)
 	}
-	if err := st.ScanLive(func(uint64, []Entry) error { return nil }); !errors.Is(err, errInjected) {
+	if err := st.ScanLive(context.Background(), func(uint64, []Entry) error { return nil }); !errors.Is(err, errInjected) {
 		t.Fatalf("ScanLive on poisoned store = %v, want %v", err, errInjected)
 	}
 	if _, _, err := st.ReclaimBlockers(nil); !errors.Is(err, errInjected) {
@@ -597,7 +598,7 @@ func TestPoisonedStoreReadsPreserveOnDiskState(t *testing.T) {
 
 	// Reopening after the transient fault clears proves the poisoned reads did
 	// NOT mean data loss on disk: every acked durable record is intact.
-	st2, err := Open(dir, opts)
+	st2, err := Open(context.Background(), dir, opts)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -631,7 +632,7 @@ func TestPoisonedStoreReadsPreserveOnDiskState(t *testing.T) {
 // the cell assertion.
 func TestPoisonedStoreFailsReads(t *testing.T) {
 	dir := testStoreDir(t)
-	st, err := Open(dir, testOptions(Options{SegmentSize: 1 << 20}))
+	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20}))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -712,7 +713,7 @@ func TestStorePoisonedAndClosedFullSurfaceMatrix(t *testing.T) {
 			{"FloorMeta", func() error { _, _, err := st.FloorMeta(1); return err }},
 			{"Sealed", func() error { _, err := st.Sealed(2); return err }},
 			{"Streams", func() error { _, err := st.Streams(); return err }},
-			{"ScanLive", func() error { return st.ScanLive(func(uint64, []Entry) error { return nil }) }},
+			{"ScanLive", func() error { return st.ScanLive(context.Background(), func(uint64, []Entry) error { return nil }) }},
 			{"ReclaimBlockers", func() error { _, _, err := st.ReclaimBlockers(nil); return err }},
 			{"AppendDurableSealed", func() error { return st.Append(2, []Entry{ent(1, 1, []byte("x"))}, nil, Durable) }},
 			{"AppendLazyCell", func() error { return st.Append(1, nil, cellOf(1, 1, 9), Lazy) }},
@@ -726,7 +727,7 @@ func TestStorePoisonedAndClosedFullSurfaceMatrix(t *testing.T) {
 			{"InstallCompacted", func() error { return st.Install(3, 5, 2, nil) }},
 			{"SealAlreadySealed", func() error { return st.Seal(2) }},
 			{"Remove", func() error { return st.Remove(1) }},
-			{"Scrub", func() error { _, err := st.Scrub(); return err }},
+			{"Scrub", func() error { _, err := st.Scrub(context.Background()); return err }},
 			{"Close", func() error { return st.Close() }},
 		}
 		for _, tc := range checks {
@@ -738,7 +739,7 @@ func TestStorePoisonedAndClosedFullSurfaceMatrix(t *testing.T) {
 
 	t.Run("closed", func(t *testing.T) {
 		dir := testStoreDir(t)
-		st, err := Open(dir, testOptions(Options{SegmentSize: 4 << 10}))
+		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10}))
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
@@ -761,10 +762,30 @@ func TestStorePoisonedAndClosedFullSurfaceMatrix(t *testing.T) {
 			t.Fatalf("idempotent second Close: %v", err)
 		}
 
+		// Observability surface remains safe on a closed store.
+		if st.Poisoned() {
+			t.Fatal("Poisoned() = true on cleanly closed store")
+		}
+		_ = st.Metrics()
+		_ = st.Stats()
+		_ = st.FlushEMA()
+		_ = st.DurableSeq()
+		_, _, _ = st.FlushSignal()
+
 		checks := []struct {
 			name string
 			fn   func() error
 		}{
+			{"First", func() error { _, err := st.First(1); return err }},
+			{"Last", func() error { _, err := st.Last(1); return err }},
+			{"Epoch", func() error { _, err := st.Epoch(1, 2); return err }},
+			{"Entries", func() error { _, err := st.Entries(1, 2, 3, math.MaxInt64); return err }},
+			{"CellOf", func() error { _, _, err := st.CellOf(1); return err }},
+			{"FloorMeta", func() error { _, _, err := st.FloorMeta(1); return err }},
+			{"Sealed", func() error { _, err := st.Sealed(2); return err }},
+			{"Streams", func() error { _, err := st.Streams(); return err }},
+			{"ScanLive", func() error { return st.ScanLive(context.Background(), func(uint64, []Entry) error { return nil }) }},
+			{"ReclaimBlockers", func() error { _, _, err := st.ReclaimBlockers(nil); return err }},
 			{"AppendDurable", func() error { return st.Append(1, []Entry{ent(3, 1, []byte("x"))}, nil, Durable) }},
 			{"AppendLazySealed", func() error { return st.Append(2, nil, cellOf(1, 1, 1), Lazy) }},
 			{"AppendAsyncDurable", func() error {
@@ -776,7 +797,7 @@ func TestStorePoisonedAndClosedFullSurfaceMatrix(t *testing.T) {
 			{"InstallCompacted", func() error { return st.Install(3, 5, 2, nil) }},
 			{"SealAlreadySealed", func() error { return st.Seal(2) }},
 			{"Remove", func() error { return st.Remove(1) }},
-			{"Scrub", func() error { _, err := st.Scrub(); return err }},
+			{"Scrub", func() error { _, err := st.Scrub(context.Background()); return err }},
 		}
 		for _, tc := range checks {
 			if err := tc.fn(); !errors.Is(err, ErrClosed) {

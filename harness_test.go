@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -122,6 +123,13 @@ type faultFile struct {
 	fs   *faultFS
 }
 
+func (f *faultFile) ReadAt(p []byte, off int64) (int, error) {
+	if err := f.fs.fire("readat", f.name); err != nil {
+		return 0, err
+	}
+	return f.File.ReadAt(p, off)
+}
+
 func (f *faultFile) WriteAt(p []byte, off int64) (int, error) {
 	if err := f.fs.fire("writeat", f.name); err != nil {
 		return 0, err
@@ -158,7 +166,7 @@ func (f *faultFile) Fallocate(size int64) error {
 	return f.File.Fallocate(size)
 }
 
-var errInjected = errors.New("injected fault")
+const errInjected Error = "injected fault"
 
 // assertPoisoned: the poison contract after any append-path fault — every
 // operation fails, reads included, and the cause is the injected error.
@@ -205,7 +213,7 @@ func assertPoisoned(t *testing.T, st *Store) {
 func openFault(t *testing.T, ffs *faultFS, o Options) *Store {
 	t.Helper()
 	o.FS = ffs
-	st, err := Open(testStoreDir(t), o)
+	st, err := Open(context.Background(), testStoreDir(t), o)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -365,12 +373,12 @@ func mustHex(t testing.TB, s string) []byte {
 	return b
 }
 
-func testEncKey(b byte) *[32]byte {
-	var k [32]byte
+func testEncKey(b byte) []byte {
+	k := make([]byte, 32)
 	for i := range k {
 		k[i] = b
 	}
-	return &k
+	return k
 }
 
 func rehashSegmentChain(raw []byte, seq uint64) {
