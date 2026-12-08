@@ -3008,8 +3008,15 @@ func (s *segments) leadOneWave() bool {
 	if f != nil {
 		t0 := time.Now()
 		err = s.syncFile(f)
-		if err == nil {
+		if err == nil && !s.unsafeNoFsync {
 			d := time.Since(t0).Nanoseconds()
+			if d < 1 {
+				// Clamp sub-tick durations (e.g. Windows coarse clock ticks
+				// over NoSyncFS) to 1ns so FlushEMA distinguishes "observed a
+				// flush" (> 0) from "no flush observed yet" (0) while keeping
+				// waveFormation's d/8 window at 0.
+				d = 1
+			}
 			prev := s.flushEMA.Load()
 			if prev == 0 {
 				s.flushEMA.Store(d)

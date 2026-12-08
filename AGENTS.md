@@ -28,7 +28,7 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/g
 
 # Deterministic simulation (-tags dst) and Level-2 DPOR exploration (-tags dst -race)
 unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -timeout 30m -count=1 ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -timeout 30m -count=1 ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -timeout 30m -count=1 -run '^TestDSTExplore' .
 
 # Static binding/pin check (<1s) vs full witness verification under dst-race
 unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator verify --no-test

@@ -388,8 +388,9 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 	}
 	// Symlink detour outside jail (lexical Clean collapses sym/.. while kernel namei
 	// would otherwise follow sym -> deepOuter) must forward cleaned paths inside jail
-	// and never touch deepOuter; and wildcard child dir "/jail/*" must fail with
-	// os.ErrPermission rather than globbing sibling tenant directories under jail.
+	// and never touch deepOuter, and wildcard child dirs under jail must fail rather
+	// than globbing sibling tenant directories (os.ErrPermission via ConfinedFS.Glob
+	// for tenant[A] on all OSes and * on Unix, or OS invalid-name refusal for * on Windows).
 	sandboxParent := testStoreDir(t)
 	jailRoot := filepath.Join(sandboxParent, "jail")
 	tenantA := filepath.Join(jailRoot, "tenantA")
@@ -404,13 +405,27 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		t.Fatalf("Close tenantA: %v", err)
 	}
 	tenantSnap := snapshotDirBytes(t, tenantA)
-	if stWild, err := Open(context.Background(), filepath.Join(jailRoot, "*"), Options{SegmentSize: 4 << 10, FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, os.ErrPermission) {
+	// Use a bracket wildcard that is a valid directory name on every OS (including
+	// Windows NTFS, where '*' fails earlier in MkdirAll with ERROR_INVALID_NAME)
+	// so Open exercises ConfinedFS.Glob's wildcard-directory rejection everywhere.
+	if stWild, err := Open(context.Background(), filepath.Join(jailRoot, "tenant[A]"), Options{SegmentSize: 4 << 10, FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, os.ErrPermission) {
 		if stWild != nil {
 			_ = stWild.Close()
 		}
+		t.Fatalf("Open(jail/tenant[A]) err = %v, want os.ErrPermission", err)
+	}
+	if _, err := Inspect(context.Background(), filepath.Join(jailRoot, "tenant[A]"), Options{FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Inspect(jail/tenant[A]) err = %v, want os.ErrPermission", err)
+	}
+	if stWild, err := Open(context.Background(), filepath.Join(jailRoot, "*"), Options{SegmentSize: 4 << 10, FS: ConfinedFS(jailRoot, OSFS())}); err == nil {
+		_ = stWild.Close()
+		t.Fatal("Open(jail/*) unexpectedly succeeded")
+	} else if runtime.GOOS != "windows" && !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("Open(jail/*) err = %v, want os.ErrPermission", err)
 	}
-	if _, err := Inspect(context.Background(), filepath.Join(jailRoot, "*"), Options{FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, os.ErrPermission) {
+	if _, err := Inspect(context.Background(), filepath.Join(jailRoot, "*"), Options{FS: ConfinedFS(jailRoot, OSFS())}); err == nil {
+		t.Fatal("Inspect(jail/*) unexpectedly succeeded")
+	} else if runtime.GOOS != "windows" && !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("Inspect(jail/*) err = %v, want os.ErrPermission", err)
 	}
 	assertDirBytesUnchanged(t, tenantA, tenantSnap)

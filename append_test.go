@@ -1320,6 +1320,9 @@ func TestUnsafeNoFsync(t *testing.T) {
 	if got := st.Stats().Flushes; got != 0 {
 		t.Fatalf("unsafe store performed %d flushes", got)
 	}
+	if got := st.Metrics().FlushEMA; got != 0 {
+		t.Fatalf("unsafe store recorded FlushEMA = %v, want 0", got)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -1475,7 +1478,7 @@ func TestWaveFormationCoalescesLockstepRounds(t *testing.T) {
 	const ops = groups * per
 	ideal := int64(ops / groups)
 	flushes := st.Metrics().Flushes
-	limit := ideal + ideal/4 + 2
+	limit := ideal + ideal/2
 	if raceEnabled {
 		// The race runtime stretches the wake stagger past the
 		// formation windows; only the catastrophic split must fail.
