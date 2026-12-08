@@ -1274,3 +1274,103 @@ func TestCrashSchedulesRandomTears(t *testing.T) {
 		})
 	}
 }
+
+// TestSingleSegmentSetFloorDurabilityAndNilMetaCrashPresence pins two crash
+// invariants: (1) SetFloor and Install on a single active segment (zero
+// deletable sealed segments) must flush their records before returning so
+// dropping all post-barrier volatile writes still recovers the raised floor
+// and ok==true for nil metadata, and (2) nil floor/install metadata must
+// retain ok==true across cross-rotation pin-refresh reclamation of segment 1.
+func TestSingleSegmentSetFloorDurabilityAndNilMetaCrashPresence(t *testing.T) {
+	cfs := newCrashFS()
+	o := Options{SegmentSize: 1024, FS: cfs}
+	st, err := Open("/wal", o)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for i := uint64(1); i <= 5; i++ {
+		if err := st.Append(1, []Entry{ent(i, 1, []byte("v"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Single active segment (no sealed segments): SetFloor(1, 5, nil) compacts
+	// all of stream 1's segment-1 entries in place (leaving floorSeg == 1) and
+	// Install(3, 10, 4, nil) leaves instSeg == 1, both with nil metadata.
+	if err := st.SetFloor(1, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Install(3, 10, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, sealedN, berr := st.ReclaimBlockers(nil); berr != nil || sealedN != 0 {
+		t.Fatalf("expected single active segment before rotation, got sealed=%d err=%v", sealedN, berr)
+	}
+	kSingle := cfs.opCount()
+
+	// Rotate out of segment 1 using stream 2 and compact stream 2's entries,
+	// forcing removeDeletable -> refreshPins to re-emit both stream 1's nil-meta
+	// floor pin and stream 3's nil-meta install pin before reclaiming segment 1.
+	big := bytes.Repeat([]byte("r"), 300)
+	for i := uint64(1); i <= 5; i++ {
+		if err := st.Append(2, []Entry{ent(i, 1, big)}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SetFloor(2, 5, []byte("s2")); err != nil {
+		t.Fatal(err)
+	}
+	if blockers, sealedN, berr := st.ReclaimBlockers(nil); berr != nil || sealedN != 0 || len(blockers) != 0 {
+		t.Fatalf("expected all sealed segments reclaimed via pin refresh, got blockers=%v sealed=%d err=%v", blockers, sealedN, berr)
+	}
+	kRefreshed := cfs.opCount()
+	_ = st.Close()
+
+	vanishAll := func(int) int { return 0 }
+	vanishWrite := func(int, int) int { return 0 }
+
+	// Crash 1: immediately after single-segment SetFloor/Install, all volatile writes vanish.
+	dir1 := testStoreDir(t)
+	if err := materializeCrash(dir1, cfs.events, kSingle, vanishAll, vanishWrite); err != nil {
+		t.Fatal(err)
+	}
+	st1, err := Open(dir1, Options{SegmentSize: 1024})
+	if err != nil {
+		t.Fatalf("reopen single-segment crash: %v", err)
+	}
+	defer func() { _ = st1.Close() }()
+	if first, ferr := st1.First(1); ferr != nil || first != 6 {
+		t.Fatalf("single-segment crash First(1) = (%d, %v), want (6, nil)", first, ferr)
+	}
+	if meta, ok, merr := st1.FloorMeta(1); merr != nil || !ok || len(meta) != 0 {
+		t.Fatalf("single-segment crash FloorMeta(1) = (%x, %v, %v), want ([], true, nil)", meta, ok, merr)
+	}
+	if first3, ferr := st1.First(3); ferr != nil || first3 != 11 {
+		t.Fatalf("single-segment crash First(3) = (%d, %v), want (11, nil)", first3, ferr)
+	}
+	if meta3, ok3, merr := st1.FloorMeta(3); merr != nil || !ok3 || len(meta3) != 0 {
+		t.Fatalf("single-segment crash FloorMeta(3) = (%x, %v, %v), want ([], true, nil)", meta3, ok3, merr)
+	}
+
+	// Crash 2: immediately after pin-refreshed nil-meta floor & install reclamation, all volatile writes vanish.
+	dir2 := testStoreDir(t)
+	if err := materializeCrash(dir2, cfs.events, kRefreshed, vanishAll, vanishWrite); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(dir2, Options{SegmentSize: 1024})
+	if err != nil {
+		t.Fatalf("reopen pin-refreshed crash: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	if first, ferr := st2.First(1); ferr != nil || first != 6 {
+		t.Fatalf("pin-refreshed crash First(1) = (%d, %v), want (6, nil)", first, ferr)
+	}
+	if meta, ok, merr := st2.FloorMeta(1); merr != nil || !ok || len(meta) != 0 {
+		t.Fatalf("pin-refreshed crash FloorMeta(1) = (%x, %v, %v), want ([], true, nil)", meta, ok, merr)
+	}
+	if first3, ferr := st2.First(3); ferr != nil || first3 != 11 {
+		t.Fatalf("pin-refreshed crash First(3) = (%d, %v), want (11, nil)", first3, ferr)
+	}
+	if meta3, ok3, merr := st2.FloorMeta(3); merr != nil || !ok3 || len(meta3) != 0 {
+		t.Fatalf("pin-refreshed crash FloorMeta(3) = (%x, %v, %v), want ([], true, nil)", meta3, ok3, merr)
+	}
+}

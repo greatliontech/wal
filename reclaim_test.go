@@ -1388,3 +1388,67 @@ func TestConcurrentSetFloorStackedPinRefreshProgress(t *testing.T) {
 		t.Fatalf("after stacked concurrent SetFloors: ReclaimBlockers = (%v, %d, %v), want ([], 0, nil)", blockers, sealedN, err)
 	}
 }
+
+// TestPartialFloorMultiStreamRotationPreservesLivePrefixAcrossReopen pins the
+// multi-stream partial-floor prefix-reclamation invariant across wave and pipe
+// modes: when stream 1 compacts past segment 1 while stream 2's partial floor
+// still leaves live entries in segment 1 (and continues into later segments),
+// segment 1 must remain on disk so reopening never encounters a provider gap.
+func TestPartialFloorMultiStreamRotationPreservesLivePrefixAcrossReopen(t *testing.T) {
+	for _, pipe := range []bool{false, true} {
+		name := "wave"
+		if pipe {
+			name = "pipe"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			o := testOptions(Options{SegmentSize: 1024, Pipe: pipe, CacheBytes: -1})
+			st, err := Open(dir, o)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			// Interleave stream 1 and stream 2 across 3 segments:
+			// seg1 holds stream 1 [1..2] and stream 2 [1..3]; seg2+ hold stream 1 [3..4] and stream 2 [4..6].
+			p := bytes.Repeat([]byte("m"), 180)
+			if err := st.Append(1, []Entry{ent(1, 1, p), ent(2, 1, p)}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(2, []Entry{ent(1, 1, p), ent(2, 1, p), ent(3, 1, p)}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(1, []Entry{ent(3, 1, p), ent(4, 1, p)}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(2, []Entry{ent(4, 1, p), ent(5, 1, p), ent(6, 1, p)}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+
+			// Stream 1 compacts all its seg1 entries; stream 2 compacts only index 1,
+			// leaving entries 2..3 in seg1 live before entries 4..6 in later segments.
+			if err := st.SetFloor(1, 3, []byte("s1-f3")); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetFloor(2, 1, []byte("s2-f1")); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			st2, err := Open(dir, o)
+			if err != nil {
+				t.Fatalf("reopen after partial multi-stream floor: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+
+			ents2, err := st2.Entries(2, 2, 7, math.MaxInt64)
+			if err != nil || len(ents2) != 5 || ents2[0].Index != 2 || ents2[4].Index != 6 {
+				t.Fatalf("reopened stream 2 Entries(2..6) = (len=%d, err=%v), want 5 contiguous entries", len(ents2), err)
+			}
+			ents1, err := st2.Entries(1, 4, 5, math.MaxInt64)
+			if err != nil || len(ents1) != 1 || ents1[0].Index != 4 {
+				t.Fatalf("reopened stream 1 Entries(4..4) = (len=%d, err=%v), want index 4", len(ents1), err)
+			}
+		})
+	}
+}

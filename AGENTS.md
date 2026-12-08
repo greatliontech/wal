@@ -20,44 +20,44 @@ Always `unset ANTIGRAVITY_SOURCE_METADATA` before invoking `~/.local/bin/mlock` 
 
 ```bash
 # Vet both build selections (!dst and -tags dst)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet ./...
 unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet -tags dst ./...
 
 # Race-enabled unit, property, conformance, and fuzz-seed suites (stock Go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -count=1 ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -count=1 ./...
 
 # Deterministic simulation (-tags dst) and Level-2 DPOR exploration (-tags dst -race)
 unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -timeout 30m -count=1 ./...
 unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -timeout 30m -count=1 ./...
 
 # Static binding/pin check (<1s) vs full witness verification under dst-race
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/stipulator verify --no-test
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/stipulator check
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator verify --no-test
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator check
 ```
 
 ### Mutation Probes (`gomutant`)
 
 ```bash
 # Stock build selection (uses stock /usr/bin/go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/gomutant ephemeral --test-pkg . --run <TestName> --batch - < edits.json
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --test-pkg . --run <TestName> --batch - < edits.json
 
 # DST-tagged selection (uses ~/.local/bin/go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
 ```
 
 ### Benchmarks (`pew` under stock `/usr/bin/go`)
 
 - Every new or reshaped benchmark arm must be audited ephemerally with `go tool pprof` (`-top` and `-list` over scratch `-cpuprofile` and `-memprofile` captures outside the repo) for **both** subject attribution (confirming the timed loop measures engine work, never harness setup/teardown) **and** engine hotspots (tightening avoidable heap allocations, copies, lock contention, or inner-loop bottlenecks before locking baselines).
-- Profiles are ephemeral optimization tools and are never committed (`benchmarks/.profiles/` is gitignored); record pure statistical `pew` baselines **unpinned** (never `--pin`) on a **clean, committed tree** free of untracked scratch files, running **zero other commands** on the machine while `pew` executes:
+- `benchmarks/`, `.gomutant/`, and `vouches` are gitignored and never committed to keep the Go module archive small and clean. Run **zero other commands** on the machine while `pew` executes locally:
 
 ```bash
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/go/bin/pew status ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/go/bin:$HOME/.local/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/go/bin/pew run ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/pew status ./...
+unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/.local/bin/pew run ./...
 ```
 
 ## 4. Standing Vouches & Test Hygiene
 
-- **`vouches` and `benchmarks/vouches` must stay byte-identical** (and mirrored in `.stipulator/policy.textproto`):
+- **`.stipulator/policy.textproto` dynamic-state vouches** (mirrored locally in gitignored `vouches` and `benchmarks/vouches` when running local `gomutant` or `pew`):
   - `github.com/zeebo/xxh3:key`: fixed `xxh3` secret constants.
   - `golang.org/x/sys/unix:mapper`: `Mmap`/`Munmap`/`Mremap` mapping registry (unreferenced across `wal`, which invokes only `Fallocate`, `Fdatasync`, `Flock`, and `Fadvise`).
   - `pgregory.net/rapid` post-init generator/lookup singletons and deterministic memo caches (`anyRuneGen`, `anyRuneGenNoNL`, `charClassGens`, `compiledRegexps`, `defaultRunes`, `defaultTables`, `expandedTables`, `regexpNames`, `visBitSetColor`, `visBitUnsetColor`, `visTmpl`).

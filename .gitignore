@@ -1,9 +1,12 @@
-.gomutant/*.campaign
-.gomutant/*.lock
-benchmarks/.profiles/
-benchmarks/.pew-lock
-benchmarks/.pew-*.tmp
+.gomutant/
+benchmarks/
+/vouches
+**/testdata/fuzz/
+**/testdata/rapid/
 walbench-*/
 *.test
 *.out
+*.prof
+*.pprof
+coverage.*
 notes.md
