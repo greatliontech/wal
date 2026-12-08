@@ -1,17 +1,12 @@
 name: Release
 
 # Automated semrel release workflow gated on CI completion on main.
-# Automatic workflow_run trigger is commented out while greatliontech/wal
-# and github.com/greatliontech/xaes remain private; replace the placeholder
-# workflow_dispatch trigger below with workflow_run when activating public
-# releases (see docs/issues/public-ci-and-release-workflows.md).
 on:
-  # workflow_run:
-  #   workflows: ["CI"]
-  #   types: [completed]
-  #   branches:
-  #     - main
-  workflow_dispatch: # placeholder while workflow_run is commented out; remove on activation
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches:
+      - main
 
 concurrency:
   group: release

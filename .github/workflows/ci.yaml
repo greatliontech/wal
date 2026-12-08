@@ -1,15 +1,10 @@
 name: CI
 
-# Release gate workflow (see docs/issues/public-ci-and-release-workflows.md).
-# Automatic push / pull_request triggers are commented out while greatliontech/wal
-# and github.com/greatliontech/xaes remain private; uncomment them alongside
-# release.yaml's workflow_run trigger when transitioning to public visibility.
 on:
-  # push:
-  #   branches:
-  #     - main
-  # pull_request:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
 
 # Successive PR pushes supersede (per-ref group); main is keyed per-SHA so every
 # main commit retains its own verdict for release.yaml.

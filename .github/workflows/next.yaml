@@ -1,15 +1,11 @@
 name: Next
 
 # Early-warning Go RC and point-release canary (never blocks Release).
-# Automatic push / pull_request triggers are commented out while greatliontech/wal
-# and github.com/greatliontech/xaes remain private; uncomment them when
-# transitioning to public visibility.
 on:
-  # push:
-  #   branches:
-  #     - main
-  # pull_request:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
