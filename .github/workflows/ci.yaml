@@ -46,11 +46,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install godst toolchain (go1.27.4-dst.17)
+      - name: Install godst toolchain
         env:
           GH_TOKEN: ${{ github.token }}
-          GODST_VERSION: go1.27.4-dst.17
-          GODST_SHA256: c7a9eb749490a317662bf9b920b7b0d38245fb6cfdc1aef78eb69c5f0d7c2d08
+          GODST_VERSION: go1.27.5-dst.19
+          GODST_SHA256: 04d3c09223ad7590c67f4b34c4cd2c57b06dba324588789976930d9e72cdfe4a
         run: |
           set -euo pipefail
           install_dir="$RUNNER_TEMP/godst"
