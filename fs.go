@@ -19,7 +19,7 @@ import (
 // Options use the real filesystem. Read-path calls (OpenRead and the
 // returned handles' ReadAt) are issued concurrently — by concurrent
 // stream reads and by replay's parallel segment scans — and
-// implementations must tolerate that; the write path stays
+// implementations must tolerate that, while the write path stays
 // store-serialized.
 type FS interface {
 	MkdirAll(path string) error
@@ -56,7 +56,7 @@ type File interface {
 	// TryLock takes an advisory exclusive lock on the handle without
 	// blocking, failing with an error wrapping ErrLocked if another handle
 	// holds one. The store locks its directory handle at open to enforce the
-	// single-opener contract; the lock dies with the handle, so a crashed
+	// single-opener contract — the lock dies with the handle, so a crashed
 	// opener never leaves the directory locked.
 	TryLock() error
 }
@@ -95,10 +95,10 @@ func applyNoFullFsync(fsys FS, noFullFsync bool) FS {
 
 // ConfinedFS confines store filesystem operations strictly beneath root:
 // paths strictly under root pass through to inner (using kernel-enforced
-// os.Root symlink confinement when inner is OSFS or NoSyncFS(OSFS));
+// os.Root symlink confinement when inner is OSFS or NoSyncFS(OSFS)),
 // OpenDir at root and its ancestors answers a virtual, always-durable
 // directory handle so the upward directory-durability walk reads nothing at
-// or beyond the boundary; and any operation at root, above root (other than
+// or beyond the boundary, and any operation at root, above root (other than
 // that upward OpenDir walk), or outside root fails with os.ErrPermission
 // (or os.ErrNotExist on an empty path) without touching inner.
 //
@@ -503,10 +503,10 @@ func (virtualDir) Sync() error           { return nil }
 func (virtualDir) TryLock() error        { return errors.New("wal: virtual directory handle") }
 
 // NoSyncFS elides device flushes at the seam: Sync and Datasync
-// succeed without touching the device; every other operation — the
+// succeed without touching the device, while every other operation — the
 // calls, the counters, error injection — passes through live. The
-// store makes no durability claim under it; test harnesses and
-// deliberately-volatile embedders only.
+// store makes no durability claim under it (for test harnesses and
+// deliberately-volatile embedders only).
 func NoSyncFS(inner FS) FS { return noSyncFS{inner: inner} }
 
 type noSyncFS struct{ inner FS }

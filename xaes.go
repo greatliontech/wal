@@ -33,7 +33,7 @@ type xaesScratch struct {
 }
 
 // xaesCipher implements store-level C2SP XAES-256-GCM authenticated encryption
-// bound to one store's 16-byte walID (docs/specs/wal.md REQ-wal-encryption),
+// bound to one store's 16-byte walID,
 // delegating the XAES-256-GCM primitive, nonce-epoch sealer, and multi-prefix
 // subkey cache to github.com/greatliontech/xaes. All scratch state is owned by
 // the cipher instance (no package-level mutable globals).

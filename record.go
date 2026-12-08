@@ -5,9 +5,9 @@ import (
 	"fmt"
 )
 
-// Record payloads (docs/specs/wal.md §3.4). One Append call becomes one
+// Record payloads. One Append call becomes one
 // record — its cell and entries are indivisible in the file — so a Ready-
-// shaped batch costs exactly one write(2); durability is a separate flush
+// shaped batch costs exactly one write(2), while durability is a separate flush
 // barrier. Payload:
 //
 //	u8 kind
@@ -15,20 +15,19 @@ import (
 //	kind=append: u8 hasCell | (u64 w0..w4, u64 revision)? |
 //	             u32 count | count x (u64 index, u64 epoch, u8 tag, u32 len, payload)
 //	kind=floor:  u64 index, u64 epoch, u32 len, meta
-//	kind=tombstone: (no body) — the stream is removed; records before the
-//	tombstone are dead (same-stream ordering is caller-serialized; the
+//	kind=tombstone: (no body) — the stream is removed, and records before the
+//	tombstone are dead (same-stream ordering is caller-serialized, while the
 //	cross-stream pin-refresh writer is excluded by the refresh mutex)
 //	kind=seal: (no body) — the stream refuses appends until removed
-//	(REQ-wal-seal)
 //	kind=install: u64 index, u64 epoch, u32 len, meta — floor raise
-//	past last with attached installation metadata (REQ-wal-install)
-//	kind=adopt: u64 nonce (in the stream slot; no body) — the adoption
-//	mark (REQ-wal-final-tail): folds nothing, exists to diverge the
+//	past last with attached installation metadata
+//	kind=adopt: u64 nonce (in the stream slot, no body) — the adoption
+//	mark: folds nothing, exists to diverge the
 //	digest chain at a resumed life's boundary so first-life bytes
 //	above the chain stop can never revalidate
 //
 // The floor record carries the epoch at the floor index because the entry
-// holding it may live in a reclaimed segment; reads at the floor answer
+// holding it may live in a reclaimed segment — reads at the floor answer
 // from the record.
 //
 // The cell carries a per-stream REVISION: replay keeps the highest
@@ -41,9 +40,9 @@ const (
 	kindAppend    = 1
 	kindFloor     = 2
 	kindTombstone = 3 // stream removed: replay drops all prior records for it
-	kindSeal      = 4 // stream sealed: appends refuse until removal (REQ-wal-seal)
-	kindInstall   = 5 // snapshot install: floor past last with attached metadata (REQ-wal-install)
-	kindAdopt     = 6 // adoption mark: nonce-bearing chain divergence at a resumed life's boundary (REQ-wal-final-tail); no fold
+	kindSeal      = 4 // stream sealed: appends refuse until removal
+	kindInstall   = 5 // snapshot install: floor past last with attached metadata
+	kindAdopt     = 6 // adoption mark: nonce-bearing chain divergence at a resumed life's boundary (no fold)
 
 	entHeaderLen           = 21 // u64 index + u64 epoch + u8 tag + u32 len
 	cellBlockLen           = 48 // 5×u64 words + u64 revision
@@ -57,7 +56,7 @@ const (
 // appendWireLen returns the exact framed wire length of an append record
 // (12B frame header + optional 40B XAES overhead + append payload) and
 // reports whether all u32 length fields and the total frame body fit within
-// the wire format's u32 bounds (REQ-wal-record-size).
+// the wire format's u32 bounds.
 func appendWireLen(ents []Entry, hasCell, encrypted bool) (int64, bool) {
 	if uint64(len(ents)) > uint64(maxFrameBodyLen) {
 		return 0, false
@@ -210,7 +209,7 @@ func sealPayload(buf []byte, stream uint64) []byte {
 // appendRec is a parsed append record. Entry payloads BORROW the parsed
 // buffer — they alias it and are valid only until the callback returns.
 // Consumers that keep an entry copy at their retention point (the cold
-// read path's collection, replay's tail cache fill); skip-scans and
+// read path's collection, replay's tail cache fill), whereas skip-scans and
 // pure index folds retain nothing, which is what keeps parsing free of
 // the copy that would otherwise dominate the cold path.
 type appendRec struct {
@@ -276,9 +275,9 @@ func peekAppend(p []byte) (stream, first uint64, count int, ok bool) {
 // parsePayloadInto dispatches one verified payload to the callbacks,
 // reusing entsScratch when cap(entsScratch) >= entry count. A
 // structurally malformed payload inside a verified frame — an unknown
-// kind included — is corruption, never a legal end (docs/specs/wal.md
-// §5.3, §3.4). Callbacks may be nil (the scrub path), in which case
-// full structural validation executes without allocating entry slices.
+// kind included — is corruption, never a legal end. Callbacks may be nil
+// (the scrub path), in which case full structural validation executes
+// without allocating entry slices.
 func parsePayloadInto(p []byte, entsScratch []Entry, onAppend func(appendRec) error, onFloor func(floorRec) error, onTombstone, onSeal func(uint64) error, onInstall func(installRec) error) ([]Entry, error) {
 	if len(p) < 9 {
 		return entsScratch, fmt.Errorf("wal: payload too short: %d", len(p))
@@ -387,7 +386,7 @@ func parsePayloadInto(p []byte, entsScratch []Entry, onAppend func(appendRec) er
 		}
 		return entsScratch, onSeal(stream)
 	case kindAdopt:
-		// The u64 in the stream slot is the nonce; it did its work in
+		// The u64 in the stream slot is the nonce — it did its work in
 		// the frame digest and folds nothing.
 		if len(p) != 0 {
 			return entsScratch, fmt.Errorf("wal: adoption mark carries %d stray bytes", len(p))

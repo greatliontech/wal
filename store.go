@@ -7,10 +7,9 @@ import (
 	"sync/atomic"
 )
 
-// Store is the shared multi-stream log. Concurrency contract
-// (docs/specs/wal.md §7): write calls for DIFFERENT streams may run
-// concurrently; write calls for the SAME stream must be externally
-// serialized over each operation's serialized region; reads are
+// Store is the shared multi-stream log. Write calls for DIFFERENT streams may
+// run concurrently, write calls for the SAME stream must be externally
+// serialized over each operation's serialized region, and reads are
 // linearizable and fully concurrent with all operations on the same
 // stream and on other streams.
 type Store struct {
@@ -27,11 +26,11 @@ type Store struct {
 	// (the tombstone follows and kills it) or starts after the removal
 	// (the cell lookup misses and it skips). Same-stream Append/SetFloor
 	// vs Remove needs no exclusion — that is the store contract's caller
-	// serialization; pin-refresh is the one CROSS-stream writer of
+	// serialization, whereas pin-refresh is the one CROSS-stream writer of
 	// stream-tagged records.
 	refreshMu sync.Mutex
 
-	// streamOps traps violations of the §7 caller-serialization
+	// streamOps traps violations of the same-stream caller-serialization
 	// contract: at most one same-stream WRITE operation in flight
 	// (Append, Install, SetFloor, Seal, Remove — reads stay
 	// concurrent, and pin-refresh's sanctioned cross-stream record
@@ -45,14 +44,14 @@ type Store struct {
 
 	// syncGate is a test seam: called (when non-nil) between an
 	// Append's record write and its durability wave — the window in
-	// which a §7-breaching Close can complete, which the sync-stage
+	// which a straddling Close can complete, which the sync-stage
 	// guard (leadOneWave's nil-file wave failure) hardens to a loud
 	// ErrClosed.
 	syncGate func()
 
 	// submitGate is a test seam: called (when non-nil) at the head of
 	// an append's submit, INSIDE the stream's serialized region — the
-	// window in which a same-stream operation must trip the §7 trap.
+	// window in which a same-stream operation must trip the overlap trap.
 	submitGate func()
 
 	// refreshGate is a test seam: called (when non-nil) between a
@@ -67,7 +66,7 @@ type Store struct {
 	refreshItems []batchRecord
 
 	// scrubSem serializes scrub passes while allowing callers waiting on an
-	// active pass to abort promptly on context cancellation; scrubCancel and
+	// active pass to abort promptly on context cancellation. scrubCancel and
 	// scrubDone govern Options.ScrubEvery's background cadence so the loop
 	// aborts and drains before segments release.
 	scrubSem     chan struct{}
@@ -90,7 +89,7 @@ func (w *Store) checkInit() {
 	}
 }
 
-// enterStreamOp takes stream's write-op token, panicking on overlap;
+// enterStreamOp takes stream's write-op token, panicking on overlap, and
 // the caller releases it at the op's exit with Store(false) — returned
 // as the token itself, not a closure, so a `defer w.enterStreamOp(...).Store(false)`
 // costs no allocation.
@@ -165,7 +164,7 @@ func Inspect(ctx context.Context, dir string, o Options) (Summary, error) {
 
 // appendSubmit is the shared submit stage of Append and AppendAsync:
 // the record written and indexed under the stream's serialized
-// region. Returns the record's flush seq; needsFlush is false for a
+// region. Returns the record's flush seq, with needsFlush false for a
 // Lazy append.
 func (w *Store) appendSubmit(stream uint64, ents []Entry, cell *Cell, class Class) (seq uint64, needsFlush bool, err error) {
 	defer w.enterStreamOp(stream, "append").Store(false)
@@ -214,7 +213,7 @@ func (w *Store) appendSubmit(stream uint64, ents []Entry, cell *Cell, class Clas
 }
 
 // Append appends entries and optionally the stream's cell, as one record.
-// A Durable append returns only after the record is flush-covered; a Lazy
+// A Durable append returns only after the record is flush-covered, while a Lazy
 // append may ride unflushed until the next durable barrier and is legal only
 // cell-only.
 func (w *Store) Append(stream uint64, ents []Entry, cell *Cell, class Class) error {
@@ -318,7 +317,7 @@ func (w *Store) Install(stream, index, epoch uint64, meta []byte) error {
 // FloorMeta serves the stream's newest floor metadata — the recovery
 // summary carried by the floor-raising record that set the current
 // floor, installation or SetFloor alike (a copy — the store's own
-// bytes are never handed out); ok reports whether any floor-raising
+// bytes are never handed out). ok reports whether any floor-raising
 // record exists, distinguishing an empty metadata payload from no
 // metadata at all.
 func (w *Store) FloorMeta(stream uint64) (meta []byte, ok bool, err error) {
@@ -331,7 +330,7 @@ func (w *Store) FloorMeta(stream uint64) (meta []byte, ok bool, err error) {
 }
 
 // SetFloor raises the stream's floor to index: at or below the current floor
-// reports ErrCompacted; above the last entry panics as a caller contract
+// reports ErrCompacted, while above the last entry panics as a caller contract
 // violation. Raising the floor triggers prefix segment reclamation.
 func (w *Store) SetFloor(stream uint64, index uint64, meta []byte) error {
 	w.checkInit()
@@ -431,7 +430,7 @@ func (w *Store) refreshPins(rep pinReport) error {
 		// replay regardless of file order (record.go).
 		cell, rev, ok := w.cl.withRev(rg)
 		if !ok {
-			continue // removed since the report; the tombstone unpinned it
+			continue // removed since the report — the tombstone unpinned it
 		}
 		if w.refreshGate != nil {
 			w.refreshGate()
@@ -446,8 +445,8 @@ func (w *Store) refreshPins(rep pinReport) error {
 	}
 	for _, rg := range rep.floorStreams {
 		// The atomic summary triple, never a torn pairing of a fresh
-		// bounds read with older metadata; absent means removed since
-		// the report — a tombstoned stream reads as never-written.
+		// bounds read with older metadata — absent means removed since
+		// the report (a tombstoned stream reads as never-written).
 		idx, epoch, meta, ok := w.ix.floorMeta(rg)
 		if !ok {
 			continue
@@ -481,7 +480,7 @@ func (w *Store) refreshPins(rep pinReport) error {
 	}
 	for _, rg := range rep.sealStreams {
 		if !w.ix.isSealed(rg) {
-			continue // removed since the report; the tombstone unpinned it
+			continue // removed since the report — the tombstone unpinned it
 		}
 		off := len(rawSlab)
 		rawSlab = sealPayload(rawSlab, rg)
@@ -497,7 +496,7 @@ func (w *Store) refreshPins(rep pinReport) error {
 // Seal durably fences the stream: the seal record is flush-covered before
 // Seal acks, and every subsequent Append or Install fails with ErrSealed,
 // across restarts, until the stream is removed. Reads, SetFloor, and Remove
-// stay legal. Sealing an already-sealed stream is a no-op; sealing a
+// stay legal. Sealing an already-sealed stream is a no-op, and sealing a
 // never-written stream fences the id preemptively.
 func (w *Store) Seal(stream uint64) error {
 	w.checkInit()
@@ -573,7 +572,7 @@ func (w *Store) First(stream uint64) (uint64, error) {
 }
 
 // Last returns the stream's last index (the floor itself when no entries
-// remain above it; 0 for a never-written stream).
+// remain above it, or 0 for a never-written stream).
 func (w *Store) Last(stream uint64) (uint64, error) {
 	w.checkInit()
 	if err := w.seg.readErr(); err != nil {
@@ -583,7 +582,7 @@ func (w *Store) Last(stream uint64) (uint64, error) {
 }
 
 // Epoch returns the epoch at index i (the floor answers from the floor
-// record; below it ErrCompacted, above last ErrUnavailable).
+// record, below it returns ErrCompacted, and above last returns ErrUnavailable).
 func (w *Store) Epoch(stream, i uint64) (uint64, error) {
 	w.checkInit()
 	if err := w.seg.readErr(); err != nil {
@@ -593,7 +592,7 @@ func (w *Store) Epoch(stream, i uint64) (uint64, error) {
 }
 
 // Entries returns entries [lo, hi) with maxBytes accounted at each
-// entry's persisted size; the first entry is always included.
+// entry's persisted size, with the first entry always included.
 func (w *Store) Entries(stream, lo, hi uint64, maxBytes int64) ([]Entry, error) {
 	w.checkInit()
 	if err := w.seg.readErr(); err != nil {
@@ -638,7 +637,7 @@ func (w *Store) Streams() ([]uint64, error) {
 // entry ranges above their floors and delivers every live entry (floor, last]
 // in strictly ascending Index order per stream in a single sequential pass
 // across the referenced segments. Entry payloads are detached from internal
-// scan buffers; if ctx is canceled or fn returns a non-nil error, scanning
+// scan buffers. If ctx is canceled or fn returns a non-nil error, scanning
 // stops immediately and returns that error.
 func (w *Store) ScanLive(ctx context.Context, fn func(stream uint64, ents []Entry) error) error {
 	w.checkInit()

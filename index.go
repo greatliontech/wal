@@ -18,7 +18,7 @@ import (
 )
 
 // index is the store's read-side state: entries live in the segments and
-// are read back on demand; memory holds only (a) provider ranges — the
+// are read back on demand, while memory holds only (a) provider ranges — the
 // authoritative map from index ranges to the record runs that provide
 // them — with sparse offset samples, and (b) the byte-bounded cache of
 // recently appended entries. Memory is bounded metadata: O(ranges +
@@ -37,9 +37,9 @@ import (
 // chain (and AEAD AAD when encrypted) from the sample forward without
 // replaying the segment from its epoch.
 //
-// Read/write concurrency (REQ-wal-concurrency, REQ-wal-reads): same-stream
-// writes are caller-serialized, while reads are fully concurrent with all
-// operations on the same stream and on other streams:
+// Read/write concurrency: same-stream writes are caller-serialized, while
+// reads are fully concurrent with all operations on the same stream and on
+// other streams:
 //   - index.mu coordinates atomic transitions across streamIdx, entryCache,
 //     cells, and stream seals (lock order: index.mu -> {entryCache.mu,
 //     cells.mu, segReadPins.mu}).
@@ -49,7 +49,7 @@ import (
 //     against a fresh consistent snapshot rather than splicing entries
 //     across a rewind or recreation boundary.
 //   - Cold reads plan their provider spans and pin every referenced segment
-//     (segReadPins.tryAcquire) before releasing index.mu.RLock(); prefix
+//     (segReadPins.tryAcquire) before releasing index.mu.RLock(), and prefix
 //     reclamation (removeDeletable) fences and drains pinned cold readers
 //     before renaming or deleting any .seg file.
 
@@ -61,10 +61,10 @@ type streamIdx struct {
 	floor      uint64 // the epoch-carrying floor index
 	floorEpoch uint64
 	last       uint64
-	lastEpoch  uint64 // epoch at last — consumers probe it constantly; without the scalar every post-restart probe is a cold scan
+	lastEpoch  uint64 // epoch at last — consumers probe it constantly, and without the scalar every post-restart probe is a cold scan
 	metaIdx    uint64 // index of the floor metadata below — the fold's order-independence key
 	metaEpoch  uint64 // that record's own epoch (refresh re-emits the original triple, not current bounds)
-	meta       []byte // newest floor metadata — the recovery summary at the floor, carried by every floor-raising record (floor and install alike); copied, never borrowed
+	meta       []byte // newest floor metadata — the recovery summary at the floor, carried by every floor-raising record (floor and install alike), copied rather than borrowed
 	metaSet    bool   // meta presence: an EMPTY summary is present, not absent
 }
 
@@ -240,9 +240,9 @@ func (ix *index) foldAppendLocked(stream uint64, ents []Entry, loc recLoc) (had 
 //
 // A gap (lo > last+1) is TOLERATED here during replay, deliberately: replay
 // order is not final state — a floor record in a LATER segment can
-// legitimize the reclamation that removed the missing entries, so the §5.3
+// legitimize the reclamation that removed the missing entries, so a provider-hole
 // contradiction cannot be judged per record. The judgment is validate(),
-// run once after the whole replay; the live path is guarded by checkAppend
+// run once after the whole replay, while the live path is guarded by checkAppend
 // before the record is ever written.
 func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cell, rev uint64, cacheFill, alreadyDetached bool) {
 	ix.mu.Lock()
@@ -296,8 +296,8 @@ func (ix *index) noteAppendSkipCache(stream uint64, ents []Entry, loc recLoc) {
 	ix.mu.Unlock()
 }
 
-// validate is the post-replay §5.3 contradiction judgment
-// (docs/specs/wal.md): after every segment has folded, each stream's
+// validate is the post-replay provider-coverage contradiction judgment:
+// after every segment has folded, each stream's
 // live window [floor+1, last] must be contiguously provided. A hole
 // means a segment lost records out from under live entries — chain-
 // stopped bytes in a recycled file whose loss a later floor never
@@ -335,7 +335,7 @@ func (ix *index) validate() error {
 }
 
 // noteFloor applies a floor-raising record: ranges wholly below it are
-// pruned; a straddling range is kept and gated by the floor at read time.
+// pruned, while a straddling range is kept and gated by the floor at read time.
 // The record's metadata folds by its own monotone index (copied: record
 // payloads are borrowed), so a re-emitted or stale-ordered record can
 // never displace a newer summary, whatever file order replay meets.
@@ -484,7 +484,7 @@ func (ix *index) lastIndex(stream uint64) uint64 {
 
 // checkAppend rejects an append outside the store contract: non-contiguous
 // or out-of-domain ([1, math.MaxUint64)) entries, entries falling wholly at
-// or below the floor, or opening a gap above last (docs/specs/wal.md §2).
+// or below the floor, or opening a gap above last.
 func (ix *index) checkAppend(stream uint64, ents []Entry) error {
 	if len(ents) == 0 {
 		return nil
@@ -605,7 +605,7 @@ func detachPayloads(ents []Entry, slabBytes int) {
 }
 
 // epoch serves Epoch(stream, i): the floor answers with the floor
-// record's epoch; below it is compacted, above last is unavailable.
+// record's epoch, below it is compacted, and above last is unavailable.
 func (ix *index) epoch(stream, i uint64) (uint64, error) {
 retry:
 	ix.mu.RLock()
@@ -625,7 +625,7 @@ retry:
 		ix.mu.RUnlock()
 		return 0, ErrUnavailable
 	case i == last:
-		// Consumers probe the last entry's epoch on hot paths; the scalar
+		// Consumers probe the last entry's epoch on hot paths — the scalar
 		// keeps it off the cold path even right after a restart.
 		ix.mu.RUnlock()
 		return lastEpoch, nil
@@ -677,10 +677,10 @@ retry:
 }
 
 // entries serves Entries(stream, lo, hi, maxBytes) as a linearizable
-// logical snapshot (REQ-wal-reads, REQ-wal-concurrency): caller-local
-// lo > hi panics; lo <= floor reports ErrCompacted; an empty stream or
-// hi > last+1 reports ErrUnavailable; maxBytes is honored with the first
-// entry always included (accounted at the entry's persisted size).
+// logical snapshot: caller-local lo > hi panics, lo <= floor reports
+// ErrCompacted, an empty stream or hi > last+1 reports ErrUnavailable, and
+// maxBytes is honored with the first entry always included (accounted at the
+// entry's persisted size).
 func (ix *index) entries(stream, lo, hi uint64, maxBytes int64) ([]Entry, error) {
 	if lo > hi {
 		panic(fmt.Sprintf("wal: entries' lo(%d) > hi(%d)", lo, hi))

@@ -14,7 +14,7 @@ import (
 // window), so each stream keeps a ring window — index arithmetic instead of
 // a per-entry keyed map, and no per-entry heap nodes. Eviction is global
 // FIFO from the oldest insertion across streams (each put batch takes an
-// insertion stamp; the victim is the stream whose window front carries the
+// insertion stamp, and the victim is the stream whose window front carries the
 // minimum stamp), so the recent tail stays resident wherever it is and a
 // catch-up scan's cold reads never enter (cold scans do not fill the cache:
 // reloading a retention's worth of entries is what the bounded cache exists
@@ -39,7 +39,7 @@ type cacheSlot struct {
 
 // streamCache is one stream's resident window: the contiguous index
 // range [base, base+n) in a wrap-around ring. Contiguity is structural —
-// the window is (base, count), so a hole is unrepresentable; any drop
+// the window is (base, count), so a hole is unrepresentable, and any drop
 // that would puncture the middle over-drops to the window's end instead
 // (safe: the cache is read-transparent, a dropped entry cold-reads).
 type streamCache struct {
@@ -48,7 +48,7 @@ type streamCache struct {
 	base    uint64      // index of the entry at ring position head
 	head    int         // ring offset of the window's oldest entry
 	n       int         // resident count
-	slots   []cacheSlot // ring storage; len is a power of two
+	slots   []cacheSlot // ring storage (len is a power of two)
 	slab    []byte      // chunked payload arena for small live appends
 }
 
@@ -72,7 +72,7 @@ func newEntryCache(budget int64) *entryCache {
 // cacheAdmitLimit computes the maximum single-batch cache charge admitted
 // into a cache with the given byte budget. For production budgets (>= 512 KiB,
 // e.g. the 16 MiB default), a single batch exceeding budget/8 bypasses
-// admission rather than evicting peer streams' hot tails; for small budgets
+// admission rather than evicting peer streams' hot tails. For small budgets
 // (< 512 KiB), batches up to min(budget, 64 KiB) are admitted while batches
 // exceeding the budget bypass cleanly.
 func cacheAdmitLimit(budget int64) int64 {
@@ -310,7 +310,7 @@ func (c *entryCache) putWithDetach(stream uint64, ents []Entry, alreadyDetached 
 		if sc.n > 0 && (e.Index < sc.base || e.Index-sc.base != uint64(sc.n)) {
 			// Not the window's next index: restart the window rather
 			// than ever representing a hole. Live appends cannot get
-			// here (checkAppend forbids gaps; rewinds pre-drop), but
+			// here (checkAppend forbids gaps and rewinds pre-drop), but
 			// REPLAY can: the fold tolerates a gap a later floor
 			// record legitimizes (noteAppend's doc), so a reclaimed
 			// middle segment hands this cache fill a forward jump.
@@ -416,7 +416,7 @@ func (c *entryCache) serveRange(stream, lo, hi uint64, take func(Entry) bool) (n
 
 // dropRange evicts [lo, hi] for the stream. The range always meets the
 // window as a prefix or suffix (floor raises and full drops from below,
-// rewinds from above); a middle intersection over-drops to the window's
+// rewinds from above) — a middle intersection over-drops to the window's
 // end, preserving contiguity.
 func (c *entryCache) dropRange(stream, lo, hi uint64) {
 	c.mu.Lock()

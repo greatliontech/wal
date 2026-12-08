@@ -12,7 +12,7 @@ import (
 // whose content contradicts the format's header, encryption, chain, AEAD,
 // payload, or seal-point invariants. Dead marks a finding against a sealed
 // segment whose superseding unpinning state is already flush-covered
-// (reclaimable on disk; nothing served or crash-recoverable depends on it) —
+// (reclaimable on disk, with nothing served or crash-recoverable depending on it) —
 // reported without latching. A finding with Dead false latched the store.
 type ScrubFinding struct {
 	Segment string
@@ -27,13 +27,13 @@ type ScrubReport struct {
 	Segments int
 	Bytes    int64
 	// Findings are the verified refutations (wrapping ErrCorrupt). A
-	// load-bearing finding latches the store and ends the pass; dead-segment
-	// findings do not latch, and any finding causes Scrub to return a non-nil
-	// error wrapping ErrCorrupt.
+	// load-bearing finding latches the store and ends the pass, while
+	// dead-segment findings do not latch, and any finding causes Scrub to
+	// return a non-nil error wrapping ErrCorrupt.
 	Findings []ScrubFinding
 	// Errors are read failures — an unreadable segment proves nothing about
-	// its content and never latches; any read failure causes Scrub to return
-	// a non-nil error.
+	// its content and never latches, and any read failure causes Scrub to
+	// return a non-nil error.
 	Errors []error
 }
 
@@ -81,7 +81,7 @@ func scrubAbortErr(rep ScrubReport, cause error) error {
 // repairs, and writes nothing, and reads run concurrent with appends. A
 // verified refutation against the active segment or a sealed segment still
 // durably backing served state latches the store with the finding as cause and
-// ends the pass; a refutation against a sealed segment whose superseding
+// ends the pass, whereas a refutation against a sealed segment whose superseding
 // unpinning state is fully flush-covered is reported with Dead: true without
 // latching. Scrub returns a non-nil error whenever any finding or read failure
 // is recorded (wrapping ErrCorrupt when findings exist).

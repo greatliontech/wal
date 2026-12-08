@@ -2,10 +2,10 @@ package wal
 
 import "time"
 
-// Metrics is the store's named observability surface (docs/specs/wal.md
-// §9). Each field maps to one instrument — name and kind in the field
-// comment, all under the wal.* namespace; the exporter wiring belongs to
-// the consumer, this pins names and semantics.
+// Metrics is the store's named observability surface. Each field maps to one
+// instrument — name and kind in the field comment, all under the wal.*
+// namespace. The exporter wiring belongs to the consumer, while this type pins
+// names and semantics.
 //
 // The flush counter's meaning: Flushes counts PHYSICAL flush syscalls the
 // store issued — fdatasync on segment fds, fsync on directory fds, the
@@ -14,7 +14,7 @@ import "time"
 // Counter identities that hold unconditionally (rotation legs are counted
 // at the rotation's success point — a failed, poisoning rotation counts
 // nowhere) and are test-pinned: Rotations == Recycles + PrewarmServed +
-// WarmStalls; CacheBytes <= CacheBudget; Segments/PoolDepth match the
+// WarmStalls, CacheBytes <= CacheBudget, and Segments/PoolDepth match the
 // files on disk.
 type Metrics struct {
 	// wal.flushes (counter): physical flush syscalls issued.
@@ -26,7 +26,7 @@ type Metrics struct {
 	// the log (not device write amplification).
 	BytesWritten int64
 	// wal.live_bytes (gauge): logical record bytes not yet
-	// reclaimed (retention + slop; files are preallocated, so this is
+	// reclaimed (retention + slop — files are preallocated, so this is
 	// content, not file size).
 	LiveBytes int64
 	// wal.segments (gauge): segment files in service (sealed +
@@ -51,8 +51,8 @@ type Metrics struct {
 	FlushEMA time.Duration
 	// wal.flush_in_flight_age (gauge): time without a flush
 	// completion while flushes are in flight (zero when idle) —
-	// completion-fed instruments cannot see a wedge while it wedges;
-	// this no-progress clock can.
+	// completion-fed instruments cannot see a wedge while it wedges,
+	// whereas this no-progress clock can.
 	FlushInFlightAge time.Duration
 	// wal.last_wave (gauge): appends covered by the most recent
 	// flush (group-commit wave size).
@@ -64,23 +64,22 @@ type Metrics struct {
 	// entry-cache occupancy and its configured bound.
 	CacheBytes  int64
 	CacheBudget int64
-	// wal.scrubs (counter): completed scrub passes;
+	// wal.scrubs (counter): completed scrub passes.
 	// wal.scrub_bytes (counter): record bytes the scrub
-	// verified clean; wal.scrub_findings (counter): verified
-	// integrity refutations (REQ-wal-scrub — dead-segment reports and
+	// verified clean. wal.scrub_findings (counter): verified
+	// integrity refutations (dead-segment reports and
 	// the latching finding alike).
 	Scrubs        int64
 	ScrubBytes    int64
 	ScrubFindings int64
 	// wal.poisoned (gauge, 0/1) with the latched cause: the store
-	// has failed permanently and every operation errors
-	// (docs/specs/wal.md §8).
+	// has failed permanently and every operation errors.
 	Poisoned    bool
 	PoisonCause error
 }
 
 // Metrics snapshots the surface. Counters are monotone for the store's
-// lifetime; gauges are instantaneous.
+// lifetime, while gauges are instantaneous.
 func (w *Store) Metrics() Metrics {
 	w.checkInit()
 	s := w.seg
@@ -108,7 +107,7 @@ func (w *Store) Metrics() Metrics {
 	s.mu.Lock()
 	m.Segments = len(s.sealed)
 	// A rotation that poisoned after its seal leaves the active meta as
-	// the last SEALED meta (the replacement never arrived); counting the
+	// the last SEALED meta (the replacement never arrived) — counting the
 	// active slot then would double-count that segment.
 	if s.f != nil && (len(s.sealed) == 0 || s.sealed[len(s.sealed)-1] != s.active) {
 		m.Segments++
