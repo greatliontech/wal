@@ -3,7 +3,7 @@
 ## 1. Package Architecture (Single-Package Leaf Module)
 
 - **`wal`** (root `github.com/greatliontech/wal`): Consumer-agnostic shared multi-stream segment-based write-ahead log (`Store`, `Open`, `Options`, `Entry`, `Cell`, `Class`), sparse-sampled provider-range index + FIFO ring tail cache (`index.go`, `cache.go`), preallocated/recycled segment chain + wave/pipelined flush barriers (`segment.go`), sealed-segment integrity scrub (`scrub.go`), optional store-level C2SP `XAES-256-GCM` encryption-at-rest (`xaes.go`), and closed-set filesystem seam (`FS`, `File`, `OSFS`, `ConfinedFS`, `NoSyncFS` in `fs.go`).
-- Runtime dependencies: Go standard library, `github.com/greatliontech/xaes`, `golang.org/x/sys/unix`, and `github.com/zeebo/xxh3` (`pgregory.net/rapid` in tests).
+- Runtime dependencies: Go standard library, `github.com/greatliontech/xaes`, `golang.org/x/sys/{unix,windows}`, and `github.com/zeebo/xxh3` (`pgregory.net/rapid` in tests).
 
 ## 2. Contracts & Issue Queues
 
@@ -59,5 +59,5 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/g
 
 - **`.stipulator/policy.textproto` dynamic-state vouches** (mirrored locally in gitignored `vouches` and `benchmarks/vouches` when running local `gomutant` or `pew`):
   - `github.com/zeebo/xxh3:key`: fixed `xxh3` secret constants.
-  - `golang.org/x/sys/unix:mapper`: `Mmap`/`Munmap`/`Mremap` mapping registry (unreferenced across `wal`, which invokes only `Fallocate`, `Fdatasync`, `Flock`, and `Fadvise`).
+  - `golang.org/x/sys/unix:mapper`: `Mmap`/`Munmap`/`Mremap` mapping registry (unreferenced across `wal`, which invokes only `Fallocate`, `Fdatasync`, `Fsync`, `Flock`, `Pwritev`, `FcntlInt`, `FcntlFstore`, and `Fadvise`).
   - `pgregory.net/rapid` post-init generator/lookup singletons and deterministic memo caches (`anyRuneGen`, `anyRuneGenNoNL`, `charClassGens`, `compiledRegexps`, `defaultRunes`, `defaultTables`, `expandedTables`, `regexpNames`, `visBitSetColor`, `visBitUnsetColor`, `visTmpl`).

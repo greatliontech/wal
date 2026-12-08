@@ -10,17 +10,29 @@ import (
 	"testing"
 )
 
-// The real seam keeps its own smoke coverage on the host OS build: one
-// store lifecycle on the unwrapped filesystem — real dir-chain walk,
-// real flushes — so the production passthrough is never exercised only
-// through the suites' confined seam. Deliberately machine-local
-// evidence on the persistent backing device (/var/tmp, never tmpfs).
-func TestRealSeamSmoke(t *testing.T) {
-	dir, err := os.MkdirTemp("/var/tmp", "wal-realseam-*")
+func realSeamTempDir(t *testing.T, pattern string) string {
+	t.Helper()
+	base := ""
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat("/var/tmp"); err == nil && fi.IsDir() {
+			base = "/var/tmp"
+		}
+	}
+	dir, err := os.MkdirTemp(base, pattern)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// The real seam keeps its own smoke coverage on the host OS build: one
+// store lifecycle on the unwrapped filesystem — real dir-chain walk,
+// real flushes — so the production passthrough is never exercised only
+// through the suites' confined seam. Deliberately machine-local
+// evidence on a persistent backing device (/var/tmp on Unix, never tmpfs).
+func TestRealSeamSmoke(t *testing.T) {
+	dir := realSeamTempDir(t, "wal-realseam-*")
 	st, err := Open(dir, Options{SegmentSize: 4 << 10})
 	if err != nil {
 		t.Fatal(err)
@@ -46,11 +58,7 @@ func TestRealSeamSmoke(t *testing.T) {
 // 1,200-entry batch whose 2,400 scatter-gather slices span three UIO_MAXIOV
 // (1024) pwritev chunks.
 func TestRealSeamVectoredPwritevAndMaxIov(t *testing.T) {
-	dir, err := os.MkdirTemp("/var/tmp", "wal-realseam-vec-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := realSeamTempDir(t, "wal-realseam-vec-*")
 
 	opts := Options{SegmentSize: 4 << 20, CacheBytes: -1}
 	st, err := Open(dir, opts)

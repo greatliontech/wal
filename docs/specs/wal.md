@@ -203,6 +203,7 @@ seq order:
 | `%016d.seg` | a segment in service (the decimal is the segment seq) |
 | `%016d.pool` | a reclaimed segment awaiting recycling |
 | `%08d.spare` | a pre-warmed segment not yet in service |
+| `LOCK` | an optional advisory lock file on platforms where directory handles cannot be advisory-locked directly |
 
 **REQ-wal-inert-files** (invariant): `.pool` and `.spare` files MUST
 carry no live data: deleting either never affects durable state, and
@@ -220,9 +221,10 @@ resurrecting reclaimed records (REQ-wal-previous-life's premise).
 
 **REQ-wal-single-opener** (behavior): the store MUST enforce exactly
 one opener of the directory at a time: open takes a non-blocking
-exclusive lock on the directory (held for the store's lifetime,
-released by Close or opener death) and refuses with `ErrLocked` when
-it is already held.
+exclusive advisory lock on the directory (or on `LOCK` inside the
+directory on platforms where directory handles cannot be locked
+directly), held for the store's lifetime, released by Close or opener
+death, and refuses with `ErrLocked` when it is already held.
 
 > The exclusion is load-bearing, not hygiene — recovery mutates the
 > directory (§5's residue discards, the adoption mark, and the
@@ -866,7 +868,9 @@ MUST be a measured-tradeoff-curve choice, never an assumed deployment
 size — segment size, sync mode, pre-warming, pool depth, entry-cache
 budget, the scrub cadence (zero = no background scrub; the pass stays
 callable either way, REQ-wal-scrub), the optional encryption key
-(`nil` = unencrypted, REQ-wal-encryption), and the no-durability mode
+(`nil` = unencrypted, REQ-wal-encryption), the optional Darwin
+host-buffer `fsync` opt-down (`false` = full media durability via
+`F_FULLFSYNC` on Darwin; no-op elsewhere), and the no-durability mode
 (REQ-wal-noflush-mode) — with the
 default sync mode (the zero value) the group-commit wave, whose
 formation window is bounded by a fraction of observed flush duration

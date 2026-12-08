@@ -111,6 +111,11 @@ type Options struct {
 	// poison; this disables only the flushes themselves
 	// (docs/specs/wal.md §4.4).
 	UnsafeNoFsync bool
+	// NoFullFsync opts Darwin down from F_FULLFSYNC (physical drive-cache
+	// barrier) to host-buffer fsync(2) when using the built-in OSFS seam
+	// (directly or wrapped in ConfinedFS). Ignored on non-Darwin platforms
+	// and custom third-party FS implementations.
+	NoFullFsync bool
 	// FS overrides the filesystem seam (nil = the real filesystem).
 	FS FS
 	// CacheBytes bounds the entry cache (the hot tail served from
@@ -1332,9 +1337,7 @@ func open(dir string, o Options) (sg *segments, cellsRS map[uint64]replayCell, i
 	if o.SegmentSize < minSegSize {
 		return nil, nil, nil, fmt.Errorf("wal: Options.SegmentSize (%d) must be at least %d bytes (header + control record); it has no default", o.SegmentSize, minSegSize)
 	}
-	if o.FS == nil {
-		o.FS = osFS{}
-	}
+	o.FS = applyNoFullFsync(o.FS, o.NoFullFsync)
 	if err := o.FS.MkdirAll(dir); err != nil {
 		return nil, nil, nil, err
 	}

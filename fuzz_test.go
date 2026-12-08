@@ -9,11 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 	"testing"
 	"unsafe"
 
 	"github.com/zeebo/xxh3"
-	"golang.org/x/sys/unix"
 )
 
 // FuzzParsePayloadAndPeekAppend fuzzes the internal WAL record codec
@@ -558,7 +558,7 @@ func FuzzWritevAtSteppedAndVectoredAppend(f *testing.F) {
 			}
 			if s == 0 && eintrBudget > 0 {
 				eintrBudget--
-				return 0, unix.EINTR
+				return 0, syscall.EINTR
 			}
 			limit := avail
 			if s != 0xff {
@@ -586,6 +586,94 @@ func FuzzWritevAtSteppedAndVectoredAppend(f *testing.F) {
 			if got != orig[i] {
 				t.Fatalf("iovs[%d] header mutated: got %+v, want %+v", i, got, orig[i])
 			}
+		}
+	})
+}
+
+// FuzzConfinedFS fuzzes ConfinedFS across arbitrary path, metacharacter,
+// relative/absolute, "..", and symlink-containing inputs against an independent
+// boundary containment check, ensuring no operation ever observes, mutates, or
+// enumerates files at or outside root.
+func FuzzConfinedFS(f *testing.F) {
+	for _, s := range []string{
+		"",
+		".",
+		"..",
+		"/",
+		"tenant",
+		"tenant/0001.seg",
+		"tenant/*.seg",
+		"tenant/../escape-dir/*.seg",
+		"*/0001.seg",
+		"tenant/*/../../outer.txt",
+		"escape-dir/outer.txt",
+		"tenant/escape-sub/*.txt",
+		"tenant/*/*.txt",
+		"tenant/escape.seg",
+		"tenant/[bad",
+		`tenant\a\*.seg`,
+	} {
+		f.Add(s)
+	}
+
+	base := f.TempDir()
+	outerSecret := filepath.Join(base, "outer.txt")
+	if err := os.WriteFile(outerSecret, []byte("secret"), 0o600); err != nil {
+		f.Fatal(err)
+	}
+	outerInfo, err := os.Stat(outerSecret)
+	if err != nil {
+		f.Fatal(err)
+	}
+	jail := filepath.Join(base, "jail")
+	tenant := filepath.Join(jail, "tenant")
+	if err := os.MkdirAll(tenant, 0o755); err != nil {
+		f.Fatal(err)
+	}
+	goodSeg := filepath.Join(tenant, "0001.seg")
+	if err := os.WriteFile(goodSeg, []byte("ok"), 0o644); err != nil {
+		f.Fatal(err)
+	}
+	// Optional symlinks escaping jail (both at jail/escape-dir and nested inside tenant/escape-sub).
+	_ = os.Symlink(base, filepath.Join(jail, "escape-dir"))
+	_ = os.Symlink(base, filepath.Join(tenant, "escape-sub"))
+	_ = os.Symlink(outerSecret, filepath.Join(tenant, "escape.seg"))
+
+	cfs := ConfinedFS(jail, OSFS())
+
+	f.Fuzz(func(t *testing.T, relOrRaw string) {
+		for _, candidate := range []string{
+			relOrRaw,
+			jail + string(filepath.Separator) + relOrRaw,
+		} {
+			if rf, err := cfs.OpenRead(candidate); err == nil {
+				var buf [16]byte
+				n, _ := rf.ReadAt(buf[:], 0)
+				_ = rf.Close()
+				if bytes.Equal(buf[:n], []byte("secret")) {
+					t.Fatalf("ConfinedFS.OpenRead(%q) read outer secret!", candidate)
+				}
+			}
+			if df, err := cfs.OpenDir(candidate); err == nil {
+				_ = df.Close()
+			}
+			matches, gerr := cfs.Glob(candidate)
+			if gerr == nil {
+				for _, m := range matches {
+					rel, rerr := filepath.Rel(jail, m)
+					if rerr != nil || rel == "." || !filepath.IsLocal(rel) {
+						t.Fatalf("ConfinedFS.Glob(%q) returned out-of-jail path %q", candidate, m)
+					}
+					if filepath.Base(m) == "outer.txt" {
+						if fi, serr := os.Stat(m); serr == nil && os.SameFile(fi, outerInfo) {
+							t.Fatalf("ConfinedFS.Glob(%q) traversed escaping symlink to %q", candidate, m)
+						}
+					}
+				}
+			}
+		}
+		if b, serr := os.ReadFile(outerSecret); serr != nil || string(b) != "secret" {
+			t.Fatalf("outer secret altered: %q (%v)", b, serr)
 		}
 	})
 }

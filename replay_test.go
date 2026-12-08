@@ -1694,4 +1694,18 @@ func TestOpenRefusesNonCanonicalSegmentAndPoolNames(t *testing.T) {
 			}
 		})
 	}
+
+	// An unlocked LOCK file in the store directory is permitted by REQ-wal-dir-layout
+	// and must neither trip Open nor trip Inspect.
+	if err := os.WriteFile(filepath.Join(seedDir, "LOCK"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if sum, ierr := Inspect(seedDir, Options{}); ierr != nil || sum.Streams[1].Last != 2 {
+		t.Fatalf("Inspect with LOCK file = (%+v, %v), want Last=2", sum, ierr)
+	}
+	sOK, oerr := Open(seedDir, testOptions(Options{SegmentSize: 1024}))
+	if oerr != nil {
+		t.Fatalf("Open with LOCK file failed: %v", oerr)
+	}
+	_ = sOK.Close()
 }

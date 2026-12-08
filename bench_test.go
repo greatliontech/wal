@@ -12,8 +12,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // Benchmarks measure the store's own cost surfaces: append latency and
@@ -589,7 +587,7 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 				if oerr != nil {
 					b.Fatalf("evict open: %v", oerr)
 				}
-				if ferr := unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED); ferr != nil {
+				if ferr := benchEvictFileCache(f); ferr != nil {
 					_ = f.Close()
 					b.Fatalf("evict sealed: %v", ferr)
 				}
@@ -610,13 +608,9 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 				b.Fatalf("tail copy: %v", werr)
 			}
 			_ = sf.Close()
-			if serr := unix.Fdatasync(int(df.Fd())); serr != nil {
+			if serr := benchSyncAndEvictFileCache(df); serr != nil {
 				_ = df.Close()
-				b.Fatalf("tail sync: %v", serr)
-			}
-			if ferr := unix.Fadvise(int(df.Fd()), 0, 0, unix.FADV_DONTNEED); ferr != nil {
-				_ = df.Close()
-				b.Fatalf("tail evict: %v", ferr)
+				b.Fatalf("tail sync/evict: %v", serr)
 			}
 			if xerr := df.Close(); xerr != nil {
 				b.Fatalf("tail close: %v", xerr)
@@ -697,7 +691,7 @@ func benchOpenReplay(b *testing.B, key *[32]byte) {
 
 func mustGlob(b *testing.B, dir string) []string {
 	b.Helper()
-	segs, err := osFS{}.Glob(dir + "/*.seg")
+	segs, err := osFS{}.Glob(filepath.Join(dir, "*.seg"))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -733,13 +727,9 @@ func cloneEvicted(b *testing.B, src, dst string, copyBuf []byte) {
 			b.Fatalf("clone copy: %v", err)
 		}
 		_ = sf.Close()
-		if err := unix.Fdatasync(int(f.Fd())); err != nil {
+		if err := benchSyncAndEvictFileCache(f); err != nil {
 			_ = f.Close()
-			b.Fatalf("clone sync: %v", err)
-		}
-		if err := unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED); err != nil {
-			_ = f.Close()
-			b.Fatalf("clone evict: %v", err)
+			b.Fatalf("clone sync/evict: %v", err)
 		}
 		if err := f.Close(); err != nil {
 			b.Fatalf("clone close: %v", err)

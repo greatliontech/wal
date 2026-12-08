@@ -157,6 +157,10 @@ func newIndex(dir string, cacheBytes int64, fs FS) *index {
 }
 
 func segFilePath(dir string, seq int) string {
+	return segFilePathForOS(dir, seq, runtime.GOOS, byte(filepath.Separator))
+}
+
+func segFilePathForOS(dir string, seq int, goos string, sep byte) string {
 	var tmp [20]byte // "%016d.seg" = 20 bytes
 	u := uint64(seq)
 	for i := 15; i >= 0; i-- {
@@ -167,12 +171,15 @@ func segFilePath(dir string, seq int) string {
 	if dir == "" || dir == "." {
 		return string(tmp[:])
 	}
-	if dir[len(dir)-1] == '/' {
+	if goos == "windows" && len(dir) == 3 && dir[1] == ':' && dir[2] == '.' {
+		return dir[:2] + string(tmp[:])
+	}
+	if isSepForOS(dir[len(dir)-1], goos) {
 		return dir + string(tmp[:])
 	}
 	out := make([]byte, len(dir)+1+len(tmp))
 	copy(out, dir)
-	out[len(dir)] = '/'
+	out[len(dir)] = sep
 	copy(out[len(dir)+1:], tmp[:])
 	return string(out)
 }

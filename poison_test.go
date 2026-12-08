@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -264,7 +265,7 @@ func TestFaultRecycleRenamePoisons(t *testing.T) {
 func TestOpenAncestorChainRefusals(t *testing.T) {
 	mk := func(t *testing.T) (string, string) {
 		base := testStoreDir(t)
-		dir := base + "/a/b/store"
+		dir := filepath.Join(base, "a", "b", "store")
 		return base, dir
 	}
 
@@ -273,7 +274,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 	base, dir := mk(t)
 	f := newFaultFS()
 	f.arm("sync", func(name string) error {
-		if name == base+"/a/b" {
+		if name == filepath.Join(base, "a", "b") {
 			return errors.New("injected: EIO on first-level dirsync")
 		}
 		return nil
@@ -317,7 +318,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 	base, dir = mk(t)
 	f = newFaultFS()
 	f.arm("opendir", func(name string) error {
-		if name == base+"/a/b" {
+		if name == filepath.Join(base, "a", "b") {
 			return errors.New("injected: first level unopenable")
 		}
 		return nil
@@ -331,7 +332,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 	base, dir = mk(t)
 	f = newFaultFS()
 	f.arm("close", func(name string) error {
-		if name == base+"/a/b" {
+		if name == filepath.Join(base, "a", "b") {
 			return errors.New("injected: first-level close fault")
 		}
 		return nil
@@ -342,7 +343,7 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 	base, dir = mk(t)
 	f = newFaultFS()
 	f.arm("close", func(name string) error {
-		if name == base+"/a" {
+		if name == filepath.Join(base, "a") {
 			return errors.New("injected: ancestor close fault")
 		}
 		return nil

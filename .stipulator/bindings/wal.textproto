@@ -233,8 +233,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-dir-layout"
-  content_hash: "eb14a59e2fe7486d4e26ab2682000fcc6fba02bb15d488ae9637287e9ef17a4e"
-  source_hash: "51ed52bc4d5cd68daec7b761bd4209a8f01428294fbbdd55172ab011ee20ef9c"
+  content_hash: "13b3018d1a458830754db090e1c6ed3937cfa3c968547d29538ac50784d4495e"
+  source_hash: "34d18fd65b4ede6a2e35be189fcde34ccc15463b9584cd8b0c041e906f21ead3"
   backend: "go"
   symbol: "github.com/greatliontech/wal.TestPoolSeqWatermark"
   role: BINDING_ROLE_TESTS
@@ -253,8 +253,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-single-opener"
-  content_hash: "7bffff2d148e4cec9baacdda8ee172392656c87737ccef77a2373cd05ee894aa"
-  source_hash: "a4b23bed10ae40bee9ade79270f31ca50f904d91e51be60901d560ed16a320e0"
+  content_hash: "5548ec300cc9b79ca02a8a6025e3342dfc4906edb911260843cb9c55af3e6c7e"
+  source_hash: "ee1dc2a57b2fd6a7e29c5e8e40e2880f5c8b3bb4b8017cedff98ce2fe5147108"
   backend: "go"
   symbol: "github.com/greatliontech/wal.TestSecondOpenerRefused"
   role: BINDING_ROLE_TESTS
@@ -463,8 +463,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-config-scale-free"
-  content_hash: "f7f7a28e8eb11195db2cd3d0e2ed004606f04184dcc502c4e858917a8a4beae7"
-  source_hash: "84cfd09e2b9c6494eff5208c9445f7f89e270a781f69829b94fa05f3ed0b5464"
+  content_hash: "bc528ab7ecb470a73f4f69e598ac2a29698d7f4061ab11ed67eaa1ebcf83069a"
+  source_hash: "d715b45e685e4b5901c7bf46e9f73d553317ff7981ed6fe44aafee56978d3c17"
   backend: "go"
   symbol: "github.com/greatliontech/wal.TestOpenRequiresSegmentSize"
   role: BINDING_ROLE_TESTS
@@ -2597,8 +2597,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-dir-layout"
-  content_hash: "eb14a59e2fe7486d4e26ab2682000fcc6fba02bb15d488ae9637287e9ef17a4e"
-  source_hash: "51ed52bc4d5cd68daec7b761bd4209a8f01428294fbbdd55172ab011ee20ef9c"
+  content_hash: "13b3018d1a458830754db090e1c6ed3937cfa3c968547d29538ac50784d4495e"
+  source_hash: "34d18fd65b4ede6a2e35be189fcde34ccc15463b9584cd8b0c041e906f21ead3"
   backend: "go"
   symbol: "github.com/greatliontech/wal.TestOpenRefusesNonCanonicalSegmentAndPoolNames"
   role: BINDING_ROLE_TESTS
@@ -2638,8 +2638,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-single-opener"
-  content_hash: "7bffff2d148e4cec9baacdda8ee172392656c87737ccef77a2373cd05ee894aa"
-  source_hash: "a4b23bed10ae40bee9ade79270f31ca50f904d91e51be60901d560ed16a320e0"
+  content_hash: "5548ec300cc9b79ca02a8a6025e3342dfc4906edb911260843cb9c55af3e6c7e"
+  source_hash: "ee1dc2a57b2fd6a7e29c5e8e40e2880f5c8b3bb4b8017cedff98ce2fe5147108"
   backend: "go"
   symbol: "github.com/greatliontech/wal.Open"
   role: BINDING_ROLE_IMPLEMENTS
@@ -2648,8 +2648,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-single-opener"
-  content_hash: "7bffff2d148e4cec9baacdda8ee172392656c87737ccef77a2373cd05ee894aa"
-  source_hash: "a4b23bed10ae40bee9ade79270f31ca50f904d91e51be60901d560ed16a320e0"
+  content_hash: "5548ec300cc9b79ca02a8a6025e3342dfc4906edb911260843cb9c55af3e6c7e"
+  source_hash: "ee1dc2a57b2fd6a7e29c5e8e40e2880f5c8b3bb4b8017cedff98ce2fe5147108"
   backend: "go"
   symbol: "github.com/greatliontech/wal.TestErrLockedAndConcurrentInspect"
   role: BINDING_ROLE_TESTS

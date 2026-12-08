@@ -28,6 +28,11 @@ jobs:
       pre: |
         test -z "$(gofmt -l . | tee /dev/stderr)"
         go mod tidy && git diff --exit-code -- go.mod go.sum
+        for os in linux darwin freebsd windows; do
+          for arch in amd64 arm64; do
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go vet ./...
+          done
+        done
       short: true
       short-timeout: 5m
       full-timeout: 25m
@@ -92,3 +97,20 @@ jobs:
 
       - name: DPOR schedule exploration
         run: go test -tags dst -race -timeout 30m -count=1 ./...
+
+  cross-os:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+      - run: go vet ./...
+      - run: go test -short -count=1 -timeout=20m ./...

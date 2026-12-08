@@ -11,10 +11,10 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"pgregory.net/rapid"
 )
 
@@ -907,7 +907,7 @@ func TestWritevAtSteppedChunkingShortWritesEINTRAndErrors(t *testing.T) {
 			}
 			step++
 			if step%4 == 1 {
-				return 0, unix.EINTR
+				return 0, syscall.EINTR
 			}
 			var flat []byte
 			for _, c := range chunk {
@@ -923,7 +923,7 @@ func TestWritevAtSteppedChunkingShortWritesEINTRAndErrors(t *testing.T) {
 			}
 			copy(disk[off:], flat[:limit])
 			if step%5 == 0 {
-				return limit, unix.EINTR
+				return limit, syscall.EINTR
 			}
 			return limit, nil
 		}, orig, baseOff, maxIov)

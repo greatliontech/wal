@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	iofs "io/fs"
 	"os"
 	"path/filepath"
@@ -16,7 +17,6 @@ import (
 	"syscall"
 	"testing"
 
-	"golang.org/x/sys/unix"
 	"pgregory.net/rapid"
 )
 
@@ -278,20 +278,14 @@ func TestErrLockedAndConcurrentInspect(t *testing.T) {
 	}
 	closed = true
 
-	// External advisory LOCK_EX on dir also maps to ErrLocked at Open, while Inspect succeeds.
-	df, err := os.Open(dir)
-	if err != nil {
-		t.Fatalf("os.Open(dir): %v", err)
-	}
-	defer func() { _ = df.Close() }()
-	if err := unix.Flock(int(df.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		t.Fatalf("external Flock: %v", err)
-	}
+	// External advisory exclusive lock on dir also maps to ErrLocked at Open, while Inspect succeeds.
+	unlockExternal := lockExternalStoreDir(t, dir)
+	defer unlockExternal()
 	if st3, err := Open(dir, opts); !errors.Is(err, ErrLocked) {
 		if st3 != nil {
 			_ = st3.Close()
 		}
-		t.Fatalf("Open against external flock err = %v, want ErrLocked", err)
+		t.Fatalf("Open against external lock err = %v, want ErrLocked", err)
 	}
 	sum2, err := Inspect(dir, Options{})
 	if err != nil {
@@ -364,19 +358,26 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 		t.Fatalf("Inspect(\"../..\") on ConfinedFS(\"..\") err = %v, want os.ErrPermission", err)
 	}
 	// Wildcard directory components in Glob must never enumerate c.root or out-of-root paths.
-	for _, badPat := range []string{
-		"",
+	if _, err := ConfinedFS("/jail", forbidInner).Glob(""); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ConfinedFS.Glob(\"\") err = %v, want os.ErrNotExist", err)
+	}
+	badPats := []string{
 		"/jail",
 		"/jail/*.seg",
 		"/jail/*/*.seg",
 		"/jail/?/*.seg",
 		"/jail/[a]/*.seg",
-		`/jail/\a/*.seg`,
 		"/*/../jail/sub/*.seg",
 		"/etc/*/../../jail/sub/*.seg",
 		"/jail/sub/*/../../etc/*.seg",
 		"/jail/sub/*/../../*.seg",
-	} {
+	}
+	if runtime.GOOS != "windows" {
+		// On Unix, '\' is a glob escape metacharacter, making "\a" a wildcard
+		// component directly beneath "/jail"; on Windows, '\' is a path separator.
+		badPats = append(badPats, `/jail/\a/*.seg`)
+	}
+	for _, badPat := range badPats {
 		if _, err := ConfinedFS("/jail", forbidInner).Glob(badPat); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("ConfinedFS.Glob(%q) err = %v, want os.ErrPermission", badPat, err)
 		}
@@ -413,47 +414,49 @@ func TestInspectMissingEmptyAndValidation(t *testing.T) {
 	}
 	assertDirBytesUnchanged(t, tenantA, tenantSnap)
 
-	deepOuter := filepath.Join(sandboxParent, "outer", "d1", "d2")
-	outerTargetParent := filepath.Join(sandboxParent, "outer", "d1", "jail")
-	outerExistingWAL := filepath.Join(outerTargetParent, "existing")
-	stOuter, err := Open(outerExistingWAL, testOptions(Options{SegmentSize: 4 << 10}))
-	if err != nil {
-		t.Fatalf("Open outerExistingWAL: %v", err)
-	}
-	if err := stOuter.Append(1, []Entry{ent(1, 1, []byte("outer-secret"))}, nil, Durable); err != nil {
-		t.Fatalf("Append outerExistingWAL: %v", err)
-	}
-	if err := stOuter.Close(); err != nil {
-		t.Fatalf("Close outerExistingWAL: %v", err)
-	}
-	if err := os.MkdirAll(deepOuter, 0o700); err != nil {
-		t.Fatalf("MkdirAll deepOuter: %v", err)
-	}
-	symPath := filepath.Join(sandboxParent, "sym")
-	if err := os.Symlink(deepOuter, symPath); err != nil {
-		t.Fatalf("Symlink: %v", err)
-	}
-	// Uncleaned path: sym/../jail/existing lexically cleans to jailRoot/existing,
-	// whereas uncleaned kernel traversal resolves sym -> outer/d1/d2, .. -> outer/d1,
-	// landing on outer/d1/jail/existing!
-	detourRead := symPath + "/../jail/existing"
-	if _, err := Inspect(detourRead, Options{FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, iofs.ErrNotExist) {
-		t.Fatalf("Inspect(symlink detour %q) err = %v, want fs.ErrNotExist (must not read outerExistingWAL)", detourRead, err)
-	}
-	detourWrite := symPath + "/../jail/created"
-	stDetour, err := Open(detourWrite, Options{SegmentSize: 4 << 10, FS: NoSyncFS(ConfinedFS(jailRoot, OSFS()))})
-	if err != nil {
-		t.Fatalf("Open(detourWrite): %v", err)
-	}
-	if err := stDetour.Close(); err != nil {
-		t.Fatalf("Close(detourWrite): %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(outerTargetParent, "created")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("Open(symlink detour) escaped jail and created %s (err=%v)", filepath.Join(outerTargetParent, "created"), err)
-	}
-	if _, err := os.Stat(filepath.Join(jailRoot, "created")); err != nil {
-		t.Fatalf("expected cleaned path inside jailRoot to exist: %v", err)
-	}
+	t.Run("symlink-detour", func(t *testing.T) {
+		deepOuter := filepath.Join(sandboxParent, "outer", "d1", "d2")
+		outerTargetParent := filepath.Join(sandboxParent, "outer", "d1", "jail")
+		outerExistingWAL := filepath.Join(outerTargetParent, "existing")
+		stOuter, err := Open(outerExistingWAL, testOptions(Options{SegmentSize: 4 << 10}))
+		if err != nil {
+			t.Fatalf("Open outerExistingWAL: %v", err)
+		}
+		if err := stOuter.Append(1, []Entry{ent(1, 1, []byte("outer-secret"))}, nil, Durable); err != nil {
+			t.Fatalf("Append outerExistingWAL: %v", err)
+		}
+		if err := stOuter.Close(); err != nil {
+			t.Fatalf("Close outerExistingWAL: %v", err)
+		}
+		if err := os.MkdirAll(deepOuter, 0o700); err != nil {
+			t.Fatalf("MkdirAll deepOuter: %v", err)
+		}
+		symPath := filepath.Join(sandboxParent, "sym")
+		if err := os.Symlink(deepOuter, symPath); err != nil {
+			t.Skipf("symlink unsupported in test environment: %v", err)
+		}
+		// Uncleaned path: sym/../jail/existing lexically cleans to jailRoot/existing,
+		// whereas uncleaned kernel traversal resolves sym -> outer/d1/d2, .. -> outer/d1,
+		// landing on outer/d1/jail/existing!
+		detourRead := symPath + string(filepath.Separator) + ".." + string(filepath.Separator) + "jail" + string(filepath.Separator) + "existing"
+		if _, err := Inspect(detourRead, Options{FS: ConfinedFS(jailRoot, OSFS())}); !errors.Is(err, iofs.ErrNotExist) {
+			t.Fatalf("Inspect(symlink detour %q) err = %v, want fs.ErrNotExist (must not read outerExistingWAL)", detourRead, err)
+		}
+		detourWrite := symPath + string(filepath.Separator) + ".." + string(filepath.Separator) + "jail" + string(filepath.Separator) + "created"
+		stDetour, err := Open(detourWrite, Options{SegmentSize: 4 << 10, FS: NoSyncFS(ConfinedFS(jailRoot, OSFS()))})
+		if err != nil {
+			t.Fatalf("Open(detourWrite): %v", err)
+		}
+		if err := stDetour.Close(); err != nil {
+			t.Fatalf("Close(detourWrite): %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(outerTargetParent, "created")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Open(symlink detour) escaped jail and created %s (err=%v)", filepath.Join(outerTargetParent, "created"), err)
+		}
+		if _, err := os.Stat(filepath.Join(jailRoot, "created")); err != nil {
+			t.Fatalf("expected cleaned path inside jailRoot to exist: %v", err)
+		}
+	})
 
 	// Regular .seg file path passed to OpenDir / Inspect must fail with ENOTDIR,
 	// never silently return an empty Summary{}.
@@ -1560,6 +1563,263 @@ func TestReplayParallelSealedEarlyErrorDrainsWorkersAndFiles(t *testing.T) {
 			}
 			if active := hOpen.activeReads.Load(); active != 0 {
 				t.Fatalf("Open returned with %d active worker ReadAt call(s)", active)
+			}
+		})
+	}
+}
+
+// TestConfinedFSHardening verifies empty-root/nil-inner panics, unified
+// os.ErrNotExist on empty paths across all 8 FS methods, wildcard-free child
+// Glob acceptance, cross-OS backslash/slash glob parsing, and kernel-enforced
+// os.Root symlink-escape blocking across all 8 FS methods under both
+// ConfinedFS(root, OSFS()) and ConfinedFS(root, NoSyncFS(OSFS())).
+func TestConfinedFSHardening(t *testing.T) {
+	assertPanicsWith := func(name, substr string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s did not panic", name)
+			}
+			if !strings.Contains(fmt.Sprint(r), substr) {
+				t.Fatalf("%s panic = %v, want substring %q", name, r, substr)
+			}
+		}()
+		fn()
+	}
+	assertPanicsWith("empty-root", "wal: empty ConfinedFS root", func() {
+		_ = ConfinedFS("", OSFS())
+	})
+	assertPanicsWith("nil-inner", "wal: nil ConfinedFS inner FS", func() {
+		_ = ConfinedFS(t.TempDir(), nil)
+	})
+
+	// Empty path "" must return os.ErrNotExist across all 8 FS methods without calling inner.
+	forbid := forbidAllFS{t: t}
+	cfsLex := ConfinedFS("/jail", forbid)
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"OpenDir", func() error { _, err := cfsLex.OpenDir(""); return err }},
+		{"MkdirAll", func() error { return cfsLex.MkdirAll("") }},
+		{"Create", func() error { _, err := cfsLex.Create(""); return err }},
+		{"OpenWrite", func() error { _, err := cfsLex.OpenWrite(""); return err }},
+		{"OpenRead", func() error { _, err := cfsLex.OpenRead(""); return err }},
+		{"RenameOld", func() error { return cfsLex.Rename("", "/jail/a") }},
+		{"RenameNew", func() error { return cfsLex.Rename("/jail/a", "") }},
+		{"Remove", func() error { return cfsLex.Remove("") }},
+		{"Glob", func() error { _, err := cfsLex.Glob(""); return err }},
+	} {
+		if err := tc.call(); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("empty-path %s err = %v, want os.ErrNotExist", tc.name, err)
+		}
+	}
+
+	// Cross-OS parseConfinedGlob, segFilePath, & applyNoFullFsync unit matrix.
+	if base, pat, wild, ok := parseConfinedGlob(`sub/*/../../outside`, "windows"); ok || !wild || base != "" || pat != "" {
+		t.Fatalf("windows forward-slash dotdot after wildcard accepted: (%q, %q, %v, %v)", base, pat, wild, ok)
+	}
+	if base, _, wild, ok := parseConfinedGlob(`jail\tenantA\*.seg`, "windows"); !ok || !wild || base == "." {
+		t.Fatalf("windows backslash separator treated as glob meta: base=%q wild=%v ok=%v", base, wild, ok)
+	}
+	if base, _, wild, ok := parseConfinedGlob(`/jail/\a/*.seg`, "linux"); !ok || !wild || base != filepath.Clean("/jail") {
+		t.Fatalf("unix backslash escape not treated as glob meta: base=%q wild=%v ok=%v", base, wild, ok)
+	}
+	if got := segFilePathForOS("C:.", 1, "windows", '\\'); got != "C:0000000000000001.seg" {
+		t.Fatalf("segFilePathForOS(\"C:.\", 1, windows) = %q, want %q", got, "C:0000000000000001.seg")
+	}
+	if got := segFilePathForOS("C:.", 1, "linux", '/'); got != "C:./0000000000000001.seg" {
+		t.Fatalf("segFilePathForOS(\"C:.\", 1, linux) = %q, want %q", got, "C:./0000000000000001.seg")
+	}
+	for _, fsIn := range []FS{
+		nil,
+		OSFS(),
+		ConfinedFS("/jail", OSFS()),
+		NoSyncFS(ConfinedFS("/jail", OSFS())),
+		ConfinedFS("/jail", NoSyncFS(OSFS())),
+	} {
+		applied := applyNoFullFsync(fsIn, true)
+		var inner FS = applied
+		if c, ok := inner.(confinedFS); ok {
+			inner = c.inner
+		}
+		if n, ok := inner.(noSyncFS); ok {
+			inner = n.inner
+		}
+		if c, ok := inner.(confinedFS); ok {
+			inner = c.inner
+		}
+		ofs, ok := inner.(osFS)
+		if !ok || !ofs.noFullFsync {
+			t.Fatalf("applyNoFullFsync(%T, true) did not set osFS.noFullFsync", fsIn)
+		}
+	}
+
+	// MkdirAll bootstrap when c.root does not exist yet on disk, and PathError.Path
+	// normalization when creating c.root fails because c.root is a regular file.
+	uncreatedRoot := filepath.Join(t.TempDir(), "uncreated-jail")
+	uncreatedChild := filepath.Join(uncreatedRoot, "tenant", "nested")
+	if err := ConfinedFS(uncreatedRoot, OSFS()).MkdirAll(uncreatedChild); err != nil {
+		t.Fatalf("MkdirAll on uncreated root: %v", err)
+	}
+	if fi, err := os.Stat(uncreatedChild); err != nil || !fi.IsDir() {
+		t.Fatalf("Stat(uncreatedChild) = (%v, %v), want directory", fi, err)
+	}
+	fileAsRoot := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(fileAsRoot, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badMkdirTarget := filepath.Join(fileAsRoot, "child")
+	var pe *os.PathError
+	if merr := ConfinedFS(fileAsRoot, OSFS()).MkdirAll(badMkdirTarget); merr == nil || !errors.As(merr, &pe) || pe.Path != badMkdirTarget {
+		t.Fatalf("MkdirAll under file root = %v (pe=%+v), want PathError{Path:%q}", merr, pe, badMkdirTarget)
+	}
+
+	// Symlink escape inside root + wildcard-free child Glob on real OSFS & NoSyncFS(OSFS).
+	outer := t.TempDir()
+	outerFile := filepath.Join(outer, "secret.txt")
+	if err := os.WriteFile(outerFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outerDir := filepath.Join(outer, "sub")
+	if err := os.MkdirAll(outerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outerDir, "0000000000000001.seg"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	jail := filepath.Join(t.TempDir(), "jail")
+	realChild := filepath.Join(jail, "tenant")
+	if err := os.MkdirAll(realChild, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	childFile := filepath.Join(realChild, "0000000000000001.seg")
+	if err := os.WriteFile(childFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify NoSyncFS wrapping preservation under ConfinedFS(jail, NoSyncFS(OSFS()))
+	// before any symlink skip so maybeWrapNoSync is tested on every OS.
+	cfsNoSyncInner := ConfinedFS(jail, NoSyncFS(OSFS()))
+	for _, openFn := range []struct {
+		name string
+		open func() (File, error)
+	}{
+		{"OpenDir", func() (File, error) { return cfsNoSyncInner.OpenDir(realChild) }},
+		{"OpenRead", func() (File, error) { return cfsNoSyncInner.OpenRead(childFile) }},
+		{"OpenWrite", func() (File, error) { return cfsNoSyncInner.OpenWrite(childFile) }},
+		{"Create", func() (File, error) { return cfsNoSyncInner.Create(filepath.Join(realChild, "nosync-probe.tmp")) }},
+	} {
+		f, oerr := openFn.open()
+		if oerr != nil {
+			t.Fatalf("cfsNoSyncInner.%s: %v", openFn.name, oerr)
+		}
+		_, isNoSync := f.(noSyncFile)
+		if runtime.GOOS == "linux" && openFn.name != "OpenDir" && openFn.name != "OpenRead" {
+			if _, vok := asVectoredWriterAt(f); !vok {
+				_ = f.Close()
+				t.Fatalf("cfsNoSyncInner.%s lost vectoredWriterAt on linux", openFn.name)
+			}
+		}
+		_ = f.Close()
+		if !isNoSync {
+			t.Fatalf("cfsNoSyncInner.%s returned %T, want noSyncFile wrapper", openFn.name, f)
+		}
+	}
+	_ = cfsNoSyncInner.Remove(filepath.Join(realChild, "nosync-probe.tmp"))
+
+	symDir := filepath.Join(jail, "escape-dir")
+	symFile := filepath.Join(realChild, "escape-file.seg")
+	nestedSymDir := filepath.Join(realChild, "escape-sub")
+	if err := os.Symlink(outerDir, symDir); err != nil {
+		t.Skipf("symlink unsupported in test environment: %v", err)
+	}
+	if err := os.Symlink(outerFile, symFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outerDir, nestedSymDir); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, wrap := range []struct {
+		name string
+		fs   FS
+	}{
+		{"osfs", ConfinedFS(jail, OSFS())},
+		{"nosync-inside", ConfinedFS(jail, NoSyncFS(OSFS()))},
+		{"nosync-outside", NoSyncFS(ConfinedFS(jail, OSFS()))},
+	} {
+		t.Run(wrap.name, func(t *testing.T) {
+			// Wildcard-free child Glob must succeed for existing child paths and return (nil, nil) when absent.
+			gotDir, err := wrap.fs.Glob(realChild)
+			if err != nil || len(gotDir) != 1 || gotDir[0] != realChild {
+				t.Fatalf("Glob(realChild) = (%v, %v), want ([%q], nil)", gotDir, err, realChild)
+			}
+			gotFile, err := wrap.fs.Glob(childFile)
+			if err != nil || len(gotFile) != 1 || gotFile[0] != childFile {
+				t.Fatalf("Glob(childFile) = (%v, %v), want ([%q], nil)", gotFile, err, childFile)
+			}
+			gotMissing, err := wrap.fs.Glob(filepath.Join(realChild, "absent.seg"))
+			if err != nil || len(gotMissing) != 0 {
+				t.Fatalf("Glob(absent) = (%v, %v), want (nil, nil)", gotMissing, err)
+			}
+			// Post-wildcard symlink-directory traversal inside realChild/escape-sub must NOT enumerate outerDir.
+			if leaked, gerr := wrap.fs.Glob(filepath.Join(realChild, "*", "*.seg")); gerr != nil || len(leaked) != 0 {
+				t.Fatalf("Glob(realChild/*/*.seg) traversed escaping symlink dir: (%v, %v), want (nil, nil)", leaked, gerr)
+			}
+			// Non-existent root Glob returns (nil, nil) on valid pattern and ErrBadPattern on invalid syntax.
+			missingJailFS := ConfinedFS(filepath.Join(jail, "missing-root"), OSFS())
+			if m, gerr := missingJailFS.Glob(filepath.Join(jail, "missing-root", "sub", "*.seg")); gerr != nil || len(m) != 0 {
+				t.Fatalf("Glob(missing-root) = (%v, %v), want (nil, nil)", m, gerr)
+			}
+			if _, gerr := missingJailFS.Glob(filepath.Join(jail, "missing-root", "sub", "[bad")); !errors.Is(gerr, filepath.ErrBadPattern) {
+				t.Fatalf("Glob(missing-root bad syntax) = %v, want ErrBadPattern", gerr)
+			}
+
+			// Symlink escapes inside jail must fail with os.ErrPermission across all operations.
+			if df, derr := wrap.fs.OpenDir(symDir); !errors.Is(derr, os.ErrPermission) {
+				if df != nil {
+					_ = df.Close()
+				}
+				t.Fatalf("OpenDir(symDir) = %v, want os.ErrPermission", derr)
+			}
+			if merr := wrap.fs.MkdirAll(filepath.Join(symDir, "nested")); !errors.Is(merr, os.ErrPermission) {
+				t.Fatalf("MkdirAll(symDir/nested) = %v, want os.ErrPermission", merr)
+			}
+			if cf, cerr := wrap.fs.Create(filepath.Join(symDir, "new.seg")); !errors.Is(cerr, os.ErrPermission) {
+				if cf != nil {
+					_ = cf.Close()
+				}
+				t.Fatalf("Create(symDir/new.seg) = %v, want os.ErrPermission", cerr)
+			}
+			if wf, werr := wrap.fs.OpenWrite(symFile); !errors.Is(werr, os.ErrPermission) {
+				if wf != nil {
+					_ = wf.Close()
+				}
+				t.Fatalf("OpenWrite(symFile) = %v, want os.ErrPermission", werr)
+			}
+			if rf, rerr := wrap.fs.OpenRead(symFile); !errors.Is(rerr, os.ErrPermission) {
+				if rf != nil {
+					_ = rf.Close()
+				}
+				t.Fatalf("OpenRead(symFile) = %v, want os.ErrPermission", rerr)
+			}
+			if rerr := wrap.fs.Rename(filepath.Join(symDir, "0000000000000001.seg"), filepath.Join(realChild, "stolen.seg")); !errors.Is(rerr, os.ErrPermission) {
+				t.Fatalf("Rename(symDir/file -> realChild) = %v, want os.ErrPermission", rerr)
+			}
+			if rerr := wrap.fs.Rename(childFile, filepath.Join(symDir, "exfil.seg")); !errors.Is(rerr, os.ErrPermission) {
+				t.Fatalf("Rename(childFile -> symDir) = %v, want os.ErrPermission", rerr)
+			}
+			if derr := wrap.fs.Remove(filepath.Join(symDir, "0000000000000001.seg")); !errors.Is(derr, os.ErrPermission) {
+				t.Fatalf("Remove(symDir/file) = %v, want os.ErrPermission", derr)
+			}
+			if _, gerr := wrap.fs.Glob(filepath.Join(symDir, "*.seg")); !errors.Is(gerr, os.ErrPermission) {
+				t.Fatalf("Glob(symDir/*.seg) = %v, want os.ErrPermission", gerr)
+			}
+			if _, gerr := wrap.fs.Glob(symFile); !errors.Is(gerr, os.ErrPermission) {
+				t.Fatalf("Glob(symFile) = %v, want os.ErrPermission", gerr)
 			}
 		})
 	}
