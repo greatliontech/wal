@@ -144,7 +144,7 @@ func TestCacheGapPutRestartsWindow(t *testing.T) {
 // TestCacheRingEqualsGlobalFIFO drives the ring cache and the keyed-FIFO
 // model through random caller-shaped operation sequences and demands
 // observational equality: every index probe, the resident window, the
-// serveRange feed, and the charged bytes.
+// serveRangeInto feed, and the charged bytes.
 func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		budget := int64(rapid.IntRange(0, 8<<10).Draw(rt, "budget"))
@@ -198,45 +198,67 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 			if ok != mok || (ok && (wlo != mlo || whi != mhi)) {
 				rt.Fatalf("stream %d window: ring [%d,%d] ok=%v, model [%d,%d] ok=%v", s, wlo, whi, ok, mlo, mhi, mok)
 			}
-			// serveRange must feed exactly the model's contiguous hit run
-			// from lo, and a declining take must stop the feed AND report
-			// stopped with the declined index as next (the flag is what
+			// serveRangeInto must feed the model's contiguous hit run from lo
+			// under the maxBytes budget, report exact payload slabBytes, and
+			// signal stopped with the declined index as next (the flag is what
 			// spares the caller a redundant cold run).
 			if last[s] > 0 {
 				lo := rapid.Uint64Range(1, last[s]).Draw(rt, "srlo")
 				// hi ranges below, at, and past the window end so the
 				// clamp to the requested range is under the model too.
 				srHi := rapid.Uint64Range(lo+1, last[s]+2).Draw(rt, "srhi")
-				limit := rapid.SampledFrom([]int{0, 1, 2, 3, 1 << 30}).Draw(rt, "srlimit")
-				var fed []Entry
-				next, stopped := ring.serveRange(s, lo, srHi, func(e Entry) bool {
-					if len(fed) == limit {
-						return false
+				maxB := rapid.SampledFrom([]int64{0, 1, 32, 64, 128, 1 << 30}).Draw(rt, "srmax")
+				preCount := rapid.IntRange(0, 2).Draw(rt, "srpre")
+				var initOut []Entry
+				var initSize int64
+				if preCount > 0 {
+					initOut = make([]Entry, preCount)
+					for p := range initOut {
+						initOut[p] = Entry{Index: uint64(90000 + p), Epoch: 99, Payload: []byte{0xaa}}
+						initSize += entStoredSize(initOut[p])
 					}
-					fed = append(fed, e)
-					return true
-				})
-				mhits := 0
+				}
+				size := initSize
+				fed, slabBytes, next, stopped := ring.serveRangeInto(s, lo, srHi, maxB, &size, initOut)
+				var wantAdded []Entry
+				wantSize := initSize
+				wantSlab := 0
+				wantStop := false
 				for i := lo; i < srHi; i++ {
-					if _, hit := model.get(s, i); !hit {
+					me, hit := model.get(s, i)
+					if !hit {
 						break
 					}
-					mhits++
+					es := entStoredSize(me)
+					if (preCount+len(wantAdded)) != 0 && wantSize+es > maxB {
+						wantStop = true
+						break
+					}
+					wantAdded = append(wantAdded, me)
+					wantSize += es
+					wantSlab += len(me.Payload)
 				}
-				wantFed := min(mhits, limit)
-				if len(fed) != wantFed {
-					rt.Fatalf("serveRange fed %d from %d, want %d (run %d, limit %d)", len(fed), lo, wantFed, mhits, limit)
+				if len(fed) != preCount+len(wantAdded) {
+					rt.Fatalf("serveRangeInto fed %d (pre=%d) from %d, want %d (maxB=%d)", len(fed), preCount, lo, preCount+len(wantAdded), maxB)
 				}
-				if wantStop := mhits > limit; stopped != wantStop {
-					rt.Fatalf("serveRange stopped=%v, want %v (run %d, limit %d)", stopped, wantStop, mhits, limit)
+				for p := 0; p < preCount; p++ {
+					if fed[p].Index != uint64(90000+p) || fed[p].Epoch != 99 {
+						rt.Fatalf("serveRangeInto mutated pre-existing out[%d]: %+v", p, fed[p])
+					}
 				}
-				if next != lo+uint64(len(fed)) {
-					rt.Fatalf("serveRange next %d after %d fed from %d", next, len(fed), lo)
+				if stopped != wantStop {
+					rt.Fatalf("serveRangeInto stopped=%v, want %v (pre=%d maxB=%d)", stopped, wantStop, preCount, maxB)
 				}
-				for k, e := range fed {
+				if size != wantSize || slabBytes != wantSlab {
+					rt.Fatalf("serveRangeInto size=%d/%d slabBytes=%d/%d", size, wantSize, slabBytes, wantSlab)
+				}
+				if next != lo+uint64(len(wantAdded)) {
+					rt.Fatalf("serveRangeInto next %d after %d fed from %d", next, len(wantAdded), lo)
+				}
+				for k, e := range fed[preCount:] {
 					me, hit := model.get(s, lo+uint64(k))
 					if !hit || me.Index != e.Index || me.Epoch != e.Epoch {
-						rt.Fatalf("serveRange fed idx %d diverges from model", e.Index)
+						rt.Fatalf("serveRangeInto fed idx %d diverges from model", e.Index)
 					}
 				}
 			}

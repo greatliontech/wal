@@ -333,6 +333,9 @@ func (c *entryCache) putWithDetach(stream uint64, ents []Entry, alreadyDetached 
 // clearWindow empties stream's resident window while keeping its container
 // allocated for subsequent small appends.
 func (c *entryCache) clearWindow(stream uint64) {
+	if c.budget <= 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if sc := c.streams[stream]; sc != nil {
@@ -370,48 +373,73 @@ func (c *entryCache) evictOldest() bool {
 }
 
 func (c *entryCache) get(stream, idx uint64) (Entry, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	sc := c.streams[stream]
-	if sc == nil || sc.n == 0 || idx < sc.base || idx-sc.base >= uint64(sc.n) {
+	if c.budget <= 0 {
 		return Entry{}, false
 	}
-	return sc.at(int(idx - sc.base)).e, true
+	c.mu.Lock()
+	sc := c.streams[stream]
+	if sc == nil || sc.n == 0 || idx < sc.base || idx-sc.base >= uint64(sc.n) {
+		c.mu.Unlock()
+		return Entry{}, false
+	}
+	e := sc.at(int(idx - sc.base)).e
+	c.mu.Unlock()
+	return e, true
 }
 
 // window reports the stream's resident range [wlo, whi] — what a reader
 // can plan its cold runs around.
 func (c *entryCache) window(stream uint64) (wlo, whi uint64, ok bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	sc := c.streams[stream]
-	if sc == nil || sc.n == 0 {
+	if c.budget <= 0 {
 		return 0, 0, false
 	}
-	return sc.base, sc.base + uint64(sc.n-1), true
+	c.mu.Lock()
+	sc := c.streams[stream]
+	if sc == nil || sc.n == 0 {
+		c.mu.Unlock()
+		return 0, 0, false
+	}
+	wlo, whi = sc.base, sc.base+uint64(sc.n-1)
+	c.mu.Unlock()
+	return wlo, whi, true
 }
 
-// serveRange feeds resident entries [lo, hi) to take under one lock
-// acquisition, in index order, until the range ends, the window ends,
-// or take declines. Returns the next unserved index and whether take
-// stopped the collection.
-func (c *entryCache) serveRange(stream, lo, hi uint64, take func(Entry) bool) (next uint64, stopped bool) {
+// serveRangeInto appends resident entries in [lo, hi) into out under one lock
+// acquisition, respecting maxBytes (always taking the first entry when out is
+// empty). Returns the grown out slice, total payload bytes appended, next
+// unserved index, and whether maxBytes stopped collection.
+func (c *entryCache) serveRangeInto(stream, lo, hi uint64, maxBytes int64, size *int64, out []Entry) (newOut []Entry, slabBytes int, next uint64, stopped bool) {
+	if c.budget <= 0 || lo >= hi {
+		return out, 0, lo, false
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	sc := c.streams[stream]
-	if sc == nil || sc.n == 0 || lo >= hi || lo < sc.base || lo-sc.base >= uint64(sc.n) {
-		return lo, false
+	if sc == nil || sc.n == 0 || lo < sc.base || lo-sc.base >= uint64(sc.n) {
+		c.mu.Unlock()
+		return out, 0, lo, false
 	}
 	startOff := lo - sc.base
 	avail := uint64(sc.n) - startOff
 	count := int(min(hi-lo, avail))
-	baseOff := int(startOff)
+	mask := len(sc.slots) - 1
+	pos := (sc.head + int(startOff)) & mask
+	sz := *size
 	for k := 0; k < count; k++ {
-		if !take(sc.at(baseOff + k).e) {
-			return lo + uint64(k), true
+		e := sc.slots[pos].e
+		s := entStoredSize(e)
+		if len(out) != 0 && sz+s > maxBytes {
+			*size = sz
+			c.mu.Unlock()
+			return out, slabBytes, lo + uint64(k), true
 		}
+		slabBytes += len(e.Payload)
+		out = append(out, e)
+		sz += s
+		pos = (pos + 1) & mask
 	}
-	return lo + uint64(count), false
+	*size = sz
+	c.mu.Unlock()
+	return out, slabBytes, lo + uint64(count), false
 }
 
 // dropRange evicts [lo, hi] for the stream. The range always meets the
@@ -419,6 +447,9 @@ func (c *entryCache) serveRange(stream, lo, hi uint64, take func(Entry) bool) (n
 // rewinds from above) — a middle intersection over-drops to the window's
 // end, preserving contiguity.
 func (c *entryCache) dropRange(stream, lo, hi uint64) {
+	if c.budget <= 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sc := c.streams[stream]
@@ -452,6 +483,9 @@ func (c *entryCache) dropRange(stream, lo, hi uint64) {
 // drop releases a stream's cache entirely — removal's path, where
 // the stream IS cold and the container must not linger.
 func (c *entryCache) drop(stream uint64) {
+	if c.budget <= 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sc := c.streams[stream]

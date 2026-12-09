@@ -61,9 +61,10 @@ type Store struct {
 	// mutex makes unobservable to Remove, and the window in which a
 	// racing floor raise makes the pending re-emission stale (the
 	// pins' own index gates carry that case).
-	refreshGate  func()
-	refreshSlab  []byte
-	refreshItems []batchRecord
+	refreshGate   func()
+	refreshSlab   []byte
+	refreshItems  []batchRecord
+	pinReportPool sync.Pool
 
 	// scrubSem serializes scrub passes while allowing callers waiting on an
 	// active pass to abort promptly on context cancellation. scrubCancel and
@@ -373,15 +374,25 @@ func (w *Store) SetFloor(stream uint64, index uint64, meta []byte) error {
 // stale metadata pins block reclamation, fresh pin records are re-emitted
 // into the active segment and reclamation retries once.
 func (w *Store) reclaim() error {
+	var rep *pinReport
+	if v := w.pinReportPool.Get(); v != nil {
+		rep = v.(*pinReport)
+	} else {
+		rep = new(pinReport)
+	}
+	defer func() {
+		rep.resetForPool()
+		w.pinReportPool.Put(rep)
+	}()
 	for attempt := 0; ; attempt++ {
-		_, rep, err := w.seg.removeDeletable()
+		_, err := w.seg.removeDeletable(rep)
 		if err != nil {
 			return err
 		}
 		if attempt > 0 || (len(rep.cellStreams) == 0 && len(rep.floorStreams) == 0 && len(rep.sealStreams) == 0 && len(rep.instStreams) == 0) {
 			return nil
 		}
-		if err := w.refreshPins(rep); err != nil {
+		if err := w.refreshPins(*rep); err != nil {
 			return err
 		}
 	}

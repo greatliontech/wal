@@ -363,7 +363,7 @@ func TestRecordTooLargeBoundaries(t *testing.T) {
 					t.Fatalf("seed: %v", err)
 				}
 				rotBefore := st.Metrics().Rotations
-				revBefore := st.cl.nextRev[1]
+				revBefore := st.cl.entries[1].nextRev
 
 				// Exact single-entry payload budget:
 				// maxWire - (12 frame + 14 appendHdr + cellExtra + 21 entHdr + enc.over)
@@ -387,7 +387,7 @@ func TestRecordTooLargeBoundaries(t *testing.T) {
 				if gotRot := st.Metrics().Rotations; gotRot != rotBefore {
 					t.Fatalf("ErrRecordTooLarge rotated segment: %d -> %d", rotBefore, gotRot)
 				}
-				if gotRev := st.cl.nextRev[1]; gotRev != revBefore {
+				if gotRev := st.cl.entries[1].nextRev; gotRev != revBefore {
 					t.Fatalf("ErrRecordTooLarge advanced cell nextRev: %d -> %d", revBefore, gotRev)
 				}
 				if gotCell, ok, err := st.CellOf(1); err != nil || !ok || gotCell != *seedCell {

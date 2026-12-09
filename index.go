@@ -71,13 +71,15 @@ type streamIdx struct {
 type coldScratch struct {
 	buf  []byte
 	ents []Entry
+	xsc  xaesScratch
 }
 
 type coldSpan struct {
-	seg    int
-	sample provSample
-	more   []provSample
-	lo, hi uint64 // [lo, hi)
+	seg       int
+	sample    provSample
+	moreStart int
+	moreLen   int
+	lo, hi    uint64 // [lo, hi)
 }
 
 type index struct {
@@ -95,7 +97,8 @@ type index struct {
 	coldScans atomic.Int64
 	// coldBufs amortizes cold-read scan buffers and entry parse slices:
 	// the index's own state, its lifetime the store's.
-	coldBufs sync.Pool
+	coldBufs    sync.Pool
+	sortScratch sync.Pool
 }
 
 // stream returns the stream's state, creating it (mu held for write).
@@ -161,33 +164,125 @@ func segFilePath(dir string, seq int) string {
 	return segFilePathForOS(dir, seq, runtime.GOOS, byte(filepath.Separator))
 }
 
+func poolFilePath(dir string, seq int) string {
+	return seqFilePathForOS(dir, seq, ".pool", runtime.GOOS, byte(filepath.Separator))
+}
+
 func segFilePathForOS(dir string, seq int, goos string, sep byte) string {
-	var tmp [20]byte // "%016d.seg" = 20 bytes
+	return seqFilePathForOS(dir, seq, ".seg", goos, sep)
+}
+
+func seqFilePathForOS(dir string, seq int, suffix, goos string, sep byte) string {
+	var tmp [24]byte // "%016d" + suffix (".seg" = 20B, ".pool" = 21B)
 	u := uint64(seq)
 	for i := 15; i >= 0; i-- {
 		tmp[i] = byte('0' + u%10)
 		u /= 10
 	}
-	copy(tmp[16:], ".seg")
+	n := 16 + copy(tmp[16:], suffix)
+	name := tmp[:n]
 	if dir == "" || dir == "." {
-		return string(tmp[:])
+		return string(name)
 	}
 	if goos == "windows" && len(dir) == 3 && dir[1] == ':' && dir[2] == '.' {
-		return dir[:2] + string(tmp[:])
+		return dir[:2] + string(name)
 	}
 	if isSepForOS(dir[len(dir)-1], goos) {
-		return dir + string(tmp[:])
+		return dir + string(name)
 	}
-	out := make([]byte, len(dir)+1+len(tmp))
+	out := make([]byte, len(dir)+1+len(name))
 	copy(out, dir)
 	out[len(dir)] = sep
-	copy(out[len(dir)+1:], tmp[:])
+	copy(out[len(dir)+1:], name)
 	return string(out)
 }
 
+// sortUint64s sorts a in ascending order. Short slices use slices.Sort, while
+// larger slices use a branch-free LSD radix sort that skips byte positions
+// with no variation across elements (typically 1-2 passes for sequential
+// stream IDs) using stack storage up to 256 elements and scratchPool above.
+func sortUint64s(a []uint64, scratchPool *sync.Pool) {
+	n := len(a)
+	if n < 64 {
+		slices.Sort(a)
+		return
+	}
+	first := a[0]
+	prev := first
+	sorted := true
+	var diff uint64
+	for i := 1; i < n; i++ {
+		v := a[i]
+		if v < prev {
+			sorted = false
+		}
+		prev = v
+		diff |= v ^ first
+	}
+	if sorted || diff == 0 {
+		return
+	}
+	var stackBuf [256]uint64
+	var tmp []uint64
+	var pooled *[]uint64
+	if n <= len(stackBuf) {
+		tmp = stackBuf[:n]
+	} else if scratchPool != nil {
+		if p := scratchPool.Get(); p != nil {
+			pooled = p.(*[]uint64)
+			if cap(*pooled) < n {
+				*pooled = make([]uint64, n)
+			}
+			tmp = (*pooled)[:n]
+		} else {
+			b := make([]uint64, n)
+			pooled = &b
+			tmp = b
+		}
+		defer func() {
+			if cap(*pooled) <= 65536 {
+				scratchPool.Put(pooled)
+			}
+		}()
+	} else {
+		tmp = make([]uint64, n)
+	}
+
+	src, dst := a, tmp
+	passes := 0
+	var counts [256]int
+	for shift := uint(0); shift < 64; shift += 8 {
+		if (diff>>shift)&0xFF == 0 {
+			continue
+		}
+		clear(counts[:])
+		for _, v := range src {
+			counts[byte(v>>shift)]++
+		}
+		sum := 0
+		for i := range counts {
+			c := counts[i]
+			counts[i] = sum
+			sum += c
+		}
+		for _, v := range src {
+			b := byte(v >> shift)
+			dst[counts[b]] = v
+			counts[b]++
+		}
+		src, dst = dst, src
+		passes++
+	}
+	if passes&1 == 1 {
+		copy(a, src)
+	}
+}
+
 func (ix *index) foldAppendLocked(stream uint64, ents []Entry, loc recLoc) (had bool, cut bool, prevLast uint64) {
-	lo := ents[0].Index
-	hi := ents[len(ents)-1].Index
+	return ix.foldAppendRangeLocked(stream, ents[0].Index, ents[len(ents)-1].Index, ents[len(ents)-1].Epoch, loc)
+}
+
+func (ix *index) foldAppendRangeLocked(stream, lo, hi, lastEpoch uint64, loc recLoc) (had bool, cut bool, prevLast uint64) {
 	st, existed := ix.stream(stream)
 	had = existed
 	prevLast = st.last
@@ -229,7 +324,7 @@ func (ix *index) foldAppendLocked(stream uint64, ents []Entry, loc recLoc) (had 
 	}
 	st.prov = rs
 	st.last = hi
-	st.lastEpoch = ents[len(ents)-1].Epoch
+	st.lastEpoch = lastEpoch
 	return had, cut, prevLast
 }
 
@@ -282,17 +377,18 @@ func (ix *index) noteAppend(stream uint64, ents []Entry, loc recLoc, cacheFill b
 	ix.commitAppend(stream, ents, loc, nil, 0, cacheFill, true)
 }
 
-// noteAppendSkipCache folds an oversized replay append record into the
-// provider index while clearing any prior resident cache window for stream,
-// preserving the contiguous-suffix cache invariant without allocating
-// detached multi-MB payloads during Open().
-func (ix *index) noteAppendSkipCache(stream uint64, ents []Entry, loc recLoc) {
-	if len(ents) == 0 {
-		return
-	}
+// noteAppendMeta folds a non-cached replay append record into the provider
+// index using only its index span and final epoch, avoiding entry-slice
+// retention when the segment falls outside the cache fill window or bypasses
+// cache admission.
+func (ix *index) noteAppendMeta(stream, lo, hi, lastEpoch uint64, loc recLoc, clearCache bool) {
 	ix.mu.Lock()
-	ix.foldAppendLocked(stream, ents, loc)
-	ix.cache.clearWindow(stream)
+	had, cut, prevLast := ix.foldAppendRangeLocked(stream, lo, hi, lastEpoch, loc)
+	if clearCache {
+		ix.cache.clearWindow(stream)
+	} else if cut && had && prevLast >= lo {
+		ix.cache.dropRange(stream, lo, prevLast)
+	}
 	ix.mu.Unlock()
 }
 
@@ -431,7 +527,20 @@ func (ix *index) isSealed(stream uint64) bool {
 // (non-tombstoned) stream IDs holding state in ix.streams, ix.sealed, or ix.cl.
 func (ix *index) streamsList() []uint64 {
 	ix.mu.RLock()
-	out := make([]uint64, 0, len(ix.streams)+len(ix.sealed))
+	cellCount := 0
+	if ix.cl != nil {
+		ix.cl.mu.RLock()
+		cellCount = ix.cl.presentCount
+	}
+	totalCap := len(ix.streams) + len(ix.sealed) + cellCount
+	if totalCap == 0 {
+		if ix.cl != nil {
+			ix.cl.mu.RUnlock()
+		}
+		ix.mu.RUnlock()
+		return nil
+	}
+	out := make([]uint64, 0, totalCap)
 	for s := range ix.streams {
 		out = append(out, s)
 	}
@@ -441,14 +550,28 @@ func (ix *index) streamsList() []uint64 {
 		}
 	}
 	if ix.cl != nil {
-		out = ix.cl.appendStreams(out)
+		if cellCount > 0 {
+			for s, slot := range ix.cl.entries {
+				if !slot.present {
+					continue
+				}
+				if _, ok := ix.streams[s]; ok {
+					continue
+				}
+				if _, ok := ix.sealed[s]; ok {
+					continue
+				}
+				out = append(out, s)
+			}
+		}
+		ix.cl.mu.RUnlock()
 	}
 	ix.mu.RUnlock()
 	if len(out) == 0 {
 		return nil
 	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	sortUint64s(out, &ix.sortScratch)
+	return out
 }
 
 func (ix *index) removeStream(stream uint64) {
@@ -465,11 +588,11 @@ func (ix *index) removeStream(stream uint64) {
 
 func (ix *index) bounds(stream uint64) (floor, floorEpoch, last uint64) {
 	ix.mu.RLock()
-	defer ix.mu.RUnlock()
 	if st, ok := ix.streams[stream]; ok {
-		return st.floor, st.floorEpoch, st.last
+		floor, floorEpoch, last = st.floor, st.floorEpoch, st.last
 	}
-	return 0, 0, 0
+	ix.mu.RUnlock()
+	return floor, floorEpoch, last
 }
 
 func (ix *index) firstIndex(stream uint64) uint64 {
@@ -515,8 +638,9 @@ func (ix *index) checkAppend(stream uint64, ents []Entry) error {
 // released. If a segment has already been fenced for reclamation by a
 // concurrent SetFloor/Install/Remove, already-acquired pins are released
 // and pinFailSeg names the fenced segment. Caller holds ix.mu.RLock().
-func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint64, dst []coldSpan) (spans []coldSpan, pinFailSeg int, err error) {
+func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint64, dst []coldSpan, moreDst []provSample) (spans []coldSpan, more []provSample, pinFailSeg int, err error) {
 	spans = dst
+	more = moreDst
 	var rs []provRange
 	if st != nil {
 		rs = st.prov
@@ -525,7 +649,7 @@ func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint6
 		ri := sort.Search(len(rs), func(k int) bool { return rs[k].hi >= cur })
 		if ri == len(rs) || rs[ri].lo > cur {
 			ix.releaseColdSpans(spans)
-			return nil, 0, refutedf("wal: no provider for stream %d index %d", stream, cur)
+			return nil, nil, 0, refutedf("wal: no provider for stream %d index %d", stream, cur)
 		}
 		r := rs[ri]
 		si := sort.Search(len(r.samples), func(k int) bool { return r.samples[k].idx > cur }) - 1
@@ -533,28 +657,30 @@ func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint6
 		if r.hi+1 < spanHi {
 			spanHi = r.hi + 1
 		}
-		var more []provSample
+		moreStart := len(more)
+		moreLen := 0
 		if si+1 < len(r.samples) && r.samples[si+1].idx < spanHi {
 			sj := sort.Search(len(r.samples), func(k int) bool { return r.samples[k].idx >= spanHi })
-			if sj > si+1 {
-				more = make([]provSample, sj-(si+1))
-				copy(more, r.samples[si+1:sj])
+			if need := sj - (si + 1); need > 0 {
+				more = append(more, r.samples[si+1:sj]...)
+				moreLen = need
 			}
 		}
 		if ix.seg != nil && !ix.seg.readPins.tryAcquire(r.seg) {
 			ix.releaseColdSpans(spans)
-			return nil, r.seg, nil
+			return nil, nil, r.seg, nil
 		}
 		spans = append(spans, coldSpan{
-			seg:    r.seg,
-			sample: r.samples[si],
-			more:   more,
-			lo:     cur,
-			hi:     spanHi,
+			seg:       r.seg,
+			sample:    r.samples[si],
+			moreStart: moreStart,
+			moreLen:   moreLen,
+			lo:        cur,
+			hi:        spanHi,
 		})
 		cur = spanHi
 	}
-	return spans, 0, nil
+	return spans, more, 0, nil
 }
 
 func (ix *index) releaseColdSpans(spans []coldSpan) {
@@ -587,20 +713,48 @@ func (ix *index) pinRetryErr() error {
 func detachPayloads(ents []Entry, slabBytes int) {
 	if slabBytes > 0 {
 		slab := make([]byte, slabBytes)
-		pos := 0
-		for k := range ents {
-			if n := len(ents[k].Payload); n > 0 {
-				copy(slab[pos:pos+n], ents[k].Payload)
-				ents[k].Payload = slab[pos : pos+n : pos+n]
-				pos += n
-			} else {
-				ents[k].Payload = nil
-			}
-		}
+		copyPayloadsIntoSlab(ents, slab)
 		return
 	}
 	for k := range ents {
 		ents[k].Payload = nil
+	}
+}
+
+// detachPayloadsArena detaches all non-empty Payload slices in ents, carving
+// sub-slices from chunked *arena slabs (bounded by chunkCap) when slabBytes is
+// within inlineCacheSlabLimit so callers keep independent, capped slices
+// without paying a separate heap allocation per small record.
+func detachPayloadsArena(ents []Entry, slabBytes int, arena *[]byte, chunkCap int) {
+	if slabBytes <= 0 {
+		for k := range ents {
+			ents[k].Payload = nil
+		}
+		return
+	}
+	var slab []byte
+	if slabBytes <= inlineCacheSlabLimit && chunkCap >= slabBytes {
+		if len(*arena) < slabBytes {
+			*arena = make([]byte, chunkCap)
+		}
+		slab = (*arena)[:slabBytes:slabBytes]
+		*arena = (*arena)[slabBytes:]
+	} else {
+		slab = make([]byte, slabBytes)
+	}
+	copyPayloadsIntoSlab(ents, slab)
+}
+
+func copyPayloadsIntoSlab(ents []Entry, slab []byte) {
+	pos := 0
+	for k := range ents {
+		if n := len(ents[k].Payload); n > 0 {
+			copy(slab[pos:pos+n], ents[k].Payload)
+			ents[k].Payload = slab[pos : pos+n : pos+n]
+			pos += n
+		} else {
+			ents[k].Payload = nil
+		}
 	}
 }
 
@@ -635,7 +789,7 @@ retry:
 		return e.Epoch, nil
 	}
 	var spanBuf [1]coldSpan
-	spans, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, i, i+1, spanBuf[:0])
+	spans, more, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, i, i+1, spanBuf[:0], nil)
 	ix.mu.RUnlock()
 	if pinFailSeg != 0 {
 		if err := ix.pinRetryErr(); err != nil {
@@ -646,27 +800,29 @@ retry:
 	if perr != nil {
 		return 0, perr
 	}
-	defer ix.releaseColdSpans(spans)
-
 	sp := spans[0]
+	var spMore []provSample
+	if sp.moreLen > 0 {
+		spMore = more[sp.moreStart : sp.moreStart+sp.moreLen]
+	}
 	var gotEpoch uint64
 	found := false
-	_, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, sp.more, i, i+1, func(r appendRec, next *uint64) (bool, error) {
+	_, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, spMore, i, i+1, func(r appendRec, next uint64) (uint64, bool, error) {
 		first := r.ents[0].Index
 		for _, e := range r.ents {
-			if e.Index < *next || e.Index >= i+1 {
+			if e.Index < next || e.Index >= i+1 {
 				continue
 			}
-			if e.Index > *next {
-				return false, refutedf("wal: cold read gap: want %d got %d (record first %d, stream %d)", *next, e.Index, first, stream)
+			if e.Index > next {
+				return next, false, refutedf("wal: cold read gap: want %d got %d (record first %d, stream %d)", next, e.Index, first, stream)
 			}
 			gotEpoch = e.Epoch
 			found = true
-			*next++
-			return false, nil
+			return next + 1, false, nil
 		}
-		return true, nil
+		return next, true, nil
 	})
+	ix.releaseColdSpans(spans)
 	if err != nil {
 		return 0, err
 	}
@@ -688,6 +844,7 @@ func (ix *index) entries(stream, lo, hi uint64, maxBytes int64) ([]Entry, error)
 	var (
 		out     []Entry
 		spanBuf [4]coldSpan
+		moreBuf [16]provSample
 	)
 retry:
 	ix.mu.RLock()
@@ -727,18 +884,12 @@ retry:
 	var size int64
 	for cur := lo; cur < hi; {
 		cacheStart := len(out)
-		cacheSlabBytes := 0
-		take := func(e Entry) bool {
-			s := entStoredSize(e)
-			if len(out) != 0 && size+s > maxBytes {
-				return false
-			}
-			cacheSlabBytes += len(e.Payload)
-			out = append(out, e)
-			size += s
-			return true
-		}
-		next, stopped := ix.cache.serveRange(stream, cur, hi, take)
+		var (
+			cacheSlabBytes int
+			next           uint64
+			stopped        bool
+		)
+		out, cacheSlabBytes, next, stopped = ix.cache.serveRangeInto(stream, cur, hi, maxBytes, &size, out)
 		if stopped {
 			ix.mu.RUnlock()
 			detachPayloads(out[cacheStart:], cacheSlabBytes)
@@ -756,7 +907,7 @@ retry:
 		if wlo, _, cok := ix.cache.window(stream); cok && wlo > cur && wlo < hi {
 			runHi = wlo
 		}
-		spans, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, cur, runHi, spanBuf[:0])
+		spans, more, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, cur, runHi, spanBuf[:0], moreBuf[:0])
 		ix.mu.RUnlock()
 		if pinFailSeg != 0 {
 			if err := ix.pinRetryErr(); err != nil {
@@ -770,7 +921,7 @@ retry:
 		if len(out) > cacheStart {
 			detachPayloads(out[cacheStart:], cacheSlabBytes)
 		}
-		completed, rerr := ix.readColdSpans(stream, spans, maxBytes, &size, &out)
+		completed, rerr := ix.readColdSpans(stream, spans, more, maxBytes, &size, &out)
 		ix.releaseColdSpans(spans)
 		if rerr != nil {
 			return nil, rerr
@@ -803,21 +954,25 @@ retry:
 // readColdSpans reads pinned cold provider spans directly into *out,
 // detaching all accepted payloads of each record into a single contiguous
 // slab allocation. Returns false when maxBytes stopped collection early.
-func (ix *index) readColdSpans(stream uint64, spans []coldSpan, maxBytes int64, size *int64, out *[]Entry) (bool, error) {
+func (ix *index) readColdSpans(stream uint64, spans []coldSpan, more []provSample, maxBytes int64, size *int64, out *[]Entry) (bool, error) {
 	for _, sp := range spans {
 		spanHi := sp.hi
-		completed, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, sp.more, sp.lo, spanHi, func(r appendRec, next *uint64) (bool, error) {
+		var spMore []provSample
+		if sp.moreLen > 0 {
+			spMore = more[sp.moreStart : sp.moreStart+sp.moreLen]
+		}
+		completed, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, spMore, sp.lo, spanHi, func(r appendRec, next uint64) (uint64, bool, error) {
 			first := r.ents[0].Index
 			recStart := len(*out)
 			slabBytes := 0
 			stopped := false
 			for _, e := range r.ents {
 				idx := e.Index
-				if idx < *next || idx >= spanHi {
+				if idx < next || idx >= spanHi {
 					continue
 				}
-				if idx > *next {
-					return false, refutedf("wal: cold read gap: want %d got %d (record first %d, stream %d)", *next, idx, first, stream)
+				if idx > next {
+					return next, false, refutedf("wal: cold read gap: want %d got %d (record first %d, stream %d)", next, idx, first, stream)
 				}
 				s := entStoredSize(e)
 				if len(*out) != 0 && *size+s > maxBytes {
@@ -827,10 +982,10 @@ func (ix *index) readColdSpans(stream uint64, spans []coldSpan, maxBytes int64, 
 				slabBytes += len(e.Payload)
 				*out = append(*out, e)
 				*size += s
-				*next++
+				next++
 			}
 			detachPayloads((*out)[recStart:], slabBytes)
-			return !stopped, nil
+			return next, !stopped, nil
 		})
 		if err != nil {
 			return false, err
@@ -858,7 +1013,7 @@ func (ix *index) openSegRead(seg int) (f File, ownClose bool, err error) {
 // spans via snapshotted provSamples, sliding its buffer to stay bounded, and
 // invoking visitRec on target append records for stream until [lo, spanHi) is
 // satisfied or visitRec returns keepGoing == false.
-func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, more []provSample, lo, spanHi uint64, visitRec func(r appendRec, next *uint64) (bool, error)) (bool, error) {
+func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, more []provSample, lo, spanHi uint64, visitRec func(r appendRec, next uint64) (uint64, bool, error)) (bool, error) {
 	ix.coldScans.Add(1)
 	f, ownClose, err := ix.openSegRead(seg)
 	if err != nil {
@@ -973,7 +1128,7 @@ func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, mor
 			return false, refutedf("wal: cold read chain break in segment %d at offset %d", seg, recFileOff)
 		}
 		if ix.cipher != nil {
-			plain, aerr := ix.cipher.openRecord(payload[:0], payload, uint64(seg), recSeq)
+			plain, aerr := ix.cipher.openRecordWithScratch(&sc.xsc, payload[:0], payload, uint64(seg), recSeq)
 			if aerr != nil {
 				return false, refutedf("wal: cold read authentication failed in segment %d at offset %d: %v", seg, recFileOff, aerr)
 			}
@@ -999,7 +1154,7 @@ func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, mor
 					return nil
 				}
 				var verr error
-				keepGoing, verr = visitRec(r, &next)
+				next, keepGoing, verr = visitRec(r, next)
 				return verr
 			},
 			nil, nil, nil, nil,
@@ -1156,7 +1311,10 @@ retry:
 	if ix.seg != nil && ix.seg.maxSize < int64(initStep) {
 		initStep = int(ix.seg.maxSize)
 	}
-	var outArena []Entry
+	var (
+		outArena []Entry
+		payArena []byte
+	)
 
 	for pi := range plans {
 		if err := ctx.Err(); err != nil {
@@ -1263,7 +1421,7 @@ retry:
 				return refutedf("wal: scan live chain break in segment %d at offset %d", seg, recFileOff)
 			}
 			if ix.cipher != nil {
-				plain, aerr := ix.cipher.openRecord(payload[:0], payload, uint64(seg), recSeq)
+				plain, aerr := ix.cipher.openRecordWithScratch(&sc.xsc, payload[:0], payload, uint64(seg), recSeq)
 				if aerr != nil {
 					if ownClose {
 						_ = f.Close()
@@ -1340,12 +1498,12 @@ retry:
 					}
 					needEnts := endK - startK
 					if len(outArena) < needEnts {
-						outArena = make([]Entry, max(needEnts, 64))
+						outArena = make([]Entry, max(needEnts, 256))
 					}
 					outEnts := outArena[:needEnts:needEnts]
 					outArena = outArena[needEnts:]
 					copy(outEnts, r.ents[startK:endK])
-					detachPayloads(outEnts, slabBytes)
+					detachPayloadsArena(outEnts, slabBytes, &payArena, maxStreamSlabCap)
 					if fn != nil {
 						cbErr = fn(r.stream, outEnts)
 					}

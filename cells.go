@@ -12,18 +12,22 @@ import "sync"
 // Concurrent CellOf and pin-refresh reads therefore never observe a torn
 // (old value, new revision) pair or a phantom cell from a failed or
 // rejected write.
+type cellSlot struct {
+	val     Cell
+	rev     uint64
+	nextRev uint64
+	present bool
+}
+
 type cells struct {
-	mu      sync.RWMutex
-	val     map[uint64]Cell
-	rev     map[uint64]uint64
-	nextRev map[uint64]uint64
+	mu           sync.RWMutex
+	entries      map[uint64]cellSlot
+	presentCount int
 }
 
 func newCells() *cells {
 	return &cells{
-		val:     map[uint64]Cell{},
-		rev:     map[uint64]uint64{},
-		nextRev: map[uint64]uint64{},
+		entries: map[uint64]cellSlot{},
 	}
 }
 
@@ -31,68 +35,79 @@ func newCells() *cells {
 // mutating the published (val, rev) pair.
 func (c *cells) allocRev(stream uint64) uint64 {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextRev[stream]++
-	return c.nextRev[stream]
+	slot := c.entries[stream]
+	slot.nextRev++
+	c.entries[stream] = slot
+	c.mu.Unlock()
+	return slot.nextRev
 }
 
 // publish commits (v, rev) once its record write has succeeded.
 func (c *cells) publish(stream uint64, v Cell, rev uint64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if rev >= c.rev[stream] {
-		c.val[stream] = v
-		c.rev[stream] = rev
+	slot := c.entries[stream]
+	if !slot.present || rev >= slot.rev {
+		if !slot.present {
+			slot.present = true
+			c.presentCount++
+		}
+		slot.val = v
+		slot.rev = rev
 	}
-	if rev > c.nextRev[stream] {
-		c.nextRev[stream] = rev
+	if rev > slot.nextRev {
+		slot.nextRev = rev
 	}
+	c.entries[stream] = slot
+	c.mu.Unlock()
 }
 
 // withRev returns the stored cell and its revision (for pin-refresh
 // re-emission).
 func (c *cells) withRev(stream uint64) (Cell, uint64, bool) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	v, ok := c.val[stream]
-	if !ok {
+	slot := c.entries[stream]
+	c.mu.RUnlock()
+	if !slot.present {
 		return Cell{}, 0, false
 	}
-	return v, c.rev[stream], true
+	return slot.val, slot.rev, true
 }
 
 func (c *cells) get(stream uint64) (Cell, bool) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	v, ok := c.val[stream]
-	return v, ok
+	slot := c.entries[stream]
+	c.mu.RUnlock()
+	if !slot.present {
+		return Cell{}, false
+	}
+	return slot.val, true
 }
 
 // set seeds a replayed cell (open path) or applies a value under an
 // explicit revision.
 func (c *cells) set(stream uint64, v Cell, rev uint64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.val[stream] = v
-	c.rev[stream] = rev
-	if rev > c.nextRev[stream] {
-		c.nextRev[stream] = rev
+	slot := c.entries[stream]
+	if !slot.present {
+		slot.present = true
+		c.presentCount++
 	}
+	slot.val = v
+	slot.rev = rev
+	if rev > slot.nextRev {
+		slot.nextRev = rev
+	}
+	c.entries[stream] = slot
+	c.mu.Unlock()
 }
 
 func (c *cells) remove(stream uint64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.val, stream)
-	delete(c.rev, stream)
-	delete(c.nextRev, stream)
-}
-
-func (c *cells) appendStreams(dst []uint64) []uint64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for s := range c.val {
-		dst = append(dst, s)
+	if slot, ok := c.entries[stream]; ok {
+		if slot.present {
+			c.presentCount--
+		}
+		delete(c.entries, stream)
 	}
-	return dst
+	c.mu.Unlock()
 }

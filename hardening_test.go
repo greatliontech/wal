@@ -9,12 +9,15 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func TestEntryCachePayloadIsolationUnderCallerMutation(t *testing.T) {
@@ -492,8 +495,8 @@ func TestScrubActiveSegmentAndUnflushedUnpinSafety(t *testing.T) {
 		// 2. Multi-step pending transitions in st.pend release older segments as
 		//    synced advances past their individual superseding wseq while keeping
 		//    newer unflushed segments blocked.
-		ss1 := &segStream{cell: true}
-		ss2 := &segStream{maxIdx: 7, cell: true}
+		ss1 := segStream{cell: true}
+		ss2 := segStream{maxIdx: 7, cell: true}
 		stState := &streamState{
 			cur: coreStreamState{floor: 5, lastIdx: 5, lastSeg: 1, cellSeg: 1, cellRev: 1},
 		}
@@ -1141,5 +1144,343 @@ func TestErrCorruptWrappingMatrix(t *testing.T) {
 				t.Fatalf("Inspect(corrupt sealed seg) = %v, want ErrCorrupt", err)
 			}
 		})
+	}
+}
+
+func TestSortUint64s(t *testing.T) {
+	var pool sync.Pool
+	check := func(name string, in []uint64, usePool bool) {
+		t.Helper()
+		got := slices.Clone(in)
+		want := slices.Clone(in)
+		slices.Sort(want)
+		var p *sync.Pool
+		if usePool {
+			p = &pool
+		}
+		sortUint64s(got, p)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: mismatch (len=%d)", name, len(in))
+		}
+	}
+
+	for _, n := range []int{0, 1, 2, 63, 64, 65, 255, 256, 257, 1024} {
+		// Reverse sequential (1-2 varying bytes -> odd and even pass counts).
+		rev := make([]uint64, n)
+		for i := range rev {
+			rev[i] = uint64(n - i)
+		}
+		check(fmt.Sprintf("rev-%d-pool", n), rev, true)
+		check(fmt.Sprintf("rev-%d-nopool", n), rev, false)
+
+		// Already sorted.
+		asc := make([]uint64, n)
+		for i := range asc {
+			asc[i] = uint64(i)
+		}
+		check(fmt.Sprintf("asc-%d", n), asc, true)
+
+		// All equal.
+		eq := make([]uint64, n)
+		for i := range eq {
+			eq[i] = 0xdeadbeefcafebabe
+		}
+		check(fmt.Sprintf("eq-%d", n), eq, true)
+	}
+
+	// Pure single high-byte variation (genuine 1-pass odd copyback at shift 56).
+	highOnly := make([]uint64, 300)
+	for i := range highOnly {
+		highOnly[i] = uint64((300-i)&0xff)<<56 | 0x0011223344556677
+	}
+	check("high-byte-odd-pass", highOnly, true)
+
+	// Extremes mixed with high-byte variation (0 and MaxUint64 force all 8 passes).
+	extremes := slices.Clone(highOnly)
+	extremes[0] = 0
+	extremes[1] = math.MaxUint64
+	check("high-byte-and-extremes", extremes, true)
+
+	// Full 64-bit random-like mixing (all 8 passes) + duplicates.
+	full := make([]uint64, 512)
+	x := uint64(0x9e3779b97f4a7c15)
+	for i := range full {
+		x ^= x >> 12
+		x ^= x << 25
+		x ^= x >> 27
+		full[i] = x * 0x2545f4914f6cdd1d
+		if i%17 == 0 && i > 0 {
+			full[i] = full[i-1]
+		}
+	}
+	check("full64-dups", full, true)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(0, 400).Draw(rt, "n")
+		maskBits := rapid.SampledFrom([]int{4, 8, 12, 16, 32, 64}).Draw(rt, "maskBits")
+		var mask uint64 = math.MaxUint64
+		if maskBits < 64 {
+			mask = (uint64(1) << maskBits) - 1
+		}
+		base := rapid.Uint64().Draw(rt, "base")
+		in := make([]uint64, n)
+		for i := range in {
+			in[i] = (base &^ mask) | (rapid.Uint64().Draw(rt, "v") & mask)
+		}
+		got := slices.Clone(in)
+		want := slices.Clone(in)
+		slices.Sort(want)
+		sortUint64s(got, &pool)
+		if !slices.Equal(got, want) {
+			rt.Fatalf("sortUint64s mismatch for n=%d maskBits=%d", n, maskBits)
+		}
+	})
+}
+
+func TestSeqFilePathPoolAndSeg(t *testing.T) {
+	for _, dir := range []string{"", ".", "/tmp/wal", "/tmp/wal/", "rel/dir"} {
+		clean := filepath.Clean(dir)
+		if got, want := poolFilePath(clean, 42), filepath.Join(dir, fmt.Sprintf("%016d.pool", 42)); got != want {
+			t.Fatalf("poolFilePath(%q, 42) = %q, want %q", clean, got, want)
+		}
+		if got, want := segFilePath(clean, 42), filepath.Join(dir, fmt.Sprintf("%016d.seg", 42)); got != want {
+			t.Fatalf("segFilePath(%q, 42) = %q, want %q", clean, got, want)
+		}
+	}
+	if got := seqFilePathForOS("C:.", 7, ".pool", "windows", '\\'); got != "C:0000000000000007.pool" {
+		t.Fatalf("windows drive-relative pool = %q", got)
+	}
+}
+
+func TestDetachPayloadsArena(t *testing.T) {
+	var arena []byte
+	src := bytes.Repeat([]byte("abcd"), 1024)
+
+	// Multi-entry batches with 3 non-empty payloads plus an empty payload verify
+	// both chunk rollover and per-entry 3-index cap clipping inside each batch.
+	type keptItem struct {
+		got  []byte
+		want []byte
+	}
+	var kept []keptItem
+	for i := 0; i < 40; i++ {
+		p0 := src[i : i+24]
+		p1 := src[i+24 : i+64]
+		p2 := src[i+64 : i+80]
+		ents := []Entry{
+			{Index: uint64(i*4 + 1), Payload: p0},
+			{Index: uint64(i*4 + 2), Payload: p1},
+			{Index: uint64(i*4 + 3), Payload: []byte{}},
+			{Index: uint64(i*4 + 4), Payload: p2},
+		}
+		w0 := bytes.Clone(p0)
+		w1 := bytes.Clone(p1)
+		w2 := bytes.Clone(p2)
+		detachPayloadsArena(ents, len(p0)+len(p1)+len(p2), &arena, 256)
+		if ents[2].Payload != nil {
+			t.Fatalf("empty payload not normalized to nil")
+		}
+		for _, idx := range []int{0, 1, 3} {
+			if cap(ents[idx].Payload) != len(ents[idx].Payload) {
+				t.Fatalf("batch %d entry %d cap=%d != len=%d", i, idx, cap(ents[idx].Payload), len(ents[idx].Payload))
+			}
+		}
+		kept = append(kept,
+			keptItem{got: ents[0].Payload, want: w0},
+			keptItem{got: ents[1].Payload, want: w1},
+			keptItem{got: ents[3].Payload, want: w2},
+		)
+	}
+	// Mutating source and appending to each detached slice must not corrupt
+	// intra-batch or cross-batch peers.
+	clear(src)
+	for i, item := range kept {
+		if !bytes.Equal(item.got, item.want) {
+			t.Fatalf("kept[%d] corrupted before append", i)
+		}
+		_ = append(item.got, 0xff, 0xfe)
+	}
+	for i, item := range kept {
+		if !bytes.Equal(item.got, item.want) {
+			t.Fatalf("kept[%d] corrupted after peer append", i)
+		}
+	}
+
+	// Oversized batch (> inlineCacheSlabLimit) detaches outside arena.
+	big := bytes.Repeat([]byte{0x5a}, inlineCacheSlabLimit+128)
+	ents := []Entry{{Index: 1, Payload: big}}
+	detachPayloadsArena(ents, len(big), &arena, 256)
+	clear(big)
+	if len(ents[0].Payload) != inlineCacheSlabLimit+128 || ents[0].Payload[0] != 0x5a {
+		t.Fatal("oversized arena detach aliased source buffer")
+	}
+
+	// Zero slabBytes normalizes empty slices to nil.
+	emptyEnts := []Entry{{Index: 1, Payload: []byte{}}}
+	detachPayloadsArena(emptyEnts, 0, &arena, 256)
+	if emptyEnts[0].Payload != nil {
+		t.Fatal("zero-slab detach failed to normalize empty slice to nil")
+	}
+}
+
+func TestCellsSlotLifecycleAndPresentCount(t *testing.T) {
+	cl := newCells()
+	ix := newIndex(".", 0, OSFS())
+	ix.cl = cl
+
+	// allocRev reserves a revision without publishing a live cell: get/withRev
+	// miss, presentCount remains 0, and streamsList excludes the stream.
+	if rev := cl.allocRev(10); rev != 1 {
+		t.Fatalf("allocRev(10) = %d, want 1", rev)
+	}
+	if _, ok := cl.get(10); ok {
+		t.Fatal("get(10) hit uncommitted allocRev slot")
+	}
+	if _, _, ok := cl.withRev(10); ok {
+		t.Fatal("withRev(10) hit uncommitted allocRev slot")
+	}
+	if cl.presentCount != 0 {
+		t.Fatalf("presentCount after allocRev = %d, want 0", cl.presentCount)
+	}
+	if got := ix.streamsList(); len(got) != 0 {
+		t.Fatalf("streamsList with uncommitted allocRev = %v, want empty", got)
+	}
+	// Even when another stream has a published cell (cellCount > 0), the
+	// uncommitted allocRev slot must stay excluded from streamsList.
+	cl.publish(20, Cell{Words: [5]uint64{2}}, 0)
+	if cl.presentCount != 1 {
+		t.Fatalf("presentCount after rev=0 publish = %d, want 1", cl.presentCount)
+	}
+	if got := ix.streamsList(); !slices.Equal(got, []uint64{20}) {
+		t.Fatalf("streamsList = %v, want [20]", got)
+	}
+	if v, r, ok := cl.withRev(20); !ok || r != 0 || v.Words[0] != 2 {
+		t.Fatalf("withRev(20) = (%+v, %d, %v), want ({2}, 0, true)", v, r, ok)
+	}
+
+	// Publish stream 10, verify idempotent re-publish and stale-rev rejection.
+	cl.publish(10, Cell{Words: [5]uint64{1}}, 1)
+	if cl.presentCount != 2 {
+		t.Fatalf("presentCount = %d, want 2", cl.presentCount)
+	}
+	cl.publish(10, Cell{Words: [5]uint64{3}}, 2)
+	cl.publish(10, Cell{Words: [5]uint64{99}}, 1) // stale rev ignored
+	if v, r, ok := cl.withRev(10); !ok || r != 2 || v.Words[0] != 3 {
+		t.Fatalf("withRev(10) = (%+v, %d, %v), want ({3}, 2, true)", v, r, ok)
+	}
+	if cl.presentCount != 2 {
+		t.Fatalf("presentCount after updates = %d, want 2", cl.presentCount)
+	}
+
+	// set seeds a third stream, and removing present vs absent-with-nextRev
+	// slots tracks presentCount accurately down to 0.
+	cl.set(30, Cell{Words: [5]uint64{30}}, 5)
+	_ = cl.allocRev(40)
+	if cl.presentCount != 3 {
+		t.Fatalf("presentCount = %d, want 3", cl.presentCount)
+	}
+	cl.remove(40) // absent-with-nextRev: must not decrement presentCount
+	if cl.presentCount != 3 {
+		t.Fatalf("presentCount after removing absent slot = %d, want 3", cl.presentCount)
+	}
+	cl.remove(10)
+	cl.remove(20)
+	cl.remove(30)
+	cl.remove(30) // idempotent remove
+	if cl.presentCount != 0 {
+		t.Fatalf("presentCount after removing all = %d, want 0", cl.presentCount)
+	}
+	if got := ix.streamsList(); len(got) != 0 {
+		t.Fatalf("streamsList after removing all = %v, want empty", got)
+	}
+}
+
+func TestReplayOversizedBypassClearsPriorStreamCacheWindow(t *testing.T) {
+	dir := testStoreDir(t)
+	// SegmentSize=128KiB and CacheBytes=512KiB give admitLimit=64KiB (< SegmentSize)
+	// while keeping sealed segment 1 inside the replay cache fill window.
+	opts := testOptions(Options{
+		SegmentSize: 128 << 10,
+		CacheBytes:  512 << 10,
+	})
+	st, err := Open(context.Background(), dir, opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// Stream 1 writes a small entry (admitted) followed by an oversized entry
+	// (> 64KiB admitLimit) in the same segment, then stream 2 forces rotation so
+	// segment 1 is sealed and scanned via scanSealed with fill=true.
+	if err := st.Append(1, []Entry{ent(1, 1, bytes.Repeat([]byte("s"), 512))}, nil, Durable); err != nil {
+		t.Fatalf("append small: %v", err)
+	}
+	bigPayload := bytes.Repeat([]byte("B"), 80<<10)
+	if err := st.Append(1, []Entry{ent(2, 1, bigPayload)}, nil, Durable); err != nil {
+		t.Fatalf("append big: %v", err)
+	}
+	pad := bytes.Repeat([]byte("p"), 16<<10)
+	for i := uint64(1); i <= 4; i++ {
+		if err := st.Append(2, []Entry{ent(i, 1, pad)}, nil, Durable); err != nil {
+			t.Fatalf("append pad %d: %v", i, err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	st2, err := Open(context.Background(), dir, opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	if wlo, whi, ok := st2.ix.cache.window(1); ok {
+		t.Fatalf("stream 1 retained stale cache window [%d,%d] after oversized replay bypass", wlo, whi)
+	}
+	ents, err := st2.Entries(1, 1, 3, math.MaxInt64)
+	if err != nil || len(ents) != 2 || len(ents[1].Payload) != len(bigPayload) {
+		t.Fatalf("Entries(1, 1, 3) = (len=%d, err=%v)", len(ents), err)
+	}
+}
+
+func TestSetFloorEntryBlockedSuppressesSpuriousPinRefresh(t *testing.T) {
+	dir := testStoreDir(t)
+	st, err := Open(context.Background(), dir, testOptions(Options{
+		SegmentSize: 8 << 10,
+	}))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Pin stream 2's cell in segment 1, then rotate to segment 2 while stream 1
+	// still holds uncompacted entries [1..16] in segment 1.
+	if err := st.Append(2, nil, &Cell{Words: [5]uint64{42}}, Durable); err != nil {
+		t.Fatalf("seed cell: %v", err)
+	}
+	pl := bytes.Repeat([]byte("x"), 512)
+	for i := uint64(1); i <= 20; i++ {
+		if err := st.Append(1, []Entry{ent(i, 1, pl)}, nil, Durable); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	st.seg.mu.Lock()
+	sealedBefore := len(st.seg.sealed)
+	recBefore := st.seg.recCount
+	st.seg.mu.Unlock()
+	if sealedBefore == 0 {
+		t.Fatal("expected at least one sealed segment")
+	}
+
+	// Raising stream 1's floor to 2 leaves segment 1 entry-blocked, so SetFloor
+	// must write only the single floor record and emit zero pin-refresh records
+	// for stream 2's cell pin.
+	if err := st.SetFloor(1, 2, nil); err != nil {
+		t.Fatalf("SetFloor: %v", err)
+	}
+	st.seg.mu.Lock()
+	recAfter := st.seg.recCount
+	st.seg.mu.Unlock()
+	if delta := recAfter - recBefore; delta != 1 {
+		t.Fatalf("active recCount delta = %d, want 1 (spurious pin refresh on entry-blocked segment)", delta)
 	}
 }

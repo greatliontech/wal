@@ -213,12 +213,11 @@ func sealPayload(buf []byte, stream uint64) []byte {
 // pure index folds retain nothing, which is what keeps parsing free of
 // the copy that would otherwise dominate the cold path.
 type appendRec struct {
-	stream    uint64
-	hasCell   bool
-	cell      Cell
-	rev       uint64
-	ents      []Entry
-	skipCache bool // replay fill skipped payload detachment (batch exceeded cache admit limit)
+	stream  uint64
+	hasCell bool
+	cell    Cell
+	rev     uint64
+	ents    []Entry
 }
 
 // floorRec is a parsed floor record. meta BORROWS the parsed buffer
