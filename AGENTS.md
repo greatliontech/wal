@@ -12,7 +12,7 @@
 
 ## 3. Toolchains, Exhaustive Testing, & Verification Commands
 
-Always `unset ANTIGRAVITY_SOURCE_METADATA` before invoking `~/.local/bin/mlock` so `gofresh`, `stipulator`, and `pew` build-environment digests remain stable. Redirect critical command output to a scratch file and inspect it afterward rather than piping through lossy filters.
+Redirect critical command output to a scratch file and inspect it afterward rather than piping through lossy filters.
 
 - **Exhaustive case-matrix testing (cases, never mere LOC):** Cover combinatorial feature interactions, degenerate/boundary inputs, failure/fencing modes, and independent reference oracles using the appropriate mechanism per surface: `rapid` model-oracle conformance and property tests (`conformance_test.go`, `cache_test.go`, `crypto_test.go`), `Fuzz*` targets for record/frame codecs (`fuzz_test.go`), table-driven matrices for validation and size/bound edges, and `-tags dst` simulation + Level-2 DPOR `ExploreWith` (`dst_bubble_test.go`, `dst_explore_test.go`) for crash tears, disk faults, and concurrent reader/writer/close/reclaim schedules.
 
@@ -20,29 +20,29 @@ Always `unset ANTIGRAVITY_SOURCE_METADATA` before invoking `~/.local/bin/mlock` 
 
 ```bash
 # Vet both build selections (!dst and -tags dst)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet -tags dst ./...
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet ./...
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go vet -tags dst ./...
 
 # Race-enabled unit, property, conformance, and fuzz-seed suites (stock Go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -count=1 ./...
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -race -count=1 ./...
 
 # Deterministic simulation (-tags dst) and Level-2 DPOR exploration (-tags dst -race)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -timeout 30m -count=1 ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -timeout 30m -count=1 -run '^TestDSTExplore' .
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -timeout 30m -count=1 ./...
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run go test -tags dst -race -timeout 30m -count=1 -run '^TestDSTExplore' .
 
 # Static binding/pin check (<1s) vs full witness verification under dst-race
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator verify --no-test
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator check
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator verify --no-test
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/stipulator check
 ```
 
 ### Mutation Probes (`gomutant`)
 
 ```bash
 # Stock build selection (uses stock /usr/bin/go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --test-pkg . --run <TestName> --batch - < edits.json
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --test-pkg . --run <TestName> --batch - < edits.json
 
 # DST-tagged selection (uses ~/.local/bin/go)
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
+env PATH="$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/gomutant ephemeral --tag dst --test-pkg . --run <TestName> --batch - < edits.json
 ```
 
 ### Benchmarks (`pew` under stock `/usr/bin/go`)
@@ -51,8 +51,8 @@ unset ANTIGRAVITY_SOURCE_METADATA && env PATH="$HOME/.local/bin:$HOME/go/bin:$PA
 - `benchmarks/`, `.gomutant/`, and `vouches` are gitignored and never committed to keep the Go module archive small and clean. Run **zero other commands** on the machine while `pew` executes locally:
 
 ```bash
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/pew status ./...
-unset ANTIGRAVITY_SOURCE_METADATA && env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/.local/bin/pew run ./...
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local ~/.local/bin/mlock run ~/.local/bin/pew status ./...
+env PATH="/usr/bin:$HOME/.local/bin:$HOME/go/bin:$PATH" GOTOOLCHAIN=local MLOCK_QUIET_MAX=2h ~/.local/bin/mlock quiet "<reason>" ~/.local/bin/pew run ./...
 ```
 
 ## 4. Standing Vouches & Test Hygiene
