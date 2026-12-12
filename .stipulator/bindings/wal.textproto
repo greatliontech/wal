@@ -3008,3 +3008,14 @@ bindings {
   shape_hash: "085de8d2d7d581324587e902315c1e2c377042ea3e58bbbd61930e68772fa4be"
   clause_ordinal: 6
 }
+
+bindings {
+  requirement_id: "REQ-wal-corruption-refusal"
+  content_hash: "9b86ab5e3930dbb9fc593a67663ba514837486f8d634f41b896ebfe11574a65a"
+  source_hash: "4a31b50f4900bd8e4708418f6d58fe3c1e869fb3c2480e9ce0f3c4f06216e31c"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestSegmentAndPoolNameProperty"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c038111d0fc3a2eb9d99221e4e45de845b675f324ded3141d38f5efd131b56c"
+  clause_ordinal: 6
+}
