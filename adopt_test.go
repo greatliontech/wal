@@ -278,13 +278,10 @@ func TestAdoptionNoGhostAcrossIdenticalReappend(t *testing.T) {
 	}
 }
 
-// Two adoptions at the SAME chain stop must not chain into each
-// other: life 2 adopts (mark M1) and appends without ever flushing;
-// the crash drops M1 while the later writes survive (legal unordered
-// flushback). Life 3 re-adopts at the same stop with a fresh nonce —
-// its mark must refuse life 2's unacked records the chain would
-// otherwise revalidate (REQ-wal-acked-durable allows at most ONE
-// in-flight append to surface; here two would).
+// Two adoptions at the SAME chain stop must not chain into each other.
+// Erase the first mark by hand to isolate the nonce's role. Losing a
+// mark while retaining later writes is outside the durable crash model
+// once Open has flushed it.
 func TestAdoptionReAdoptSameStopRefusesPriorLife(t *testing.T) {
 	dir := testStoreDir(t)
 	o := testOptions(Options{SegmentSize: 8192})
@@ -308,10 +305,7 @@ func TestAdoptionReAdoptSameStopRefusesPriorLife(t *testing.T) {
 	}
 	stop := chainStop(t, raw)
 
-	// Life 2: adoption writes M1 at stop; two appends follow. Close
-	// flushes everything — then M1 alone is zeroed by hand, the
-	// materialized shape of "M1's write vanished, later writes
-	// survived".
+	// Life 2: adoption writes M1 at stop; two appends follow.
 	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("life 2 open: %v", err)
@@ -343,7 +337,7 @@ func TestAdoptionReAdoptSameStopRefusesPriorLife(t *testing.T) {
 	_ = f.Close()
 
 	// Life 3: re-adopts at the original stop (M1 reads as sentinel),
-	// serving only e1 — life 2's records were never acked here.
+	// serving only e1.
 	st, err = Open(context.Background(), dir, o)
 	if err != nil {
 		t.Fatalf("life 3 open: %v", err)
@@ -365,6 +359,86 @@ func TestAdoptionReAdoptSameStopRefusesPriorLife(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	if last, err := st.Last(1); err != nil || last != 1 {
 		t.Fatalf("ghost across re-adoption: life 4 last = %d, %v; want 1", last, err)
+	}
+}
+
+// Exercise the barrier on a clean tail too. A failed adoption must
+// release both segment handles and the directory lock for the next Open.
+func TestAdoptionBarrier(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"plain", nil},
+		{"encrypted", make([]byte, 32)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := testStoreDir(t)
+			faults := newFaultFS()
+			handles := &strictHandleFS{FS: faults, t: t}
+			opts := Options{FS: handles, SegmentSize: 1024, EncryptionKey: tc.key}
+			st, err := Open(ctx, dir, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(1, []Entry{ent(1, 1, nil)}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			seg := mustOneSeg(t, dir)
+			for _, op := range []string{"writeat", "datasync"} {
+				faults.arm(op, func(name string) error {
+					if name != seg {
+						t.Fatalf("%s on %q, want %q", op, name, seg)
+					}
+					return errInjected
+				})
+				got, err := Open(ctx, dir, opts)
+				if got != nil || !errors.Is(err, errInjected) {
+					t.Fatalf("%s fault: Open = %p, %v; want nil, %v", op, got, err, errInjected)
+				}
+				if n := handles.openCnt.Load(); n != 0 {
+					t.Fatalf("%s fault leaked %d handles", op, n)
+				}
+				faults.arm(op, nil)
+			}
+
+			var syncs int
+			faults.arm("datasync", func(string) error {
+				syncs++
+				return nil
+			})
+			for _, unsafe := range []bool{false, true} {
+				syncs = 0
+				opts.UnsafeNoFsync = unsafe
+				st, err := Open(ctx, dir, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := 1
+				if unsafe {
+					want = 0
+				}
+				if syncs != want {
+					t.Fatalf("Open: %d file syncs, want %d", syncs, want)
+				}
+				if last, err := st.Last(1); err != nil || last != 1 {
+					t.Fatalf("after failed adoptions: last = %d, %v", last, err)
+				}
+				if err := st.Append(1, nil, &Cell{}, Lazy); err != nil || syncs != want {
+					t.Fatalf("lazy append: %v, %d file syncs, want %d", err, syncs, want)
+				}
+				if err := st.Append(1, nil, &Cell{}, Durable); err != nil || syncs != 2*want {
+					t.Fatalf("durable append: %v, %d file syncs, want %d", err, syncs, 2*want)
+				}
+				if err := st.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

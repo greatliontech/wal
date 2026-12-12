@@ -526,10 +526,15 @@ never acked (an ack requires the flush that would have advanced the
 stop), and without the divergence a byte-identical re-append of a
 crash-lost record (the consensus backfill shape) would reconstruct
 the previous life's chain values and revalidate its discarded bytes
-above. The open never flushes the mark: any later ack's flush covers
-it (same file, one barrier), and a mark torn or vanished by a crash
-simply re-adopts under a fresh nonce — replay treats a broken mark
-as any torn tail. The segment seals once, at its eventual rotation,
+above. Except in no-flush mode (REQ-wal-noflush-mode), adoption
+includes flushing the mark before `Open` returns the store or allows
+any subsequent record write, including a lazy one. Without that
+barrier a crash could lose the mark but retain enough of a later
+write to complete a discarded frame. A failed mark write or flush
+refuses `Open` with the original cause. A crash during adoption can
+still tear or lose the mark:
+replay treats a broken mark as any torn tail and re-adopts under a
+fresh nonce. The segment seals once, at its eventual rotation,
 which stamps the seal point durably before the successor's dirent
 fsync — so every segment that is non-final in a durable directory
 state carries an exact stamp, and every future open holds it to the

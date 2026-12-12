@@ -98,7 +98,7 @@ func main() {
 
 | Function | Behavior |
 |---|---|
-| `Open(ctx, dir, opts)` | Creates `dir` if missing, syncs its ancestor chain, acquires a non-blocking exclusive directory lock (`ErrLocked` if already open), replays surviving segments in sequence order, adopts the final segment with a chain-diverging nonce mark, and provisions an active segment if needed. |
+| `Open(ctx, dir, opts)` | Creates `dir` if missing, acquires a non-blocking exclusive directory lock (`ErrLocked` if already open), syncs its ancestor chain, replays surviving segments in sequence order, and provisions an active segment if needed. Resuming a segment in place writes a nonce mark and, in durable mode, flushes it before returning. |
 | `Inspect(ctx, dir, opts)` | Replays `dir` strictly read-only with zero mutations, locks, file creations, residue removals, or device flushes. Succeeds on `0444` files inside `0555` read-only directories and never conflicts with or disturbs a live `Open` writer's lock (if a live writer concurrently reclaims or recycles segments during an unsynchronized `Inspect` pass, `Inspect` may return `fs.ErrNotExist` or `ErrCorrupt`). |
 | `(*Store).Close()` | Idempotently flushes any unflushed writes (making `Lazy` cell writes durable on a clean close unless `UnsafeNoFsync` is set) and releases file handles, background workers, cipher key material, and the directory lock. Once `Close` begins, all operational reads, writes, and `Scrub` return `ErrClosed` (poison latch taking precedence), while observability methods (`Stats`, `Metrics`, `FlushSignal`, `FlushEMA`, `DurableSeq`, `Poisoned`) remain readable. |
 

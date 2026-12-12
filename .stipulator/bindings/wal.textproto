@@ -353,8 +353,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-final-tail"
-  content_hash: "d3142e3f40525d36bfa61d7dcce0feb6e8d19013a7fa64f76b577994b6865926"
-  source_hash: "ec5193af113963c11fc80c57dd4fb8b5ca5a2b7415b5dbcde0886cb15b89ce23"
+  content_hash: "7655937fc007664a1ffc66a44511a2c4291b172d8026a4f042f21cbccba39581"
+  source_hash: "93946b6ebf2f9fc2158b0e9bb5f46ddb0a90bc9e9f72b459b182a70d23e0f0c3"
   backend: "go"
   symbol: "github.com/greatliontech/wal.TestTornTail"
   role: BINDING_ROLE_TESTS
@@ -2237,8 +2237,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-wal-final-tail"
-  content_hash: "d3142e3f40525d36bfa61d7dcce0feb6e8d19013a7fa64f76b577994b6865926"
-  source_hash: "ec5193af113963c11fc80c57dd4fb8b5ca5a2b7415b5dbcde0886cb15b89ce23"
+  content_hash: "7655937fc007664a1ffc66a44511a2c4291b172d8026a4f042f21cbccba39581"
+  source_hash: "93946b6ebf2f9fc2158b0e9bb5f46ddb0a90bc9e9f72b459b182a70d23e0f0c3"
   backend: "go"
   symbol: "github.com/greatliontech/wal.TestRecycledEncryptedActiveSegmentBoundedOpen"
   role: BINDING_ROLE_TESTS
@@ -3007,6 +3007,26 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "085de8d2d7d581324587e902315c1e2c377042ea3e58bbbd61930e68772fa4be"
   clause_ordinal: 6
+}
+
+bindings {
+  requirement_id: "REQ-wal-final-tail"
+  content_hash: "7655937fc007664a1ffc66a44511a2c4291b172d8026a4f042f21cbccba39581"
+  source_hash: "93946b6ebf2f9fc2158b0e9bb5f46ddb0a90bc9e9f72b459b182a70d23e0f0c3"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestAdoptionDoesNotReviveTornInstall"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "611f167bede4c9586475ebab7af7361997cd09e63e79f08aa30b55cb35034a7d"
+}
+
+bindings {
+  requirement_id: "REQ-wal-final-tail"
+  content_hash: "7655937fc007664a1ffc66a44511a2c4291b172d8026a4f042f21cbccba39581"
+  source_hash: "93946b6ebf2f9fc2158b0e9bb5f46ddb0a90bc9e9f72b459b182a70d23e0f0c3"
+  backend: "go"
+  symbol: "github.com/greatliontech/wal.TestAdoptionBarrier"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "96c49f8ef19dac81f8e9dfab52bf0b4d24729a6792863b8a855c556d636ff2d3"
 }
 
 bindings {

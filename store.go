@@ -108,7 +108,9 @@ func (w *Store) enterStreamOp(stream uint64, op string) *atomic.Bool {
 	return b
 }
 
-// Open opens (or replays) the store in dir.
+// Open opens (or replays) the store in dir. When resuming the final
+// segment in place, it flushes the adoption mark before returning in
+// durable mode and fails if that flush fails.
 func Open(ctx context.Context, dir string, o Options) (*Store, error) {
 	if ctx == nil {
 		ctx = context.Background()

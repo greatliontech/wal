@@ -3,6 +3,7 @@ package wal
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -159,11 +160,8 @@ func TestTornTail(t *testing.T) {
 					rt.Fatalf("post-crash Last: got %d want %d", nl, last+1)
 				}
 
-				// A second, crash-free cycle: the first reopen SEALED the
-				// damaged segment by rotating past it, and the sealing
-				// must have stamped the torn stop as the seal point
-				// (§5.2) — a legally damaged directory stays openable
-				// forever, not just once.
+				// A second, crash-free cycle must replay the post-crash
+				// append whether the damaged tail was resumed or sealed.
 				if err := st.Close(); err != nil {
 					rt.Fatalf("second close: %v", err)
 				}
@@ -231,7 +229,7 @@ func TestTornTailSealedSegmentStaysOpenable(t *testing.T) {
 		t.Fatalf("reopen after tear refused: %v", err)
 	}
 	last, _ := st2.Last(1)
-	// Rotate well past the sealed torn segment.
+	// Rotate well past the adopted segment, sealing it.
 	next = last + 1
 	for i := 0; i < 20; i++ {
 		appendOne(st2)
@@ -1068,6 +1066,104 @@ func crashFSFromDir(t *testing.T, src, nominal string) *crashFS {
 		t.Fatalf("seed dirsync: %v", err)
 	}
 	return cfs
+}
+
+// A torn install can have its entire digest and stream ID on disk but
+// none of its index. The next life's cell frame starts exactly where that
+// index belongs. If the mark can disappear independently of the cell's
+// length word, the old install verifies again, compacting a durable entry.
+func TestAdoptionDoesNotReviveTornInstall(t *testing.T) {
+	const (
+		markLen = recHdrLen + 9
+		index   = 62 // body length of a plain cell-only append
+	)
+	ctx := context.Background()
+	dir := testStoreDir(t)
+	fs := newCrashFS()
+	opts := Options{FS: fs, SegmentSize: 1024, CacheBytes: -1}
+	entry := ent(1, 1, []byte("alive"))
+	st, err := Open(ctx, dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(1, []Entry{entry}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	install := fs.opCount()
+	if err := st.Install(1, index, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Cut the event history after the install write, before its flush.
+	old := fs.events[install]
+	if old.kind != 'w' || len(old.data) != markLen+20 || binary.LittleEndian.Uint64(old.data[markLen:]) != index {
+		t.Fatalf("unexpected install event: %+v", old)
+	}
+	all := func(n int) int { return n }
+	if err := materializeCrash(dir, fs.events, install+1, all, func(_, _ int) int { return markLen }); err != nil {
+		t.Fatal(err)
+	}
+	check := func(st *Store) {
+		t.Helper()
+		if got, err := st.Entries(1, 1, 2, 1024); err != nil || len(got) != 1 || !entryEqual(got[0], entry) {
+			t.Fatalf("durable entry after recovery = %v, %v; torn install must stay discarded", got, err)
+		}
+	}
+	fs = crashFSFromDir(t, dir, dir)
+	opts.FS = fs
+	base := fs.opCount()
+	st, err = Open(ctx, dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(st)
+	cell := fs.opCount()
+	if err := st.Append(1, nil, &Cell{}, Lazy); err != nil {
+		t.Fatal(err)
+	}
+	cut := fs.opCount()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w := fs.events[cell]
+	if w.kind != 'w' || w.off != old.off+markLen || binary.LittleEndian.Uint32(w.data) != index || cut != cell+1 {
+		t.Fatalf("expected a single unflushed cell write at the old index: %+v", fs.events[cell:cut])
+	}
+
+	// Materialize just the cell length, dropping every other volatile
+	// write. Only a barrier in Open protects the mark from this cut.
+	recoverAt := func(k int, tear func(int, int) int) {
+		t.Helper()
+		if err := materializeCrash(dir, fs.events, k, all, tear); err != nil {
+			t.Fatal(err)
+		}
+		next, err := Open(ctx, dir, testOptions(Options{SegmentSize: opts.SegmentSize, CacheBytes: -1}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer next.Close()
+		check(next)
+	}
+	recoverAt(cut, func(_, n int) int {
+		if n == len(w.data) {
+			return 4
+		}
+		return 0
+	})
+
+	// A crash inside Open can still tear the mark at any byte. No
+	// successor write can have reached the file at that point.
+	for i := base; i < cell; i++ {
+		if e := fs.events[i]; e.kind == 'w' && e.off == old.off && len(e.data) == markLen {
+			for keep := 0; keep <= markLen; keep++ {
+				recoverAt(i+1, func(_, _ int) int { return keep })
+			}
+			return
+		}
+	}
+	t.Fatal("no adoption mark at the torn install")
 }
 
 // TestCrashSchedulesSecondLife: the adoption boundary

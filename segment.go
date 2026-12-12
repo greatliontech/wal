@@ -2080,17 +2080,9 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 				s.recCount = recCount
 				s.active = meta
 				adopted = true
-				// The adoption mark: a fresh nonce diverges the digest
-				// chain from every value the previous life could produce,
-				// so first-life bytes above the stop can never revalidate —
-				// a byte-identical re-append (the raft backfill shape)
-				// chains through the mark and lands on different digests at
-				// every offset. The open never flushes it: the first ack's
-				// flush covers it (same file, one barrier), and a torn or
-				// vanished mark simply re-adopts under a new nonce. A
-				// segment without room for the mark seals now instead —
-				// rotation's fresh chain root breaks the reuse the same
-				// way.
+				// Persist the new chain seed before allowing even a lazy
+				// write. Otherwise a crash can lose the mark but keep a
+				// suffix that completes a torn record from the prior life.
 				var nb [8]byte
 				if _, rerr := rand.Read(nb[:]); rerr != nil {
 					_ = sf.Close()
@@ -2098,10 +2090,7 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 					s.setActiveFileLocked(nil)
 					return nil, false, false, false, fmt.Errorf("wal: adoption nonce: %w", rerr)
 				}
-				markCap := recHdrLen + 9
-				if s.cipher != nil {
-					markCap += xaesOverhead
-				}
+				markCap := controlWireLen(s.cipher != nil)
 				markBuf := adoptPayload(make([]byte, recHdrLen, markCap), binary.LittleEndian.Uint64(nb[:]))
 				if s.cipher != nil {
 					var serr error
@@ -2119,12 +2108,7 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 					// would — stamp, flush, close — and fall through to
 					// fresh provisioning, ensuring the successor's dirent fsync
 					// happens strictly after this flush (rotation order).
-					var stamp [8]byte
-					binary.LittleEndian.PutUint64(stamp[:], uint64(s.size))
-					_, werr := s.f.WriteAt(stamp[:], sealOff)
-					if werr == nil {
-						werr = s.syncFile(s.f)
-					}
+					werr := s.stampSeal()
 					cerr := s.f.Close()
 					s.setActiveFileLocked(nil)
 					if werr == nil {
@@ -2137,7 +2121,7 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 					s.sealed = append(s.sealed, meta)
 					adopted = false
 				} else {
-					if _, werr := s.f.WriteAt(mark, s.size); werr != nil {
+					if werr := s.writeBoundary(mark, s.size); werr != nil {
 						_ = sf.Close()
 						_ = s.f.Close()
 						s.setActiveFileLocked(nil)
@@ -2258,6 +2242,21 @@ func (s *segments) takeSpare(dst string) File {
 	return f
 }
 
+// writeBoundary makes an adoption mark or seal stamp durable before the
+// next write can follow it in this file or in a successor segment.
+func (s *segments) writeBoundary(p []byte, off int64) error {
+	if _, err := s.f.WriteAt(p, off); err != nil {
+		return err
+	}
+	return s.syncFile(s.f)
+}
+
+func (s *segments) stampSeal() error {
+	var stamp [8]byte
+	binary.LittleEndian.PutUint64(stamp[:], uint64(s.size))
+	return s.writeBoundary(stamp[:], sealOff)
+}
+
 // rotateLocked seals the active segment and brings the next one into
 // service — from the recycle pool when available (rename + dir fsync),
 // from the warmed spare, or freshly created and fallocated. The header
@@ -2275,12 +2274,7 @@ func (s *segments) rotateWithContextLocked(ctx context.Context) error {
 		// together — both durable strictly before the successor's dirent
 		// fsync below, so every non-final segment replays against an
 		// exact stamp.
-		var stamp [8]byte
-		binary.LittleEndian.PutUint64(stamp[:], uint64(s.size))
-		_, err := s.f.WriteAt(stamp[:], sealOff)
-		if err == nil {
-			err = s.syncFile(s.f)
-		}
+		err := s.stampSeal()
 		if err == nil {
 			// The fd fence: no leader may still be flushing this fd when
 			// it closes (leadOneWave holds a ref across its flush). New
