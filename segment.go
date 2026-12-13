@@ -87,8 +87,8 @@ type Options struct {
 	Pipe bool
 	// SyncWindow is pipe mode's batching window: after detecting pending
 	// work the flusher waits before flushing, letting a batch accumulate.
-	// 0 (default) = ADAPTIVE: an EMA of observed flush duration divided by
-	// 3, clamped to [100µs, 2ms] — the measured optimum tracked without
+	// 0 (default) = ADAPTIVE: the wave latency EMA (Store.FlushEMA) divided
+	// by 3, clamped to [100µs, 2ms] — the measured optimum tracked without
 	// tuning. >0 = fixed window. <0 = eager back-to-back (a measured
 	// regression, kept for attribution). Ignored in wave mode.
 	SyncWindow time.Duration
@@ -223,6 +223,7 @@ type segments struct {
 		// fire) and a livelock under a virtual clock.
 		work    *sync.Cond
 		synced  uint64
+		demand  uint64
 		syncing bool
 		closing bool
 		err     error
@@ -236,7 +237,7 @@ type segments struct {
 		// contract at atomic cost on the un-poisoned path.
 		poisoned atomic.Bool
 		// comps holds the async appends' outstanding completions,
-		// min-ordered by seq: a wave's publish fires everything the
+		// min-ordered by seq: a wave or seal fires everything the
 		// new watermark covers, in watermark order — per-stream
 		// completions therefore resolve in submission order (the
 		// watermark is monotone and same-stream submits are
@@ -256,14 +257,13 @@ type segments struct {
 	// sy.mu section that advances synced, so a reader that observes
 	// a covering value is ordered after the publish.
 	syncedMirror   atomic.Uint64
-	flushEMA       atomic.Int64  // in ns: EMA (alpha=1/8) of observed flush duration
-	lastBatch      atomic.Uint64 // appends covered by the most recent flush
+	flushEMA       atomic.Int64  // successful wave flush latency in ns (EMA, alpha=1/8)
+	lastBatch      atomic.Uint64 // records newly covered by the most recent flush wave
 	flusherDone    chan struct{}
 	compDriverDone chan struct{}
-	// flushRefs fences the active fd's lifetime: leaders Add under s.mu
-	// before flushing unlocked, and the rotation seal and close Wait before
-	// Close, so a leader-held fd is never closed under it (see
-	// leadOneWave).
+	// flushRefs spans active fd capture through publication of the flush
+	// result. Rotation and Close must see that result before issuing another
+	// flush: a writeback error may be reported only once.
 	flushRefs sync.WaitGroup
 
 	// flushGate is a test seam: called (when non-nil) by a wave leader
@@ -294,8 +294,15 @@ type segments struct {
 	// for overlap robustness: without the reset, a busy multi-group
 	// node's continuously-overlapping flushes would pin the age to
 	// the busy period's start and read as an unbounded false stall.
-	flushInFlight atomic.Int64
-	flushSince    atomic.Int64
+	// flushState packs the count of flush syscalls currently executing
+	// (low flushCountBits = 5, up to 31 concurrent flushes) with 16ns
+	// ticks elapsed since s.epoch when progress was last seen while work
+	// is outstanding (upper 59 bits -> full 63-bit time.Duration range,
+	// ~292 years, 0 as a whole word iff idle). Packing both into one
+	// atomic word prevents overlapping completions from leaving a
+	// non-zero timestamp on an idle store or zeroing the timestamp while
+	// another flush runs.
+	flushState atomic.Uint64
 }
 
 // segReadPins coordinates cold-read segment file pins and per-segment
@@ -2257,48 +2264,63 @@ func (s *segments) stampSeal() error {
 	return s.writeBoundary(stamp[:], sealOff)
 }
 
+// waitForFlushLocked excludes new captures with s.mu. A captured wave
+// publishes under sy.mu alone, so it can finish while we hold s.mu.
+func (s *segments) waitForFlushLocked() error {
+	s.flushRefs.Wait()
+	return s.poisonErr()
+}
+
 // rotateLocked seals the active segment and brings the next one into
 // service — from the recycle pool when available (rename + dir fsync),
 // from the warmed spare, or freshly created and fallocated. The header
 // (magic, version, epoch=seq) is written immediately, and the first record's
-// sync makes it durable before anything in the file can be acked. Seals
-// never publish sync coverage, and failures poison.
+// sync makes it durable before anything in the file can be acked.
 func (s *segments) rotateLocked() error {
 	return s.rotateWithContextLocked(nil)
 }
 
 func (s *segments) rotateWithContextLocked(ctx context.Context) error {
-	if s.f != nil {
-		// The seal stamp: the record-area end goes into the header, and
-		// the ONE seal flush then covers pending records and the stamp
-		// together — both durable strictly before the successor's dirent
-		// fsync below, so every non-final segment replays against an
-		// exact stamp.
-		err := s.stampSeal()
-		if err == nil {
-			// The fd fence: no leader may still be flushing this fd when
-			// it closes (leadOneWave holds a ref across its flush). New
-			// leaders cannot appear — they capture under s.mu, held here.
-			s.flushRefs.Wait()
-			err = s.f.Close()
-			s.setActiveFileLocked(nil)
-		}
-		if err != nil {
-			s.poison(err)
-			return err
-		}
-		s.active.size = s.size
-		s.sealed = append(s.sealed, s.active)
-	}
-	s.seq++
-	path := segFilePath(s.cleanDir, s.seq)
-	// Past the seal, ANY failure poisons: the old fd is closed, so
-	// waiters with unsynced writes could otherwise neither ack nor error
-	// (fallocate ENOSPC is the realistic trigger).
 	fail := func(err error) error {
+		if s.f == nil {
+			s.vectoredHint.Store(false)
+		}
 		s.poison(err)
 		return err
 	}
+	if s.f != nil {
+		if err := s.waitForFlushLocked(); err != nil {
+			return err
+		}
+		// One flush covers the stamp and all pending records before the
+		// successor's dirent fsync. With s.mu held, writeSeq is exactly
+		// that prefix. Publish it before close or provisioning can fail.
+		if err := s.stampSeal(); err != nil {
+			return fail(err)
+		}
+		if target := s.writeSeq.Load(); target > s.syncedMirror.Load() {
+			if err := s.publishFlush(target, false); err != nil {
+				return err
+			}
+		} else if err := s.poisonErr(); err != nil {
+			return err
+		}
+		err := s.f.Close()
+		// Keep vectoredHint intact across successor provisioning and syncDir
+		// so concurrent plain oversized writes keep building scatter-gather
+		// iovecs outside s.mu; setActiveFileLocked refreshes it on the new
+		// handle (and fail clears it if provisioning aborts). Record the
+		// durably stamped segment in s.sealed before checking Close's error
+		// so Metrics().Segments still reflects the in-service sealed file.
+		s.f = nil
+		s.active.size = s.size
+		s.sealed = append(s.sealed, s.active)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	s.seq++
+	path := segFilePath(s.cleanDir, s.seq)
 	var f File
 	recycled := byte(0)
 	// leg is which path served this rotation, counted at the SUCCESS
@@ -2473,6 +2495,9 @@ func (s *segments) registerCompletion(seq uint64) <-chan error {
 	case sy.synced >= seq:
 		ch <- nil
 	default:
+		if seq > sy.demand {
+			sy.demand = seq
+		}
 		heap.Push(&sy.comps, completion{seq: seq, ch: ch})
 		if !s.pipe && !sy.compDriverOn {
 			sy.compDriverOn = true
@@ -2509,9 +2534,10 @@ func (s *segments) compDriver() {
 			sy.cond.Wait()
 			continue
 		}
+		demand := sy.comps[0].seq
 		sy.syncing = true
 		sy.mu.Unlock()
-		ok := s.leadOneWave()
+		ok := s.leadOneWave(demand)
 		sy.mu.Lock()
 		sy.syncing = false
 		sy.cond.Broadcast()
@@ -2970,9 +2996,8 @@ func (s *segments) waveFormation() {
 	if s.pipe || s.sy.poisoned.Load() || s.closed.Load() {
 		return
 	}
-	// synced first: with sole leadership nothing advances it under
-	// us, and this order keeps the subtraction safe even if formation
-	// ever gains a non-leader caller.
+	// Read synced first: a rotation can publish a seal during formation,
+	// and writeSeq must be at least as high as the sampled watermark.
 	base := s.synced()
 	if pending := s.writeSeq.Load() - base; pending <= 1 && s.lastBatch.Load() <= 1 {
 		return
@@ -3029,85 +3054,85 @@ func (s *segments) synced() uint64 {
 	return s.sy.synced
 }
 
-// leadOneWave runs one capture-fsync-publish cycle. Shared by the wave
-// leader path and the pipe-mode flusher. The captured fd is fenced
-// against rotation (flushRefs: the seal waits out in-flight flushes
-// before closing), so the fd a leader flushes is NEVER closed under it —
-// every flush error is therefore a real device fault and poisons.
-// Returns false when the store is poisoned.
-func (s *segments) leadOneWave() bool {
+// publishFlush credits a successful barrier only if poison hasn't already
+// failed the outstanding completions. A wave covers its captured target,
+// not writes that arrived during the flush; only waves update lastBatch so
+// segment seals never skew wave/pipe batching hysteresis.
+func (s *segments) publishFlush(target uint64, isWave bool) error {
+	sy := &s.sy
+	sy.mu.Lock()
+	defer sy.mu.Unlock()
+	if sy.err != nil {
+		return sy.err
+	}
+	if target > sy.synced {
+		if isWave {
+			s.lastBatch.Store(target - sy.synced)
+		}
+		sy.synced = target
+		s.syncedMirror.Store(target)
+		s.fireCompsLocked()
+		sy.cond.Broadcast()
+	}
+	return nil
+}
+
+// leadOneWave runs one capture-fsync-publish cycle for a wave leader or
+// the pipe-mode flusher. If an intervening rotation seal already covered
+// demand before capture, it returns true without issuing a redundant flush.
+// Returns false on poison or a released file.
+func (s *segments) leadOneWave(demand uint64) bool {
 	if s.sy.poisoned.Load() {
 		return false
 	}
+	if demand > 0 && s.syncedMirror.Load() >= demand {
+		return true
+	}
 	s.waveFormation()
+	if demand > 0 && s.syncedMirror.Load() >= demand {
+		return true
+	}
 	s.mu.Lock()
-	if s.sy.poisoned.Load() {
+	// A synchronous leader can reach capture after Close released the
+	// file. Close already failed outstanding waits; sync returns ErrClosed.
+	if s.sy.poisoned.Load() || s.f == nil {
 		s.mu.Unlock()
 		return false
 	}
-	f := s.f
 	target := s.writeSeq.Load()
+	if (demand > 0 && s.syncedMirror.Load() >= demand) || target <= s.syncedMirror.Load() {
+		s.mu.Unlock()
+		return true
+	}
+	f := s.f
 	s.flushRefs.Add(1)
+	defer s.flushRefs.Done()
 	s.mu.Unlock()
 	if s.flushGate != nil {
 		s.flushGate()
 	}
-	// An Append still in flight when Close begins breaches the
-	// caller lifecycle contract. Its behavior is undefined, but undefined must
-	// not mean memory-unsafe: a released file fails the wave with
-	// ErrClosed (no durability ack) without dereferencing nil or
-	// manufacturing a fake device poison latch.
-	var err error = ErrClosed
-	if f != nil {
-		t0 := time.Now()
-		err = s.syncFile(f)
-		if err == nil && !s.unsafeNoFsync {
-			d := time.Since(t0).Nanoseconds()
-			if d < 1 {
-				// Clamp sub-tick durations (e.g. Windows coarse clock ticks
-				// over NoSyncFS) to 1ns so FlushEMA distinguishes "observed a
-				// flush" (> 0) from "no flush observed yet" (0) while keeping
-				// waveFormation's d/8 window at 0.
-				d = 1
-			}
-			prev := s.flushEMA.Load()
-			if prev == 0 {
-				s.flushEMA.Store(d)
-			} else {
-				s.flushEMA.Store(prev - prev/8 + d/8)
-			}
-		}
-	}
-	s.flushRefs.Done()
-
-	sy := &s.sy
-	sy.mu.Lock()
-	defer sy.mu.Unlock()
-	switch {
-	case err == nil && sy.err == nil:
-		if target > sy.synced {
-			s.lastBatch.Store(target - sy.synced)
-			sy.synced = target
-			s.syncedMirror.Store(target)
-		}
-		s.fireCompsLocked()
-	case err == nil:
-		// Poison latched concurrently while this wave flushed: poison
-		// already failed outstanding completions and must never have
-		// DurableSeq advance past it.
-	case f == nil && sy.closing:
-		s.failCompsLocked(ErrClosed)
-		sy.cond.Broadcast()
+	t0 := time.Now()
+	if err := s.syncFile(f); err != nil {
+		s.poison(err)
 		return false
-	default:
-		if sy.err == nil {
-			sy.err = err
-			sy.poisoned.Store(true)
-		}
-		s.failCompsLocked(sy.err)
 	}
-	sy.cond.Broadcast()
-	return sy.err == nil
+	if !s.unsafeNoFsync {
+		d := time.Since(t0).Nanoseconds()
+		if d < 1 {
+			// Clamp sub-tick durations (e.g. Windows coarse clock ticks
+			// over NoSyncFS) to 1ns so FlushEMA distinguishes "observed a
+			// flush" (> 0) from "no flush observed yet" (0) while keeping
+			// waveFormation's d/8 window at 0.
+			d = 1
+		}
+		prev := s.flushEMA.Load()
+		if prev == 0 {
+			s.flushEMA.Store(d)
+		} else {
+			s.flushEMA.Store(prev - prev/8 + d/8)
+		}
+	}
+	return s.publishFlush(target, true) == nil
 }
 
 // sync blocks until every write at or below seq is durable. Wave mode is
@@ -3129,9 +3154,12 @@ func (s *segments) sync(seq uint64) error {
 			sy.mu.Unlock()
 			return ErrClosed
 		}
+		if seq > sy.demand {
+			sy.demand = seq
+		}
 		if s.pipe {
 			sy.work.Signal() // wake the flusher in case it is idle
-			sy.cond.Wait()   // woken by leadOneWave's progress broadcast
+			sy.cond.Wait()   // woken by a wave or seal publishing progress
 			continue
 		}
 		if sy.syncing {
@@ -3140,7 +3168,7 @@ func (s *segments) sync(seq uint64) error {
 		}
 		sy.syncing = true
 		sy.mu.Unlock()
-		if !s.leadOneWave() {
+		if !s.leadOneWave(seq) {
 			sy.mu.Lock()
 			sy.syncing = false
 			err := sy.err
@@ -3157,15 +3185,15 @@ func (s *segments) sync(seq uint64) error {
 	}
 }
 
-// flusherLoop is pipe mode's dedicated syncer: as long as unsynced writes
-// exist it issues fdatasyncs back-to-back — no leader handoff, no
+// flusherLoop is pipe mode's dedicated syncer: as long as unsynced durable
+// demands exist it issues fdatasyncs back-to-back — no leader handoff, no
 // rendezvous — and blocks (work-driven, not free-running) when caught up.
 func (s *segments) flusherLoop() {
 	defer close(s.flusherDone)
 	sy := &s.sy
 	for {
 		sy.mu.Lock()
-		var pending uint64
+		var demand, pending uint64
 		for {
 			if sy.closing || sy.err != nil {
 				sy.mu.Unlock()
@@ -3173,8 +3201,13 @@ func (s *segments) flusherLoop() {
 			}
 			// writeSeq is atomic precisely so this check never takes s.mu
 			// while holding sy.mu (write/rotate poison in the other order).
-			if w := s.writeSeq.Load(); w > sy.synced {
-				pending = w - sy.synced
+			if sy.demand > sy.synced {
+				demand = sy.demand
+				if w := s.writeSeq.Load(); w > sy.synced {
+					pending = w - sy.synced
+				} else {
+					pending = 1
+				}
 				break
 			}
 			sy.work.Wait()
@@ -3191,7 +3224,7 @@ func (s *segments) flusherLoop() {
 		if w := s.window(); shouldWaitWindow(pending, s.lastBatch.Load(), w) {
 			s.windowedWait(w)
 		}
-		if !s.leadOneWave() {
+		if !s.leadOneWave(demand) {
 			return
 		}
 	}
@@ -3378,6 +3411,9 @@ func (s *segments) removeDeletable(report *pinReport) (int64, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.poisonErr(); err != nil {
+		return 0, err
+	}
 	if s.f == nil {
 		return 0, ErrClosed
 	}
@@ -3427,13 +3463,13 @@ func (s *segments) removeDeletable(report *pinReport) (int64, error) {
 		s.mu.Unlock()
 		s.readPins.waitDrained(fenceSeq)
 		s.mu.Lock()
-		if s.f == nil {
-			report.reset()
-			return 0, ErrClosed
-		}
 		if err := s.poisonErr(); err != nil {
 			report.reset()
 			return 0, err
+		}
+		if s.f == nil {
+			report.reset()
+			return 0, ErrClosed
 		}
 	}
 	for _, rf := range s.readPins.takeFilesBefore(fenceSeq) {
@@ -3661,12 +3697,8 @@ func (s *segments) reclaimBlockers(dst []uint64) ([]uint64, int, error) {
 	return out, sealedN, nil
 }
 
-// syncFile/syncDir (and warmZeroFill's one flush) are the store's flush
-// points, elided by UnsafeNoFsync. The flush COUNTER lives at each
-// flush, tied to actual execution — counting at the call sites would
-// report elided durability points as flushes, and a gated-counter variant
-// would let a broken elision go unobserved: the count tracks the syscalls
-// the store issues on its segment and directory handles.
+// syncFile and syncDir bracket every flush issued to the filesystem,
+// including warm-fill. UnsafeNoFsync bypasses both the call and its count.
 func (s *segments) syncFile(f File) error {
 	if s.unsafeNoFsync {
 		return nil
@@ -3674,11 +3706,7 @@ func (s *segments) syncFile(f File) error {
 	s.flushBegin()
 	err := f.Datasync()
 	s.flushEnd()
-	if err != nil {
-		return err
-	}
-	s.fsyncs.Add(1)
-	return nil
+	return err
 }
 
 func (s *segments) syncDir(f File) error {
@@ -3688,31 +3716,68 @@ func (s *segments) syncDir(f File) error {
 	s.flushBegin()
 	err := f.Sync()
 	s.flushEnd()
-	if err != nil {
-		return err
-	}
-	s.fsyncs.Add(1)
-	return nil
+	return err
 }
 
-func (s *segments) sinceEpoch() int64 {
-	return max(int64(time.Since(s.epoch)), 1)
+const (
+	flushCountBits = 5
+	flushCountMask = (1 << flushCountBits) - 1
+	flushTimeShift = 4 // 16ns ticks: 59 + 4 = 63 bits covers the entire time.Duration range (~292y)
+)
+
+func (s *segments) sinceEpochTicks() uint64 {
+	return uint64(max(int64(time.Since(s.epoch)), 0)) >> flushTimeShift
+}
+
+func (s *segments) flushInFlightAge() time.Duration {
+	state := s.flushState.Load()
+	if state == 0 {
+		return 0
+	}
+	nowTicks := s.sinceEpochTicks()
+	startTicks := state >> flushCountBits
+	if nowTicks <= startTicks {
+		return 0
+	}
+	return time.Duration((nowTicks - startTicks) << flushTimeShift)
 }
 
 func (s *segments) flushBegin() {
-	if s.flushInFlight.Add(1) == 1 {
-		s.flushSince.Store(s.sinceEpoch())
+	for {
+		old := s.flushState.Load()
+		cnt := (old & flushCountMask) + 1
+		if cnt > flushCountMask {
+			panic("wal: flushState in-flight counter overflow")
+		}
+		since := old >> flushCountBits
+		if cnt == 1 {
+			since = s.sinceEpochTicks()
+		}
+		if s.flushState.CompareAndSwap(old, (since<<flushCountBits)|cnt) {
+			return
+		}
 	}
 }
 
 func (s *segments) flushEnd() {
-	if s.flushInFlight.Add(-1) == 0 {
-		s.flushSince.Store(0)
-		return
+	for {
+		old := s.flushState.Load()
+		if old&flushCountMask == 0 {
+			panic("wal: flushState in-flight counter underflow")
+		}
+		cnt := (old & flushCountMask) - 1
+		var next uint64
+		if cnt > 0 {
+			// A completion with work still outstanding is progress: reset the
+			// no-progress clock atomically with the remaining in-flight count.
+			next = (s.sinceEpochTicks() << flushCountBits) | cnt
+		}
+		if s.flushState.CompareAndSwap(old, next) {
+			break
+		}
 	}
-	// A completion with work still outstanding is progress: reset the
-	// no-progress clock (see the field doc for the trade).
-	s.flushSince.Store(s.sinceEpoch())
+	// Count issued calls on return, regardless of the durability verdict.
+	s.fsyncs.Add(1)
 }
 
 // poisonErr reports the store's poison state: a poisoned store fails every
@@ -3785,12 +3850,11 @@ func (s *segments) close() error {
 			s.cipher.zero()
 		}
 	}()
-	if perr := s.poisonErr(); perr != nil {
+	if perr := s.waitForFlushLocked(); perr != nil {
 		// A poisoned Close must not flush-and-ack: the final flush could
 		// succeed and vouch for durability the failed one already lost.
 		// Release handles best-effort and return the latched cause.
 		if s.f != nil {
-			s.flushRefs.Wait()
 			_ = s.f.Close()
 			s.setActiveFileLocked(nil)
 		}
@@ -3809,7 +3873,6 @@ func (s *segments) close() error {
 		return nil
 	}
 	err := s.syncFile(s.f)
-	s.flushRefs.Wait()
 	if cerr := s.f.Close(); err == nil {
 		err = cerr
 	}

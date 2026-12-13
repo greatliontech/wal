@@ -524,3 +524,75 @@ func TestScrubVerdictProperty(t *testing.T) {
 		}
 	})
 }
+
+// Two plain cell records fit per segment. The second seal makes cell 4
+// durable, displacing segment 1, while cell 5 is still volatile. Scrub's
+// dead-segment judgment must reflect coverage published by segment seals.
+func TestRotationSealCoverageForScrub(t *testing.T) {
+	frame, ok := appendWireLen(nil, true, false)
+	if !ok || (MinSegmentSize-headerLen)/frame != 2 {
+		t.Fatalf("expected room for exactly two %d-byte cells per segment", frame)
+	}
+	for _, tc := range []struct {
+		name string
+		seg  int
+		dead bool
+	}{{"obsolete", 1, true}, {"last-covered", 2, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			disk := newCrashFS()
+			st, err := Open(ctx, "wal", Options{FS: disk, SegmentSize: MinSegmentSize})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			var watermarks [5]uint64
+			for i, class := range []Class{Durable, Lazy, Lazy, Lazy, Lazy} {
+				if err := st.Append(7, nil, cellOf(0, 0, uint64(i+1)), class); err != nil {
+					t.Fatalf("write cell %d: %v", i+1, err)
+				}
+				watermarks[i] = st.DurableSeq()
+			}
+			if _, n, err := st.ReclaimBlockers(nil); err != nil || n != 2 {
+				t.Fatalf("sealed segments = %d, %v; want two", n, err)
+			}
+			// Independently identify the last covered cell. Drop every
+			// volatile write, with no Close or further durability request.
+			dir := testStoreDir(t)
+			if err := materializeCrash(dir, disk.events, len(disk.events), func(int) int { return 0 }, func(int, int) int { return 0 }); err != nil {
+				t.Fatal(err)
+			}
+			image, err := Inspect(ctx, dir, Options{SegmentSize: MinSegmentSize})
+			if s := image.Streams[7]; err != nil || !s.HasCell || s.Cell != *cellOf(0, 0, 4) {
+				t.Fatalf("drop-all-volatile replay: stream=%+v err=%v; want cell 4", s, err)
+			}
+			if watermarks != [5]uint64{1, 1, 2, 2, 4} {
+				t.Errorf("watermarks after cells 1–5 = %v; seals cover through 2 and 4, crash replay retained cell 4", watermarks)
+			}
+
+			// No background writer in wave mode. Damage only the live
+			// in-memory disk, after independently replaying its crash image.
+			path := segFilePath("wal", tc.seg)
+			id, ok := disk.names[path]
+			if !ok || len(disk.content[id]) <= headerLen+recHdrLen {
+				t.Fatalf("missing first record of %s", path)
+			}
+			disk.content[id][headerLen+recHdrLen] ^= 0xff
+			rep, err := st.Scrub(ctx)
+			if !errors.Is(err, ErrCorrupt) || len(rep.Errors) != 0 || len(rep.Findings) != 1 || rep.Findings[0].Segment != path {
+				t.Fatalf("Scrub = %+v, %v; want one corruption finding for %s", rep, err, path)
+			}
+			if dead := rep.Findings[0].Dead; dead != tc.dead || st.Poisoned() != !tc.dead {
+				t.Errorf("segment %d: Dead=%v poisoned=%v; want Dead=%v poisoned=%v", tc.seg, dead, st.Poisoned(), tc.dead, !tc.dead)
+			}
+			cell, ok, err := st.CellOf(7)
+			if tc.dead {
+				if err != nil || !ok || cell != *cellOf(0, 0, 5) {
+					t.Errorf("after obsolete damage: cell=%v ok=%v err=%v; want live cell 5", cell, ok, err)
+				}
+			} else if !errors.Is(err, ErrCorrupt) {
+				t.Errorf("after damage to last covered cell: read error=%v, want ErrCorrupt", err)
+			}
+		})
+	}
+}

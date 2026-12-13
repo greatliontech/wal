@@ -104,8 +104,9 @@ type Summary struct {
 
 // Stats is the coarse accounting surface (Metrics is the full one).
 // BytesWritten counts logical record bytes handed to the log, not device
-// write amplification. Flushes counts physical flush syscalls issued, and
-// LiveBytes is logical record bytes not yet reclaimed.
+// write amplification. Flushes counts the same issued file and directory
+// flushes as Metrics.Flushes, including failures, on return. LiveBytes is
+// logical record bytes not yet reclaimed.
 type Stats struct {
 	Flushes      int64
 	BytesWritten int64

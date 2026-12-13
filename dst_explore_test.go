@@ -35,9 +35,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/simulation"
+	"time"
 )
 
 // sweepReport logs an ExploreResult's coverage facts loudly and reports
@@ -627,4 +630,247 @@ func TestDSTExploreScanLiveReclaimSweep(t *testing.T) {
 	}
 	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 500}, sut)
 	sweepReport(t, seed, res, classes, []string{"pre-floor", "post-floor"})
+}
+
+// TestDSTExploreRotationAndFlushFaultSweep explores unforced interleavings
+// between a durable wave/pipe append on segment 1 and a concurrent rotating
+// append under a single-report writeback EIO on segment 1's Nth Datasync
+// (REQ-wal-poison-latch, REQ-wal-concurrency). Subsequent Datasync calls on
+// segment 1 return nil (modeling Linux errseq_t single consumption). Across
+// every DPOR schedule, a failed wave must block rotation before stampSeal
+// can observe a clean retry, while a successful wave followed by a failed
+// seal must preserve the wave's receipt and DurableSeq without advancing
+// past the failed seal.
+func TestDSTExploreRotationAndFlushFaultSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exploration sweep: off the -short path")
+	}
+	for _, mode := range []struct {
+		name string
+		pipe bool
+	}{{"wave", false}, {"pipe", true}} {
+		for _, faultCall := range []int32{1, 2} {
+			t.Run(fmt.Sprintf("%s/fault-datasync-%d", mode.name, faultCall), func(t *testing.T) {
+				const seed = 13
+				classes := map[string]int{}
+				sut := func() error {
+					var failErr error
+					simulation.Host("db", func() {
+						simulation.Process("wal", func() {
+							faults := newFaultFS()
+							faults.FS = OSFS()
+							opts := Options{
+								SegmentSize: MinSegmentSize,
+								Pipe:        mode.pipe,
+								SyncWindow:  -1,
+								FS:          faults,
+							}
+							st, err := Open(context.Background(), "/wal", opts)
+							if err != nil {
+								failErr = fmt.Errorf("open: %w", err)
+								return
+							}
+							// Seed one Lazy cell (seq=1) so s.size > headerLen:
+							// Racer 1's empty entry fits in seg 1 when Racer 1 lands
+							// first (leaving Racer 2's 120B entry to rotate seg 1 -> seg 2),
+							// while if Racer 2 lands first it rotates seg 1 -> seg 2 immediately
+							// (and Racer 1 then rotates seg 2 -> seg 3).
+							if err := st.Append(9, nil, cellOf(9, 1, 1), Lazy); err != nil {
+								_ = st.Close()
+								failErr = fmt.Errorf("seed lazy: %w", err)
+								return
+							}
+							seg1 := filepath.Clean("/wal/0000000000000001.seg")
+							var seg1Syncs atomic.Int32
+							faults.arm("datasync", func(name string) error {
+								if filepath.Clean(name) == seg1 {
+									if seg1Syncs.Add(1) == faultCall {
+										return syscall.EIO
+									}
+								}
+								return nil
+							})
+
+							rotEnt := ent(1, 1, make([]byte, 120))
+							var errA, errC error
+							start := make(chan struct{})
+							done := make(chan struct{}, 2)
+							go func() {
+								<-start
+								errA = st.Append(1, []Entry{ent(1, 1, nil)}, nil, Durable)
+								done <- struct{}{}
+							}()
+							go func() {
+								<-start
+								errC = st.Append(2, []Entry{rotEnt}, nil, Durable)
+								done <- struct{}{}
+							}()
+							close(start)
+							<-done
+							<-done
+
+							watermark := st.DurableSeq()
+							poisoned := st.Poisoned()
+							syncs := seg1Syncs.Load()
+							closeErr := st.Close()
+							if failErr != nil {
+								return
+							}
+
+							if faultCall == 1 {
+								// First Datasync on seg1 fails: neither A nor C may ack,
+								// store must poison, and rotation must never issue a 2nd
+								// Datasync on seg1 that would consume a clean nil.
+								if !errors.Is(errA, syscall.EIO) || !errors.Is(errC, syscall.EIO) ||
+									!errors.Is(closeErr, syscall.EIO) || !poisoned || watermark != 0 || syncs != 1 {
+									failErr = fmt.Errorf("fault-1 invariant broken: errA=%v errC=%v close=%v poisoned=%v seq=%d seg1Syncs=%d",
+										errA, errC, closeErr, poisoned, watermark, syncs)
+									return
+								}
+								if st.Metrics().Appends == 2 {
+									classes["both-submitted-before-fault"]++
+								} else {
+									classes["single-submit-before-fault"]++
+								}
+								return
+							}
+
+							// faultCall == 2:
+							switch {
+							case errA == nil && errors.Is(errC, syscall.EIO):
+								// Wave flushed seg1 first (#1 ok, DurableSeq==2), then
+								// rotation's stampSeal hit #2 (EIO).
+								if !poisoned || !errors.Is(closeErr, syscall.EIO) || watermark != 2 || syncs != 2 {
+									failErr = fmt.Errorf("wave-acked-seal-failed invariant: close=%v poisoned=%v seq=%d syncs=%d",
+										closeErr, poisoned, watermark, syncs)
+									return
+								}
+								classes["wave-acked-seal-failed"]++
+							case errA == nil && errC == nil:
+								// Rotation sealed seg1 on Datasync #1 (no 2nd Datasync on
+								// seg1 ever occurred!), and seg2 flushed cleanly.
+								if poisoned || closeErr != nil || watermark != 3 || syncs != 1 {
+									failErr = fmt.Errorf("seal-first-clean invariant: close=%v poisoned=%v seq=%d syncs=%d",
+										closeErr, poisoned, watermark, syncs)
+									return
+								}
+								classes["seal-first-no-second-seg1-sync"]++
+							default:
+								failErr = fmt.Errorf("unexpected fault-2 outcome: errA=%v errC=%v close=%v poisoned=%v seq=%d syncs=%d",
+									errA, errC, closeErr, poisoned, watermark, syncs)
+							}
+						})
+					})
+					return failErr
+				}
+				var expected []string
+				if faultCall == 1 {
+					expected = []string{"both-submitted-before-fault", "single-submit-before-fault"}
+				} else {
+					expected = []string{"wave-acked-seal-failed", "seal-first-no-second-seg1-sync"}
+				}
+				res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 500}, sut)
+				sweepReport(t, seed, res, classes, expected)
+			})
+		}
+	}
+}
+
+// TestDSTExploreMetricsAndFlushAgeSweep explores unforced schedules across a
+// rotating writer, an overlapping flush completion, and concurrent Metrics /
+// FlushSignal observers (REQ-wal-metrics). Every schedule must preserve the
+// rotation identity (Rotations == Recycles + PrewarmServed + WarmStalls) and
+// leave FlushInFlightAge strictly 0 once all flushes finish.
+func TestDSTExploreMetricsAndFlushAgeSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exploration sweep: off the -short path")
+	}
+	const seed = 17
+	classes := map[string]int{}
+	sut := func() error {
+		var failErr error
+		simulation.Host("db", func() {
+			simulation.Process("wal", func() {
+				opts := Options{
+					SegmentSize: MinSegmentSize,
+					CacheBytes:  -1,
+					FS:          NoSyncFS(OSFS()),
+				}
+				st, err := Open(context.Background(), "/wal", opts)
+				if err != nil {
+					failErr = fmt.Errorf("open: %w", err)
+					return
+				}
+				if err := st.Append(1, nil, cellOf(1, 1, 1), Durable); err != nil {
+					_ = st.Close()
+					failErr = fmt.Errorf("seed: %w", err)
+					return
+				}
+				openRot := st.Metrics().Rotations
+				time.Sleep(time.Millisecond)
+				rotEnt := ent(1, 1, make([]byte, 120))
+
+				var (
+					rotErr error
+					snap   Metrics
+					sigAge time.Duration
+				)
+				start := make(chan struct{})
+				done := make(chan struct{}, 3)
+				go func() {
+					<-start
+					rotErr = st.Append(2, []Entry{rotEnt}, nil, Durable)
+					done <- struct{}{}
+				}()
+				go func() {
+					<-start
+					st.seg.flushBegin()
+					st.seg.flushEnd()
+					done <- struct{}{}
+				}()
+				go func() {
+					<-start
+					snap = st.Metrics()
+					_, _, sigAge = st.FlushSignal()
+					done <- struct{}{}
+				}()
+				close(start)
+				<-done
+				<-done
+				<-done
+
+				_, _, idleSigAge := st.FlushSignal()
+				idleMetrics := st.Metrics()
+				closeErr := st.Close()
+				if failErr != nil {
+					return
+				}
+				if rotErr != nil || closeErr != nil {
+					failErr = fmt.Errorf("rotErr=%v closeErr=%v", rotErr, closeErr)
+					return
+				}
+				if snap.Rotations != snap.Recycles+snap.PrewarmServed+snap.WarmStalls {
+					failErr = fmt.Errorf("torn rotation snapshot: %+v", snap)
+					return
+				}
+				if snap.FlushInFlightAge < 0 || sigAge < 0 {
+					failErr = fmt.Errorf("negative flush age: metrics=%v sig=%v", snap.FlushInFlightAge, sigAge)
+					return
+				}
+				if idleSigAge != 0 || idleMetrics.FlushInFlightAge != 0 || st.seg.flushState.Load() != 0 {
+					failErr = fmt.Errorf("idle flush age leaked after overlap: sig=%v metrics=%v state=%#x",
+						idleSigAge, idleMetrics.FlushInFlightAge, st.seg.flushState.Load())
+					return
+				}
+				if snap.Rotations == openRot {
+					classes["snapshot-pre-rotation"]++
+				} else {
+					classes["snapshot-post-rotation"]++
+				}
+			})
+		})
+		return failErr
+	}
+	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 400}, sut)
+	sweepReport(t, seed, res, classes, []string{"snapshot-pre-rotation", "snapshot-post-rotation"})
 }

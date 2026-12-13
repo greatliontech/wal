@@ -254,8 +254,9 @@ func (w *Store) AppendAsync(stream uint64, ents []Entry, cell *Cell, class Class
 	return seq, w.seg.registerCompletion(seq), nil
 }
 
-// FlushEMA reports the store's observed flush-duration EMA in
-// nanoseconds (zero before the first flush), lock-free.
+// FlushEMA reports the latency EMA of successful wave Datasync calls in
+// nanoseconds, lock-free. Both sync modes sample waves, not segment seals.
+// It is zero before the first sample and throughout UnsafeNoFsync mode.
 func (w *Store) FlushEMA() int64 {
 	w.checkInit()
 	return w.seg.flushEMA.Load()

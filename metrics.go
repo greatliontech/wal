@@ -7,9 +7,9 @@ import "time"
 // namespace. The exporter wiring belongs to the consumer, while this type pins
 // names and semantics.
 //
-// The flush counter's meaning: Flushes counts PHYSICAL flush syscalls the
-// store issued — fdatasync on segment fds, fsync on directory fds, the
-// warm-fill flush. An elided flush (UnsafeNoFsync) is not a flush.
+// Flushes counts each segment Datasync (including warm-fill) and directory
+// Sync issued to the filesystem once it returns, including errors. NoSyncFS
+// answers these calls; UnsafeNoFsync skips them entirely.
 //
 // Counter identities that hold unconditionally (rotation legs are counted
 // at the rotation's success point — a failed, poisoning rotation counts
@@ -17,7 +17,7 @@ import "time"
 // WarmStalls, CacheBytes <= CacheBudget, and Segments/PoolDepth match the
 // files on disk.
 type Metrics struct {
-	// wal.flushes (counter): physical flush syscalls issued.
+	// wal.flushes (counter): flush calls returned, successful or failed.
 	Flushes int64
 	// wal.appends (counter): records written (Append, SetFloor,
 	// Remove and pin-refresh records all count — one record each).
@@ -46,16 +46,16 @@ type Metrics struct {
 	// wal.warm_stalls (counter): rotations that paid the inline
 	// zero-fill stall (neither pool nor spare could serve).
 	WarmStalls int64
-	// wal.flush_duration_ema (gauge): EMA (alpha=1/8) of observed
-	// flush duration — the adaptive sync window's input.
+	// wal.flush_duration_ema (gauge): EMA (alpha=1/8) of successful
+	// wave Datasync durations in either mode, excluding segment seals.
 	FlushEMA time.Duration
 	// wal.flush_in_flight_age (gauge): time without a flush
 	// completion while flushes are in flight (zero when idle) —
 	// completion-fed instruments cannot see a wedge while it wedges,
 	// whereas this no-progress clock can.
 	FlushInFlightAge time.Duration
-	// wal.last_wave (gauge): appends covered by the most recent
-	// flush (group-commit wave size).
+	// wal.last_wave (gauge): records newly covered by the most recent
+	// flush wave.
 	LastWave uint64
 	// wal.cold_scans (counter): read-path segment scans (cache
 	// misses that went to disk).
@@ -84,27 +84,25 @@ func (w *Store) Metrics() Metrics {
 	w.checkInit()
 	s := w.seg
 	m := Metrics{
-		Flushes:       s.fsyncs.Load(),
-		Appends:       s.writeSeq.Load(),
-		BytesWritten:  s.bytes.Load(),
-		LiveBytes:     s.liveBytes.Load(),
-		Rotations:     s.rotations.Load(),
-		Recycles:      s.recycles.Load(),
-		PrewarmServed: s.prewarmed.Load(),
-		WarmStalls:    s.inlineWarms.Load(),
-		FlushEMA:      time.Duration(s.flushEMA.Load()),
-		LastWave:      s.lastBatch.Load(),
-		ColdScans:     w.ix.coldScans.Load(),
-		Scrubs:        s.scrubs.Load(),
-		ScrubBytes:    s.scrubBytes.Load(),
-		ScrubFindings: s.scrubFindings.Load(),
-		PoisonCause:   s.poisonErr(),
-	}
-	if since := s.flushSince.Load(); since != 0 {
-		m.FlushInFlightAge = max(time.Since(s.epoch)-time.Duration(since), 0)
+		Flushes:          s.fsyncs.Load(),
+		Appends:          s.writeSeq.Load(),
+		BytesWritten:     s.bytes.Load(),
+		LiveBytes:        s.liveBytes.Load(),
+		FlushEMA:         time.Duration(s.flushEMA.Load()),
+		FlushInFlightAge: s.flushInFlightAge(),
+		LastWave:         s.lastBatch.Load(),
+		ColdScans:        w.ix.coldScans.Load(),
+		Scrubs:           s.scrubs.Load(),
+		ScrubBytes:       s.scrubBytes.Load(),
+		ScrubFindings:    s.scrubFindings.Load(),
+		PoisonCause:      s.poisonErr(),
 	}
 	m.Poisoned = m.PoisonCause != nil
 	s.mu.Lock()
+	m.Rotations = s.rotations.Load()
+	m.Recycles = s.recycles.Load()
+	m.PrewarmServed = s.prewarmed.Load()
+	m.WarmStalls = s.inlineWarms.Load()
 	m.Segments = len(s.sealed)
 	// A rotation that poisoned after its seal leaves the active meta as
 	// the last SEALED meta (the replacement never arrived) — counting the
@@ -121,15 +119,11 @@ func (w *Store) Metrics() Metrics {
 	return m
 }
 
-// FlushSignal reads the flush instruments alone — the count of
-// physical flushes, the duration EMA, and the age of the oldest
-// in-flight flush (zero when none) — without the full Metrics
-// snapshot's locks.
+// FlushSignal reads Metrics.Flushes, the wave latency EMA and the time
+// without a completion while flushes are in flight (zero when idle),
+// without the full Metrics snapshot's locks.
 func (w *Store) FlushSignal() (flushes int64, ema, stalled time.Duration) {
 	w.checkInit()
 	s := w.seg
-	if since := s.flushSince.Load(); since != 0 {
-		stalled = max(time.Since(s.epoch)-time.Duration(since), 0)
-	}
-	return s.fsyncs.Load(), time.Duration(s.flushEMA.Load()), stalled
+	return s.fsyncs.Load(), time.Duration(s.flushEMA.Load()), s.flushInFlightAge()
 }

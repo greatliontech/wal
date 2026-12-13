@@ -100,7 +100,7 @@ func main() {
 |---|---|
 | `Open(ctx, dir, opts)` | Creates `dir` if missing, acquires a non-blocking exclusive directory lock (`ErrLocked` if already open), syncs its ancestor chain, replays surviving segments in sequence order, and provisions an active segment if needed. Resuming a segment in place writes a nonce mark and, in durable mode, flushes it before returning. |
 | `Inspect(ctx, dir, opts)` | Replays `dir` strictly read-only with zero mutations, locks, file creations, residue removals, or device flushes. Succeeds on `0444` files inside `0555` read-only directories and never conflicts with or disturbs a live `Open` writer's lock (if a live writer concurrently reclaims or recycles segments during an unsynchronized `Inspect` pass, `Inspect` may return `fs.ErrNotExist` or `ErrCorrupt`). |
-| `(*Store).Close()` | Idempotently flushes any unflushed writes (making `Lazy` cell writes durable on a clean close unless `UnsafeNoFsync` is set) and releases file handles, background workers, cipher key material, and the directory lock. Once `Close` begins, all operational reads, writes, and `Scrub` return `ErrClosed` (poison latch taking precedence), while observability methods (`Stats`, `Metrics`, `FlushSignal`, `FlushEMA`, `DurableSeq`, `Poisoned`) remain readable. |
+| `(*Store).Close()` | Wait for all calls and async completions before closing. A clean close flushes outstanding writes (making `Lazy` cell writes durable unless `UnsafeNoFsync` is set). On a poisoned store, `Close` returns the original error without flushing again. `Close` is idempotent and releases file handles, background workers, cipher key material, and the directory lock. Once `Close` begins, all operational reads, writes, and `Scrub` return `ErrClosed` (poison latch taking precedence), while observability methods (`Stats`, `Metrics`, `FlushSignal`, `FlushEMA`, `DurableSeq`, `Poisoned`) remain readable. |
 
 All blocking lifecycle and full-scan calls (`Open`, `Inspect`, `Store.ScanLive`, `Store.Scrub`) accept a `context.Context` first (passing `nil` falls back to `context.Background()`). Canceling `ctx` aborts long scans or waits cleanly without poisoning the store.
 
@@ -109,8 +109,10 @@ All blocking lifecycle and full-scan calls (`Open`, `Inspect`, `Store.ScanLive`,
 - **Implicit stream lifecycle:** Streams are named by `uint64` IDs (`0` included) and spring into existence on their first `Append`, `AppendAsync`, `Install`, or `Seal`. `Streams()` returns the sorted ascending list of all non-tombstoned stream IDs holding any live state.
 - **Entry indices and atomic rewinds:** Entries within a batch must carry contiguous ascending `Index` values in `[1, math.MaxUint64)`, starting at `i <= Last(stream) + 1`, and must carry at least one entry above the stream's floor (`entries[len(entries)-1].Index > floor`, or the append is rejected upfront with a validation error). Appending at `i <= Last(stream)` atomically rewinds the stream from `i` onward — displaced entries above `i - 1` are never served again, even across restarts.
 - **State cells and durability classes:** Each stream has one five-word register (`Cell{Words: [5]uint64{...}}`). Passing a non-nil `*Cell` to `Append` or `AppendAsync` persists the cell and entries together as one indivisible record:
-  - **`Durable`:** Required whenever `len(entries) > 0` (and valid for cell-only writes). Returns only after a device flush covers the record.
+  - **`Durable`:** Required whenever `len(entries) > 0` (and valid for cell-only writes). `Append` waits for flush coverage. `AppendAsync` returns after submission; its `done` channel reports the flush result.
   - **`Lazy`:** Permitted only for cell-only writes (`len(entries) == 0`). Rides in memory/page cache until the next durable flush or clean `Close()`. Across a crash, the recovered cell is the highest-revision surviving cell — at least the last acknowledged `Durable` cell write.
+
+In durable mode, `DurableSeq() >= seq` confirms flush coverage for a `Durable` submission while the store is open and unpoisoned. A successful segment seal during rotation covers all writes in the old segment, including `Lazy` cells. If provisioning the next segment fails, use `done` for each submission's result: the failure poisons the store but cannot undo a completion that already succeeded.
 
 ### Concurrency, Same-Stream Serialization, and Slice Ownership
 
@@ -139,7 +141,7 @@ Zero-value `Options{}` chooses production-safe defaults (`64 MiB` segments, appe
 | Field | Default (`0` / `false`) | Purpose |
 |---|---|---|
 | `SegmentSize` | `DefaultSegmentSize` (`64 MiB`) | Fixed preallocated segment size (`>= MinSegmentSize` = `256 B`). Maximum framed record length is `min(SegmentSize - 64, 12 + math.MaxUint32)`. |
-| `Pipe` | `false` (wave mode) | When `true`, runs a dedicated background flusher goroutine overlapping record writes with back-to-back `fdatasync` waves. Wave mode supports both `Append` and `AppendAsync` natively and dominates on fast media and low-fanout streams, whereas `Pipe` targets high-fanout concurrent disk workloads (many active streams with deep in-flight queues). |
+| `Pipe` | `false` (wave mode) | Both modes let record writes overlap a flush wave. Set `true` to have a dedicated flusher goroutine lead successive waves instead of handing off leadership between waiters. |
 | `SyncWindow` | `0` (adaptive `FlushEMA/3` in `[100µs, 2ms]`) | Batching window when `Pipe` is `true`. Set `> 0` for a fixed window ceiling or `< 0` for eager back-to-back flushing with no batching delay. Ignored when `Pipe` is `false`. |
 | `Prewarm` | `false` | Pre-allocates and zero-fills one `.spare` segment in the background during growth phases before the recycle pool fills. |
 | `PoolDepth` | `4` | Maximum reclaimed `.pool` segments retained on disk for zero-erasure reuse (`< 0` disables pooling and trims existing `.pool` files on `Open`). |

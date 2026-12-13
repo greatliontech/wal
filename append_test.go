@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pgregory.net/rapid"
@@ -1542,5 +1543,783 @@ func TestWaveFormationDeadlineBoundsTrickle(t *testing.T) {
 	// contending trickle: >=3ms. The gate sits far from both.
 	if el > 1500*time.Microsecond {
 		t.Fatalf("formation ran %v under a continuous trickle; the deadline bound (~125us) did not close it", el)
+	}
+}
+
+// Keep the entire schedule inside the bubble. Arm faults only after Open's
+// own barriers, and check that poisoned shutdown releases both handles.
+func openFlushOrderStore(t *testing.T, opts Options) (*Store, *faultFS, *crashFS) {
+	t.Helper()
+	disk := newCrashFS()
+	faults := newFaultFS()
+	faults.FS = disk
+	handles := &strictHandleFS{FS: faults, t: t}
+	opts.FS = handles
+	if opts.SegmentSize == 0 {
+		opts.SegmentSize = MinSegmentSize
+	}
+	st, err := Open(context.Background(), "wal", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if n := handles.openCnt.Load(); n != 0 && !t.Failed() {
+			t.Errorf("Close leaked %d handles", n)
+		}
+		if err := st.Close(); !errors.Is(err, syscall.EIO) && !t.Failed() {
+			t.Errorf("repeated Close = %v, want the original EIO", err)
+		}
+	})
+	return st, faults, disk
+}
+
+// A and B each carry one empty entry and must fit together. Give C the
+// entire record area of a fresh segment so it has to rotate in either mode.
+func flushOrderRotatingEntry(t *testing.T, encrypted bool) Entry {
+	t.Helper()
+	room := MinSegmentSize - headerLen
+	frame, ok := appendWireLen([]Entry{ent(1, 1, nil)}, false, encrypted)
+	if !ok || 2*frame > room {
+		t.Fatalf("two empty entry frames of %d bytes must fit in %d bytes", frame, room)
+	}
+	return ent(1, 1, make([]byte, room-frame))
+}
+
+// Cleanup opens the gates before closing the store even on a setup failure.
+func flushOrderGate(t *testing.T) (<-chan struct{}, func()) {
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	return gate, release
+}
+
+// The deadline is virtual and only diagnoses a missing event. The gates
+// and synctest.Wait, rather than elapsed time, establish the interleaving.
+func awaitFlushOrder[T any](t *testing.T, event string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatalf("%s: channel closed without a result", event)
+		}
+		return v
+	case <-time.After(time.Second):
+		t.Fatalf("%s: no result", event)
+		var zero T
+		return zero
+	}
+}
+
+// A caller-led wave isn't joined by shutting down the background drivers.
+// Even on this Close straddle, a second, apparently healthy sync must not
+// hide the original writeback failure.
+func TestCloseWaitsForFlushError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, faults, _ := openFlushOrderStore(t, Options{})
+		entered := make(chan struct{}, 1)
+		wave, releaseWave := flushOrderGate(t)
+		var calls atomic.Int32
+		faults.arm("datasync", func(string) error {
+			if calls.Add(1) == 1 {
+				entered <- struct{}{}
+				<-wave
+				return syscall.EIO
+			}
+			return nil
+		})
+		appended, closed := make(chan error, 1), make(chan error, 1)
+		go func() { appended <- st.Append(1, []Entry{ent(1, 1, nil)}, nil, Durable) }()
+		awaitFlushOrder(t, "caller-led Datasync", entered)
+		go func() { closed <- st.Close() }()
+		synctest.Wait()
+		started, finished, parked := st.seg.isClosed(), len(closed) != 0, calls.Load()
+		releaseWave()
+		appendErr := awaitFlushOrder(t, "Append", appended)
+		closeErr := awaitFlushOrder(t, "Close", closed)
+		if !started || finished {
+			t.Errorf("while the wave was parked: Close started=%v finished=%v; want started and waiting", started, finished)
+		}
+		if parked != 1 || calls.Load() != 1 || !errors.Is(appendErr, syscall.EIO) || !errors.Is(closeErr, syscall.EIO) {
+			t.Errorf("syncs while parked=%d total=%d Append=%v Close=%v; want one failed sync and EIO from both calls", parked, calls.Load(), appendErr, closeErr)
+		}
+		if !st.Poisoned() || !errors.Is(st.Metrics().PoisonCause, syscall.EIO) || st.DurableSeq() != 0 {
+			t.Errorf("after Close: poison=%v watermark=%d; want EIO and no progress", st.Metrics().PoisonCause, st.DurableSeq())
+		}
+	})
+}
+
+// One writeback failure, reported only once. An overlapping seal can
+// consume the error but return it late, letting the wave issue a false
+// receipt. A failure confined to the later seal must preserve the wave's
+// successful receipt, without covering a submit that missed its capture.
+func TestRotationOrdersFlushResults(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		pipe bool
+	}{{"wave", false}, {"pipe", true}} {
+		for _, fail := range []string{"wave", "seal"} {
+			for _, enc := range []struct {
+				name string
+				key  []byte
+			}{{"plain", nil}, {"encrypted", make([]byte, 32)}} {
+				t.Run(mode.name+"/"+fail+"/"+enc.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						opts := Options{Pipe: mode.pipe, SyncWindow: -1, EncryptionKey: enc.key}
+						testRotationFlushOrder(t, opts, fail == "wave")
+					})
+				})
+			}
+		}
+	}
+}
+
+func testRotationFlushOrder(t *testing.T, opts Options, failWave bool) {
+	c := flushOrderRotatingEntry(t, len(opts.EncryptionKey) != 0)
+	st, faults, disk := openFlushOrderStore(t, opts)
+	entered := make(chan struct{}, 1)
+	wave, releaseWave := flushOrderGate(t)
+	report, reportSeal := flushOrderGate(t)
+	var calls atomic.Int32
+	var claimed atomic.Bool
+	var atSeal atomic.Uint64
+	faults.arm("datasync", func(name string) error {
+		if name != segFilePath("wal", 1) {
+			return nil
+		}
+		switch calls.Add(1) {
+		case 1:
+			entered <- struct{}{}
+			<-wave
+			if failWave && claimed.CompareAndSwap(false, true) {
+				return syscall.EIO
+			}
+		case 2:
+			atSeal.Store(st.DurableSeq())
+			if claimed.CompareAndSwap(false, true) {
+				<-report
+				return syscall.EIO
+			}
+		}
+		return nil // a retry after the one reported fault appears healthy
+	})
+
+	seq, done, err := st.AppendAsync(1, []Entry{ent(1, 1, nil)}, nil, Durable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFlushOrder(t, "first Datasync", entered)
+	// B lands after A's capture, on the same file.
+	next, pending, err := st.AppendAsync(1, []Entry{ent(2, 1, nil)}, nil, Durable)
+	if err != nil || seq == 0 || next <= seq {
+		t.Fatalf("submit A seq=%d, B seq=%d err=%v; want increasing durable submissions", seq, next, err)
+	}
+	cut := disk.opCount()
+	rotated := make(chan error, 1)
+	go func() {
+		rotated <- st.Append(2, []Entry{c}, nil, Durable)
+	}()
+	// Rotation is parked either on the wave reference or in the second
+	// Datasync. Never require that second call: a failed wave forbids it.
+	synctest.Wait()
+	parked, effects := calls.Load(), disk.opCount()-cut
+	releaseWave()
+	// A can publish without taking the writer lock. A new wave for B
+	// may be waiting on that lock, so don't wait for quiescence here.
+	result := awaitFlushOrder(t, "A before seal reports", done)
+	watermark, poisoned := st.DurableSeq(), st.Poisoned()
+	if !failWave && len(pending) != 0 {
+		t.Error("B resolved before the seal reported its fault, despite missing A's capture")
+	}
+	reportSeal()
+	rotErr := awaitFlushOrder(t, "rotating append", rotated)
+	pendingErr := awaitFlushOrder(t, "B", pending)
+	closeErr := st.Close()
+
+	wantCalls, wantSeq, wantErr := int32(1), uint64(0), error(syscall.EIO)
+	if !failWave {
+		wantCalls, wantSeq, wantErr = 2, seq, nil
+	}
+	if parked != 1 || effects != 0 || calls.Load() != wantCalls {
+		t.Errorf("while A parked: syncs=%d new disk events=%d; total syncs=%d; want 1, 0, %d", parked, effects, calls.Load(), wantCalls)
+	}
+	if !errors.Is(result, wantErr) || watermark != wantSeq || poisoned != failWave || st.DurableSeq() != wantSeq {
+		t.Errorf("A=%v watermark=%d poisoned=%v final watermark=%d; want %v, %d, %v, %d", result, watermark, poisoned, st.DurableSeq(), wantErr, wantSeq, failWave, wantSeq)
+	}
+	if !errors.Is(rotErr, syscall.EIO) || !errors.Is(pendingErr, syscall.EIO) || !errors.Is(closeErr, syscall.EIO) || !st.Poisoned() || !errors.Is(st.Metrics().PoisonCause, syscall.EIO) {
+		t.Errorf("rotation=%v B=%v Close=%v poison=%v; want the original EIO throughout", rotErr, pendingErr, closeErr, st.Metrics().PoisonCause)
+	}
+	if len(done) != 0 || len(pending) != 0 {
+		t.Errorf("duplicate completion after Close: A=%d B=%d", len(done), len(pending))
+	}
+	// faultFS forwards only successful syncs. After B, expect either no
+	// more disk effects, or A's sync followed by the stamp on that file.
+	events := disk.events[cut:]
+	if failWave {
+		if len(events) != 0 {
+			t.Errorf("disk effects after failed wave: %+v; want no seal or successor", events)
+		}
+	} else if len(events) != 2 || events[0].kind != 's' || events[1].kind != 'w' ||
+		events[1].id != events[0].id || events[1].off != sealOff || len(events[1].data) != 8 || atSeal.Load() != seq {
+		t.Errorf("events after B: %+v, watermark at seal sync=%d; want A's sync, seal stamp and published seq %d", events, atSeal.Load(), seq)
+	}
+}
+
+// If Scrub latches a finding during the seal, the seal must not advance
+// the watermark or start provisioning. A fault closing the old handle or
+// provisioning the new one, by contrast, must preserve the seal's credit
+// without overwriting wave-only LastWave.
+func TestRotationSealPublishesBeforeSuccessorFailure(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		pipe bool
+	}{{"wave", false}, {"pipe", true}} {
+		for _, fault := range []string{"poison", "close", "fallocate"} {
+			for _, coverage := range []string{"covered", "advancing"} {
+				t.Run(mode.name+"/"+fault+"/"+coverage, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						testSealPublication(t, mode.pipe, coverage == "advancing", fault)
+					})
+				})
+			}
+		}
+	}
+}
+
+func testSealPublication(t *testing.T, pipe, pending bool, fault string) {
+	st, faults, disk := openFlushOrderStore(t, Options{Pipe: pipe, SyncWindow: -1})
+	synctest.Wait() // pipe asleep before the unsignalled lazy write
+	if err := st.Append(1, nil, cellOf(0, 0, 1), Lazy); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(1, []Entry{ent(1, 1, nil)}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+
+	// One more empty entry fits, but a second cell forces rotation either
+	// way. Its Lazy submit can't hide a missed rotation error at sync.
+	old := segFilePath("wal", 1)
+	entered := make(chan struct{}, 1)
+	seal, release := flushOrderGate(t)
+	faults.arm("datasync", func(name string) error {
+		if name == old {
+			entered <- struct{}{}
+			<-seal
+		}
+		return nil
+	})
+	rotated := make(chan error, 1)
+	var base Metrics
+	cut := disk.opCount()
+	rotate := func() {
+		base = st.Metrics()
+		go func() { rotated <- st.Append(2, nil, cellOf(0, 0, 2), Lazy) }()
+		awaitFlushOrder(t, "seal Datasync", entered)
+	}
+	var done <-chan error
+	if pending {
+		st.syncGate = rotate // register seq 3 while the seal holds the file
+		seq, ch, err := st.AppendAsync(1, []Entry{ent(2, 1, nil)}, nil, Durable)
+		if err != nil || seq != 3 || len(ch) != 0 {
+			t.Fatalf("pending submit: seq=%d ready=%v err=%v", seq, len(ch) != 0, err)
+		}
+		done = ch
+	} else {
+		rotate()
+	}
+	if seq := st.DurableSeq(); seq != 2 || base.LastWave != 2 {
+		t.Fatalf("before seal returns: DurableSeq=%d LastWave=%d, want 2 and 2", seq, base.LastWave)
+	}
+
+	wantSeq := uint64(2)
+	const wantBatch = uint64(2) // wave-only: neither covered nor advancing seals overwrite LastWave
+	var wantResult error
+	if fault == "poison" {
+		// Scrub drops the segment lock before latching a live finding.
+		st.seg.poison(syscall.EIO)
+		wantResult = syscall.EIO
+		if pending && len(done) == 0 {
+			t.Error("poison left seq 3 waiting for the seal")
+		}
+	} else if pending {
+		wantSeq = 3
+	}
+	var closes int
+	faults.arm("close", func(name string) error {
+		if name != old {
+			return errInjected // directory teardown must not replace the cause
+		}
+		closes++
+		if seq := st.DurableSeq(); seq != wantSeq || pending && len(done) == 0 && fault != "poison" {
+			t.Errorf("at old file Close: DurableSeq=%d ready=%v, want coverage through %d", seq, len(done) != 0, wantSeq)
+		}
+		if fault == "close" {
+			return syscall.EIO
+		}
+		return nil
+	})
+	var failedAlloc bool
+	faults.arm("fallocate", func(name string) error {
+		if fault == "fallocate" && name == segFilePath("wal", 2) {
+			failedAlloc = true
+			return syscall.EIO
+		}
+		return nil
+	})
+	release()
+	rotErr := awaitFlushOrder(t, "rotating lazy append", rotated)
+	if pending {
+		if err := awaitFlushOrder(t, "seq 3", done); !errors.Is(err, wantResult) {
+			t.Errorf("seq 3 = %v, want %v", err, wantResult)
+		}
+	}
+	if (closes == 1) != (fault != "poison") || failedAlloc != (fault == "fallocate") {
+		t.Errorf("before shutdown: old file closes=%d allocation fault=%v, expected %s", closes, failedAlloc, fault)
+	}
+	check := func(op string, err error) {
+		m := st.Metrics()
+		if !errors.Is(err, syscall.EIO) || !st.Poisoned() || !errors.Is(m.PoisonCause, syscall.EIO) {
+			t.Errorf("%s=%v poison=%v, want original EIO", op, err, m.PoisonCause)
+		}
+		if seq := st.DurableSeq(); seq != wantSeq || m.LastWave != wantBatch || len(done) != 0 {
+			t.Errorf("after %s: DurableSeq=%d LastWave=%d extra results=%d, want %d, %d, 0", op, seq, m.LastWave, len(done), wantSeq, wantBatch)
+		}
+		wantSegs := base.Segments
+		if op == "Close" && fault == "poison" {
+			// Concurrent poison aborted rotation before closing/sealing the
+			// active handle; Close() then released the active handle (s.f = nil).
+			wantSegs = base.Segments - 1
+		}
+		if m.Appends != base.Appends || m.Rotations != base.Rotations || m.Flushes != base.Flushes+1 || m.Segments != wantSegs {
+			t.Errorf("after %s: new appends=%d rotations=%d flushes=%d segments=%d->%d, want 0, 0, 1, %d",
+				op, m.Appends-base.Appends, m.Rotations-base.Rotations, m.Flushes-base.Flushes, base.Segments, m.Segments, wantSegs)
+		}
+	}
+	check("rotation", rotErr)
+	check("Close", st.Close())
+	events := disk.events[cut:]
+	if pending {
+		if len(events) == 0 || events[0].kind != 'w' || events[0].id != disk.names[old] || events[0].off < headerLen {
+			t.Fatalf("expected seq 3 written to the old file before the stamp: %+v", events)
+		}
+		events = events[1:]
+	}
+	if failedAlloc {
+		if len(events) != 3 || events[2].kind != 'c' {
+			t.Fatalf("expected successor creation after the stamp and sync: %+v", events)
+		}
+		events = events[:2]
+	}
+	if len(events) != 2 || events[0].kind != 'w' || events[0].off != sealOff || events[1].kind != 's' ||
+		events[0].id != disk.names[old] || events[1].id != disk.names[old] || closes != 1 {
+		t.Errorf("events=%+v closes=%d; want just the stamp, its sync and one close", events, closes)
+	}
+}
+
+// Concurrent plain oversized appends arriving while rotation is parked in
+// syncDir (after closing the sealed handle and before installing the new one)
+// must retain vectoredHint and write via writevAt rather than copying into an
+// oversized flat buffer; if the successor handle drops vectored capability, it
+// still falls back safely under s.mu.
+func TestRotationPreservesVectoredHintAcrossSyncDir(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dropNext bool
+		wantVec  int64
+	}{
+		{"keep-vectored", false, 1},
+		{"fallback-non-vectored", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			faults := newFaultFS()
+			faults.FS = newCrashFS()
+			vfs := &steppedVectoredFS{FS: faults}
+			st, err := Open(context.Background(), "wal", Options{
+				FS:          vfs,
+				SegmentSize: 256 << 10,
+				CacheBytes:  -1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = st.Close() }()
+
+			// Fill segment 1 near capacity so stream 1's next write rotates.
+			fill := bytes.Repeat([]byte{0x11}, 200<<10)
+			if err := st.Append(1, []Entry{ent(1, 1, fill)}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+
+			vfs.dropVecOnOpen.Store(tc.dropNext)
+			enteredDirSync := make(chan struct{}, 1)
+			dirGate, releaseDir := flushOrderGate(t)
+			faults.arm("sync", func(string) error {
+				enteredDirSync <- struct{}{}
+				<-dirGate
+				return nil
+			})
+
+			rotDone := make(chan error, 1)
+			go func() {
+				rotDone <- st.Append(1, []Entry{ent(2, 1, bytes.Repeat([]byte{0x22}, 60<<10))}, nil, Durable)
+			}()
+			<-enteredDirSync
+
+			// At this point s.f == nil and syncDir holds s.mu. Observing
+			// vecScratchPool.New proves writeAppend passed the unlocked
+			// vectoredHint gate and reached buildAppendIovs while syncDir was
+			// still parked.
+			if !st.seg.vectoredHint.Load() {
+				t.Fatal("vectoredHint cleared during rotation syncDir")
+			}
+			reachedIovBuild := make(chan struct{}, 1)
+			st.seg.vecScratchPool = sync.Pool{
+				New: func() any {
+					select {
+					case reachedIovBuild <- struct{}{}:
+					default:
+					}
+					return new(vectoredScratch)
+				},
+			}
+			vecBefore := vfs.writevCalls.Load()
+			oversized := bytes.Repeat([]byte{0x33}, 80<<10) // > smallWriteLimit (64 KiB)
+			overDone := make(chan error, 1)
+			go func() {
+				overDone <- st.Append(2, []Entry{ent(1, 1, oversized)}, nil, Durable)
+			}()
+			<-reachedIovBuild
+			releaseDir()
+
+			if err := <-rotDone; err != nil {
+				t.Fatalf("rotating append: %v", err)
+			}
+			if err := <-overDone; err != nil {
+				t.Fatalf("oversized append: %v", err)
+			}
+			if got := vfs.writevCalls.Load() - vecBefore; got != tc.wantVec {
+				t.Fatalf("writevAt delta = %d, want %d", got, tc.wantVec)
+			}
+			if st.seg.vectoredHint.Load() != !tc.dropNext {
+				t.Fatalf("post-rotation vectoredHint = %v, want %v", st.seg.vectoredHint.Load(), !tc.dropNext)
+			}
+			got, err := st.Entries(2, 1, 2, math.MaxInt64)
+			if err != nil || len(got) != 1 || !bytes.Equal(got[0].Payload, oversized) {
+				t.Fatalf("Entries(2) = len %d, err %v", len(got), err)
+			}
+		})
+	}
+}
+
+// When an elected wave leader or pipe flusher has its demand covered by an
+// intervening rotation seal before active-file capture, it must skip flushing
+// a Lazy-only successor segment, while still making immediate progress if a
+// newer Durable demand lands on the successor segment.
+func TestRotationSealSkipsCoveredFlushElection(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		for _, successorDurable := range []bool{false, true} {
+			kind := "sync"
+			if async {
+				kind = "async"
+			}
+			arm := "lazy-successor"
+			if successorDurable {
+				arm = "durable-successor"
+			}
+			// Pipe mode under synctest: park flusherLoop durably inside
+			// windowedWait (no mutex held) after it elects demand=2, run the
+			// covering Lazy rotation on seg1 -> seg2, then let windowedWait
+			// finish and verify zero redundant seg2 wave Datasyncs.
+			t.Run("pipe-"+kind+"/"+arm, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					disk := newCrashFS()
+					faults := newFaultFS()
+					faults.FS = disk
+					st, err := Open(context.Background(), "wal", Options{
+						FS:          faults,
+						SegmentSize: MinSegmentSize,
+						Pipe:        true,
+						SyncWindow:  10 * time.Millisecond,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = st.Close() }()
+					synctest.Wait()
+
+					if err := st.Append(1, nil, cellOf(0, 0, 1), Durable); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					// Enable shouldWaitWindow so flusherLoop sleeps in windowedWait
+					// immediately after electing demand=2.
+					st.seg.lastBatch.Store(2)
+
+					seg2 := segFilePath("wal", 2)
+					var seg2Syncs atomic.Int32
+					faults.arm("datasync", func(name string) error {
+						if name == seg2 {
+							seg2Syncs.Add(1)
+						}
+						return nil
+					})
+
+					w1Done := make(chan error, 1)
+					if async {
+						seq, ch, err := st.AppendAsync(1, nil, cellOf(0, 0, 2), Durable)
+						if err != nil || seq != 2 {
+							t.Fatalf("AppendAsync seq=%d err=%v, want 2, nil", seq, err)
+						}
+						go func() { w1Done <- <-ch }()
+					} else {
+						go func() { w1Done <- st.Append(1, nil, cellOf(0, 0, 2), Durable) }()
+					}
+					// Deterministically parks flusherLoop inside windowedWait's
+					// time.Sleep after electing demand=2, with s.mu unheld.
+					synctest.Wait()
+
+					// Trigger Lazy rotation: seals seg1 (covering seq=2), warms seg2
+					// (1 warmZeroFill Datasync), and writes Lazy seq=3 into seg2.
+					if err := st.Append(2, nil, cellOf(0, 0, 2), Lazy); err != nil {
+						t.Fatalf("Lazy rotating append: %v", err)
+					}
+					if err := awaitFlushOrder(t, "covered demand=2", w1Done); err != nil {
+						t.Fatalf("demand=2 wait: %v", err)
+					}
+
+					if successorDurable {
+						if async {
+							_, ch, err := st.AppendAsync(3, nil, cellOf(0, 0, 3), Durable)
+							if err != nil {
+								t.Fatalf("successor AppendAsync: %v", err)
+							}
+							if err := awaitFlushOrder(t, "successor async", ch); err != nil {
+								t.Fatalf("successor async wait: %v", err)
+							}
+						} else if err := st.Append(3, nil, cellOf(0, 0, 3), Durable); err != nil {
+							t.Fatalf("successor Append: %v", err)
+						}
+					}
+					// Advance past windowedWait and let flusherLoop settle.
+					time.Sleep(25 * time.Millisecond)
+					synctest.Wait()
+
+					wantSeg2Syncs := int32(1)
+					wantDurable := uint64(2)
+					if successorDurable {
+						wantSeg2Syncs = 2
+						wantDurable = 4
+					}
+					if got := seg2Syncs.Load(); got != wantSeg2Syncs {
+						t.Fatalf("seg2 Datasync count = %d, want %d (1 warmZeroFill + %d wave)", got, wantSeg2Syncs, wantSeg2Syncs-1)
+					}
+					if got := st.DurableSeq(); got != wantDurable {
+						t.Fatalf("DurableSeq = %d, want %d", got, wantDurable)
+					}
+				})
+			})
+
+			// Wave mode: pause stampSeal(seg1) under s.mu until sy.syncing
+			// confirms the wave leader/compDriver was elected for demand=2,
+			// then release stampSeal and verify zero redundant seg2 Datasyncs.
+			t.Run("wave-"+kind+"/"+arm, func(t *testing.T) {
+				disk := newCrashFS()
+				faults := newFaultFS()
+				faults.FS = disk
+				st, err := Open(context.Background(), "wal", Options{
+					FS:          faults,
+					SegmentSize: MinSegmentSize,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = st.Close() }()
+
+				if err := st.Append(1, nil, cellOf(0, 0, 1), Durable); err != nil {
+					t.Fatal(err)
+				}
+
+				seg1 := segFilePath("wal", 1)
+				seg2 := segFilePath("wal", 2)
+				enteredSeal := make(chan struct{}, 1)
+				sealGate, releaseSeal := flushOrderGate(t)
+				var seg2Syncs atomic.Int32
+				faults.arm("datasync", func(name string) error {
+					if name == seg1 {
+						enteredSeal <- struct{}{}
+						<-sealGate
+					} else if name == seg2 {
+						seg2Syncs.Add(1)
+					}
+					return nil
+				})
+
+				rotDone := make(chan error, 1)
+				st.syncGate = sync.OnceFunc(func() {
+					go func() {
+						rotDone <- st.Append(2, nil, cellOf(0, 0, 2), Lazy)
+					}()
+					<-enteredSeal
+				})
+
+				w1Done := make(chan error, 1)
+				if async {
+					seq, ch, err := st.AppendAsync(1, nil, cellOf(0, 0, 2), Durable)
+					if err != nil || seq != 2 {
+						t.Fatalf("AppendAsync seq=%d err=%v, want 2, nil", seq, err)
+					}
+					go func() { w1Done <- <-ch }()
+				} else {
+					go func() {
+						w1Done <- st.Append(1, nil, cellOf(0, 0, 2), Durable)
+					}()
+				}
+
+				// Wait for the wave leader or compDriver to claim sy.syncing=true.
+				waitSyncing := func(want bool, msg string) {
+					deadline := time.Now().Add(5 * time.Second)
+					for i := 0; ; i++ {
+						st.seg.sy.mu.Lock()
+						got := st.seg.sy.syncing
+						st.seg.sy.mu.Unlock()
+						if got == want {
+							return
+						}
+						if time.Now().After(deadline) {
+							t.Fatal(msg)
+						}
+						if i < 256 {
+							runtime.Gosched()
+						} else {
+							time.Sleep(100 * time.Microsecond)
+						}
+					}
+				}
+				waitSyncing(true, "wave leader never claimed sy.syncing")
+
+				releaseSeal()
+				if err := <-rotDone; err != nil {
+					t.Fatalf("Lazy rotating append: %v", err)
+				}
+				if err := <-w1Done; err != nil {
+					t.Fatalf("demand=2 wait: %v", err)
+				}
+				waitSyncing(false, "wave leader never released sy.syncing")
+
+				if successorDurable {
+					if async {
+						_, ch, err := st.AppendAsync(3, nil, cellOf(0, 0, 3), Durable)
+						if err != nil {
+							t.Fatalf("successor AppendAsync: %v", err)
+						}
+						if err := <-ch; err != nil {
+							t.Fatalf("successor async wait: %v", err)
+						}
+					} else if err := st.Append(3, nil, cellOf(0, 0, 3), Durable); err != nil {
+						t.Fatalf("successor Append: %v", err)
+					}
+				}
+
+				wantSeg2Syncs := int32(1)
+				wantDurable := uint64(2)
+				if successorDurable {
+					wantSeg2Syncs = 2
+					wantDurable = 4
+				}
+				if got := seg2Syncs.Load(); got != wantSeg2Syncs {
+					t.Fatalf("seg2 Datasync count = %d, want %d (1 warmZeroFill + %d wave)", got, wantSeg2Syncs, wantSeg2Syncs-1)
+				}
+				if got := st.DurableSeq(); got != wantDurable {
+					t.Fatalf("DurableSeq = %d, want %d", got, wantDurable)
+				}
+			})
+		}
+	}
+}
+
+// If a concurrent rotation fails after clearing s.f = nil and latching poison
+// while removeDeletable is between Phase 1 sync and Phase 2 (or waiting for
+// read pins to drain), SetFloor must report the latched poison cause rather
+// than ErrClosed on an unclosed store (REQ-wal-close, REQ-wal-poison-latch).
+func TestReclaimReturnsPoisonCauseAfterFailedRotation(t *testing.T) {
+	for _, waitPin := range []bool{false, true} {
+		name := "reclaim-gate"
+		if waitPin {
+			name = "wait-drained"
+		}
+		t.Run(name, func(t *testing.T) {
+			faults := newFaultFS()
+			faults.FS = newCrashFS()
+			st, err := Open(context.Background(), "wal", Options{
+				FS:          faults,
+				SegmentSize: 512,
+				CacheBytes:  -1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = st.Close() }()
+
+			// Entry 1 (300B payload) fills seg 1 near 512B; entry 2 (120B payload)
+			// rotates to seg 2 while leaving ample room in seg 2 for SetFloor's
+			// 41B floor record without triggering rotation during writeSized.
+			if err := st.Append(1, []Entry{ent(1, 1, make([]byte, 300))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(1, []Entry{ent(2, 1, make([]byte, 120))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+
+			// Arm fallocate ENOSPC only once SetFloor has reached removeDeletable,
+			// then force stream 2 to rotate seg 2 -> seg 3 and poison with s.f == nil.
+			triggerFailedRotation := func() {
+				faults.arm("fallocate", func(string) error {
+					return syscall.ENOSPC
+				})
+				rerr := st.Append(2, []Entry{ent(1, 1, make([]byte, 300))}, nil, Durable)
+				if !errors.Is(rerr, syscall.ENOSPC) {
+					t.Errorf("failed rotation = %v, want ENOSPC", rerr)
+				}
+			}
+
+			if waitPin {
+				if !st.seg.readPins.tryAcquire(1) {
+					t.Fatal("failed to pin sealed seg 1")
+				}
+				flrDone := make(chan error, 1)
+				go func() {
+					flrDone <- st.SetFloor(1, 2, nil)
+				}()
+				// Wait for removeDeletable to fence seg 1 and enter waitDrained.
+				deadline := time.Now().Add(5 * time.Second)
+				for i := 0; ; i++ {
+					st.seg.readPins.mu.Lock()
+					fenced := st.seg.readPins.minLiveSeq > 1
+					st.seg.readPins.mu.Unlock()
+					if fenced {
+						break
+					}
+					if time.Now().After(deadline) {
+						st.seg.readPins.release(1)
+						t.Fatal("removeDeletable never fenced seg 1")
+					}
+					if i < 256 {
+						runtime.Gosched()
+					} else {
+						time.Sleep(100 * time.Microsecond)
+					}
+				}
+				triggerFailedRotation()
+				st.seg.readPins.release(1)
+				if ferr := <-flrDone; !errors.Is(ferr, syscall.ENOSPC) {
+					t.Fatalf("SetFloor after pinned rotation fault = %v, want ENOSPC (never ErrClosed)", ferr)
+				}
+			} else {
+				st.seg.reclaimGate = sync.OnceFunc(triggerFailedRotation)
+				if ferr := st.SetFloor(1, 2, nil); !errors.Is(ferr, syscall.ENOSPC) {
+					t.Fatalf("SetFloor after reclaimGate rotation fault = %v, want ENOSPC (never ErrClosed)", ferr)
+				}
+			}
+		})
 	}
 }
