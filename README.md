@@ -145,7 +145,7 @@ Zero-value `Options{}` chooses production-safe defaults (`64 MiB` segments, appe
 | `SyncWindow` | `0` (adaptive `FlushEMA/3` in `[100µs, 2ms]`) | Batching window when `Pipe` is `true`. Set `> 0` for a fixed window ceiling or `< 0` for eager back-to-back flushing with no batching delay. Ignored when `Pipe` is `false`. |
 | `Prewarm` | `false` | Pre-allocates and zero-fills one `.spare` segment in the background during growth phases before the recycle pool fills. |
 | `PoolDepth` | `4` | Maximum reclaimed `.pool` segments retained on disk for zero-erasure reuse (`< 0` disables pooling and trims existing `.pool` files on `Open`). |
-| `CacheBytes` | `16 MiB` | Total hot-tail entry cache budget across streams (`< 0` disables caching so every `Entries` read chain-verifies from segment files). |
+| `CacheBytes` | `16 MiB` | Hard store-wide retained-capacity budget for the hot-tail entry cache across streams, counting full payload slabs, ring backing slices, reusable idle containers, and cache bookkeeping (`< 0` disables caching so every `Entries` read chain-verifies from segment files). |
 | `ScrubEvery` | `0` (disabled) | Optional background `Store.Scrub` interval (e.g. `time.Hour`). `Store.Scrub(ctx)` remains callable on demand regardless. |
 | `EncryptionKey` | `nil` (unencrypted) | Optional 32-byte key enabling store-level C2SP `XAES-256-GCM` encryption-at-rest (copied at `Open`). Any non-empty length other than 32 returns `ErrInvalidKey`. |
 | `NoFullFsync` | `false` (`F_FULLFSYNC` on Darwin) | On Darwin (`macOS` / `iOS`), opts down from drive-cache-flushing `F_FULLFSYNC` to plain POSIX `fsync`. No-op on Linux, FreeBSD, and Windows. |

@@ -41,8 +41,8 @@ import (
 // reads are fully concurrent with all operations on the same stream and on
 // other streams:
 //   - index.mu coordinates atomic transitions across streamIdx, entryCache,
-//     cells, and stream seals (lock order: index.mu -> {entryCache.mu,
-//     cells.mu, segReadPins.mu}).
+//     cells, and stream seals (entryCache is guarded directly by index.mu;
+//     lock order: index.mu -> {cells.mu, segReadPins.mu}).
 //   - Each stream carries a store-wide monotone generation (streamIdx.gen)
 //     advanced on creation, rewind, Install, and Remove so multi-step
 //     hybrid cold+cached reads detect concurrent log replacement and retry
@@ -344,7 +344,11 @@ func (ix *index) foldAppendRangeLocked(stream, lo, hi, lastEpoch uint64, loc rec
 // contradiction cannot be judged per record. The judgment is validate(),
 // run once after the whole replay, while the live path is guarded by checkAppend
 // before the record is ever written.
-func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cell, rev uint64, cacheFill, alreadyDetached bool) {
+func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cell, rev uint64) {
+	ix.commitAppendWithSlabs(stream, ents, nil, loc, cell, rev)
+}
+
+func (ix *index) commitAppendWithSlabs(stream uint64, ents []Entry, preSlabs []*cacheSlab, loc recLoc, cell *Cell, rev uint64) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if len(ents) > 0 {
@@ -353,23 +357,27 @@ func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cel
 		if cut && had && prevLast >= lo {
 			ix.cache.dropRange(stream, lo, prevLast)
 		}
-		if cacheFill {
-			putEnts := ents
-			if st := ix.streams[stream]; st != nil && st.floor >= lo {
-				// Floor-straddling or wholly-compacted replay record: never
-				// admit already-compacted entries [lo..floor] into entryCache.
-				if st.floor >= ents[len(ents)-1].Index {
-					putEnts = nil
-				} else {
-					putEnts = ents[st.floor-lo+1:]
+		putEnts := ents
+		putSlabs := preSlabs
+		if st := ix.streams[stream]; st != nil && st.floor >= lo {
+			// Floor-straddling or wholly-compacted replay record: never
+			// admit already-compacted entries [lo..floor] into entryCache.
+			if st.floor >= ents[len(ents)-1].Index {
+				putEnts = nil
+				putSlabs = nil
+			} else {
+				off := st.floor - lo + 1
+				putEnts = ents[off:]
+				if putSlabs != nil {
+					putSlabs = putSlabs[off:]
 				}
 			}
-			if len(putEnts) > 0 {
-				if alreadyDetached {
-					ix.cache.putDetached(stream, putEnts)
-				} else {
-					ix.cache.put(stream, putEnts)
-				}
+		}
+		if len(putEnts) > 0 {
+			if putSlabs != nil {
+				ix.cache.putPreDetached(stream, putEnts, putSlabs)
+			} else {
+				ix.cache.put(stream, putEnts)
 			}
 		}
 	}
@@ -378,8 +386,8 @@ func (ix *index) commitAppend(stream uint64, ents []Entry, loc recLoc, cell *Cel
 	}
 }
 
-func (ix *index) noteAppend(stream uint64, ents []Entry, loc recLoc, cacheFill bool) {
-	ix.commitAppend(stream, ents, loc, nil, 0, cacheFill, true)
+func (ix *index) noteAppendPreDetached(stream uint64, ents []Entry, slabs []*cacheSlab, loc recLoc) {
+	ix.commitAppendWithSlabs(stream, ents, slabs, loc, nil, 0)
 }
 
 // noteAppendMeta folds a non-cached replay append record into the provider
@@ -964,10 +972,32 @@ retry:
 			return out, nil
 		}
 		// Cold run: read forward from cur to the cached window's start
-		// (the window is a contiguous suffix), or hi.
+		// (the window is a contiguous suffix), or hi, clamped to the strict
+		// upper bound of entries remaining maxBytes can accept (each entry has
+		// persisted size >= entHeaderLen).
 		runHi := hi
 		if wlo, _, cok := ix.cache.window(stream); cok && wlo > cur && wlo < hi {
 			runHi = wlo
+		}
+		if maxBytes < math.MaxInt64 {
+			var maxCold uint64
+			if len(out) == 0 {
+				if maxBytes < 2*entHeaderLen {
+					maxCold = 1
+				} else {
+					maxCold = uint64(maxBytes / entHeaderLen)
+				}
+			} else if maxBytes >= entHeaderLen && size <= maxBytes-entHeaderLen {
+				maxCold = uint64((maxBytes - size) / entHeaderLen)
+			}
+			if maxCold == 0 {
+				ix.mu.RUnlock()
+				detachPayloads(out[cacheStart:], cacheSlabBytes)
+				return out, nil
+			}
+			if maxCold < runHi-cur {
+				runHi = cur + maxCold
+			}
 		}
 		spans, more, pinFailSeg, perr := ix.planAndPinColdLocked(stream, st, cur, runHi, spanBuf[:0], moreBuf[:0])
 		ix.mu.RUnlock()
@@ -995,6 +1025,9 @@ retry:
 		if cur >= hi {
 			return out, nil
 		}
+		if maxBytes < entHeaderLen || size > maxBytes-entHeaderLen {
+			return out, nil
+		}
 		// Re-acquire ix.mu.RLock() before continuing across the cold-to-hot
 		// boundary: if a concurrent rewind, Install, or Remove changed the
 		// stream's generation, restart on the new consistent snapshot.
@@ -1018,6 +1051,9 @@ retry:
 // slab allocation. Returns false when maxBytes stopped collection early.
 func (ix *index) readColdSpans(stream uint64, spans []coldSpan, more []provSample, maxBytes int64, size *int64, out *[]Entry) (bool, error) {
 	for _, sp := range spans {
+		if len(*out) > 0 && (maxBytes < entHeaderLen || *size > maxBytes-entHeaderLen) {
+			return false, nil
+		}
 		spanHi := sp.hi
 		var spMore []provSample
 		if sp.moreLen > 0 {
@@ -1059,15 +1095,26 @@ func (ix *index) readColdSpans(stream uint64, spans []coldSpan, more []provSampl
 	return true, nil
 }
 
-func (ix *index) openSegRead(seg int) (f File, ownClose bool, err error) {
+func (ix *index) acquireSegRead(seg int) (*cachedReadFile, error) {
 	if ix.seg != nil {
-		return ix.seg.readPins.openCachedRead(ix.fs, ix.dir, seg)
+		return ix.seg.readPins.acquireCachedRead(ix.fs, ix.dir, seg)
 	}
-	f, err = ix.fs.OpenRead(segFilePath(ix.dir, seg))
+	f, err := ix.fs.OpenRead(segFilePath(ix.dir, seg))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return f, true, nil
+	return &cachedReadFile{seg: seg, f: f, readers: 1, evicted: true}, nil
+}
+
+func (ix *index) releaseSegRead(cf *cachedReadFile) {
+	if cf == nil {
+		return
+	}
+	if ix.seg != nil {
+		ix.seg.readPins.releaseCachedRead(cf)
+		return
+	}
+	_ = cf.f.Close()
 }
 
 // scanRangeRecords walks one segment from a sample, chain-verifying (and AEAD
@@ -1077,13 +1124,12 @@ func (ix *index) openSegRead(seg int) (f File, ownClose bool, err error) {
 // satisfied or visitRec returns keepGoing == false.
 func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, more []provSample, lo, spanHi uint64, visitRec func(r appendRec, next uint64) (uint64, bool, error)) (bool, error) {
 	ix.coldScans.Add(1)
-	f, ownClose, err := ix.openSegRead(seg)
+	cf, err := ix.acquireSegRead(seg)
 	if err != nil {
 		return false, err
 	}
-	if ownClose {
-		defer func() { _ = f.Close() }()
-	}
+	f := cf.f
+	defer ix.releaseSegRead(cf)
 
 	sc := ix.coldBufs.Get().(*coldScratch)
 	defer ix.coldBufs.Put(sc)
@@ -1355,6 +1401,16 @@ retry:
 			}
 		}
 	}()
+	// Registered after the plans pin-release defer so LIFO unwinding releases
+	// any open cachedReadFile lease (even if fn panics) before releasing its
+	// underlying segment existence pin.
+	var activeCF *cachedReadFile
+	defer func() {
+		if activeCF != nil {
+			ix.releaseSegRead(activeCF)
+			activeCF = nil
+		}
+	}()
 
 	sc := ix.coldBufs.Get().(*coldScratch)
 	defer ix.coldBufs.Put(sc)
@@ -1385,10 +1441,12 @@ retry:
 		plan := &plans[pi]
 		seg := plan.seg
 		remRanges := plan.rangeCount
-		f, ownClose, err := ix.openSegRead(seg)
+		cf, err := ix.acquireSegRead(seg)
 		if err != nil {
 			return err
 		}
+		activeCF = cf
+		f := cf.f
 
 		buf = buf[:0]
 		bufBase := plan.minSample.off
@@ -1436,9 +1494,6 @@ retry:
 
 		for remRanges > 0 {
 			if err := ctx.Err(); err != nil {
-				if ownClose {
-					_ = f.Close()
-				}
 				return err
 			}
 			if off >= 256<<10 {
@@ -1448,46 +1503,28 @@ retry:
 				off = 0
 			}
 			if err := fill(off + recHdrLen); err != nil {
-				if ownClose {
-					_ = f.Close()
-				}
 				return err
 			}
 			rawPlen := uint64(binary.LittleEndian.Uint32(buf[off:]))
 			if rawPlen == 0 {
-				if ownClose {
-					_ = f.Close()
-				}
 				return refutedf("wal: scan live hit end-of-log in segment %d with %d unfinished range(s)", seg, remRanges)
 			}
 			if rawPlen > uint64(math.MaxInt-recHdrLen-off) {
-				if ownClose {
-					_ = f.Close()
-				}
 				return refutedf("wal: scan live past end of segment %d", seg)
 			}
 			plen := int(rawPlen)
 			d := binary.LittleEndian.Uint64(buf[off+4:])
 			if err := fill(off + recHdrLen + plen); err != nil {
-				if ownClose {
-					_ = f.Close()
-				}
 				return err
 			}
 			recFileOff := bufBase + int64(off)
 			payload := buf[off+recHdrLen : off+recHdrLen+plen]
 			if xxh3.HashSeed(payload, seed) != d {
-				if ownClose {
-					_ = f.Close()
-				}
 				return refutedf("wal: scan live chain break in segment %d at offset %d", seg, recFileOff)
 			}
 			if ix.cipher != nil {
 				plain, aerr := ix.cipher.openRecordWithScratch(&sc.xsc, payload[:0], payload, uint64(seg), recSeq)
 				if aerr != nil {
-					if ownClose {
-						_ = f.Close()
-					}
 					return refutedf("wal: scan live authentication failed in segment %d at offset %d: %v", seg, recFileOff, aerr)
 				}
 				payload = plain
@@ -1574,22 +1611,15 @@ retry:
 				nil, nil, nil, nil,
 			)
 			if perr != nil {
-				if ownClose {
-					_ = f.Close()
-				}
 				return wrapRefutation(perr)
 			}
 			if cbErr != nil {
-				if ownClose {
-					_ = f.Close()
-				}
 				return cbErr
 			}
 		}
 
-		if ownClose {
-			_ = f.Close()
-		}
+		activeCF = nil
+		ix.releaseSegRead(cf)
 		if ix.seg != nil && plan.pinned {
 			ix.seg.readPins.release(seg)
 			plan.pinned = false

@@ -2009,3 +2009,202 @@ func TestSequenceExhaustionBoundaryAndRecovery(t *testing.T) {
 	}
 	_ = stWB.Close()
 }
+
+// Replay of 1 dense sealed segment (direct streaming fold, 0 segOp buffer) and
+// 3+ dense sealed segments (parallel scanSealed with 72-byte noscan segOps,
+// 64-record adaptive pre-sizing, side slices for cells/metas, and segScanPool
+// reuse) recovers identical state across entries, cells, floors, installs,
+// seals, and tombstones with bounded cumulative allocations.
+func TestReplayDenseSealedSegmentsBoundedAllocs(t *testing.T) {
+	const (
+		segSize  = 2 << 20
+		payBytes = 64
+	)
+	// Subcase 1: single dense 2 MiB sealed segment + active tail (CacheBytes: -1).
+	t.Run("single-dense-sealed-segment", func(t *testing.T) {
+		dir := testStoreDir(t)
+		opts := testOptions(Options{SegmentSize: segSize, CacheBytes: -1})
+		st, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		pl := bytes.Repeat([]byte{0x42}, payBytes)
+		var lastIdx uint64
+		for st.Metrics().Segments < 2 {
+			lastIdx++
+			var cp *Cell
+			if lastIdx%500 == 0 {
+				cp = cellOf(1, 1, lastIdx)
+			}
+			if err := st.Append(1, []Entry{ent(lastIdx, 1, pl)}, cp, Durable); err != nil {
+				_ = st.Close()
+				t.Fatalf("append %d: %v", lastIdx, err)
+			}
+			if lastIdx == 1000 {
+				// Place floor, install, seal, and tombstone records inside the
+				// single sealed segment (segment 1) before rotation to segment 2.
+				if err := st.SetFloor(1, 100, []byte("floor-100")); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+				if err := st.Install(2, 50, 3, []byte("inst-50")); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+				if err := st.Seal(3); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+				if err := st.Append(4, []Entry{ent(1, 1, pl)}, nil, Durable); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+				if err := st.Remove(4); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		st2, err := Open(context.Background(), dir, opts)
+		runtime.ReadMemStats(&m1)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+
+		// Direct streaming fold for nSealed == 1 reuses one ~2 MiB read buffer
+		// across the sealed and final segments with zero sc.ops allocations.
+		if allocDelta := m1.TotalAlloc - m0.TotalAlloc; allocDelta > 8<<20 {
+			t.Fatalf("single 2 MiB dense sealed replay allocated %d bytes, want <= 8 MiB", allocDelta)
+		}
+		if f, err := st2.First(1); err != nil || f != 101 {
+			t.Fatalf("First(1)=(%d,%v), want 101", f, err)
+		}
+		if l, err := st2.Last(1); err != nil || l != lastIdx {
+			t.Fatalf("Last(1)=(%d,%v), want %d", l, err, lastIdx)
+		}
+		wantCellIdx := (lastIdx / 500) * 500
+		if c, ok, err := st2.CellOf(1); err != nil || !ok || c.Words[2] != wantCellIdx {
+			t.Fatalf("CellOf(1)=(%+v,%v,%v), want word2=%d", c, ok, err, wantCellIdx)
+		}
+		if fm, ok, err := st2.FloorMeta(2); err != nil || !ok || string(fm) != "inst-50" {
+			t.Fatalf("FloorMeta(2)=(%q,%v,%v)", fm, ok, err)
+		}
+		if ep2, err := st2.Epoch(2, 50); err != nil || ep2 != 3 {
+			t.Fatalf("Epoch(2, 50)=(%d,%v), want 3", ep2, err)
+		}
+		if sealed, err := st2.Sealed(3); err != nil || !sealed {
+			t.Fatalf("Sealed(3)=(%v,%v), want true", sealed, err)
+		}
+		if l4, err := st2.Last(4); err != nil || l4 != 0 {
+			t.Fatalf("removed stream 4 Last=(%d,%v), want 0", l4, err)
+		}
+	})
+
+	// Subcase 2: 3 dense sealed segments + active tail (nSealed == 3, parallel
+	// scanSealed with side-slice cells/metas and cache fill enabled).
+	t.Run("multi-dense-sealed-segments-parallel", func(t *testing.T) {
+		dir := testStoreDir(t)
+		opts := testOptions(Options{SegmentSize: segSize, CacheBytes: 512 << 10})
+		st, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		pl := bytes.Repeat([]byte{0x7b}, payBytes)
+		var last1 uint64
+		for st.Metrics().Segments < 4 {
+			last1++
+			var cp *Cell
+			if last1%250 == 0 {
+				cp = cellOf(2, 1, last1)
+			}
+			if err := st.Append(1, []Entry{ent(last1, 2, pl)}, cp, Durable); err != nil {
+				_ = st.Close()
+				t.Fatalf("append %d: %v", last1, err)
+			}
+			if last1 == 2000 {
+				if err := st.SetFloor(1, 500, []byte("f-seg1")); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+				if err := st.Install(10, 99, 7, []byte("inst-seg1")); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+				if err := st.Seal(11); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+				if err := st.Append(12, []Entry{ent(1, 1, []byte("gone"))}, nil, Durable); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+			}
+			if last1 == 20000 {
+				if err := st.Remove(12); err != nil {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		sum, err := Inspect(context.Background(), dir, Options{})
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if sum.Streams[1].Floor != 500 || sum.Streams[1].Last != last1 || !sum.Streams[1].HasCell {
+			t.Fatalf("Inspect stream 1 = %+v", sum.Streams[1])
+		}
+		if sum.Streams[10].Floor != 99 || !sum.Streams[11].Sealed {
+			t.Fatalf("Inspect streams 10/11 = %+v / %+v", sum.Streams[10], sum.Streams[11])
+		}
+		if _, exists := sum.Streams[12]; exists {
+			t.Fatalf("Inspect resurrected removed stream 12: %+v", sum.Streams[12])
+		}
+
+		st2, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+		auditCacheRetainedBytes(t, st2.ix.cache)
+		if f, err := st2.First(1); err != nil || f != 501 {
+			t.Fatalf("First(1)=(%d,%v), want 501", f, err)
+		}
+		if l, err := st2.Last(1); err != nil || l != last1 {
+			t.Fatalf("Last(1)=(%d,%v), want %d", l, err, last1)
+		}
+		wantC := (last1 / 250) * 250
+		if c, ok, err := st2.CellOf(1); err != nil || !ok || c.Words[2] != wantC {
+			t.Fatalf("CellOf(1)=(%+v,%v,%v), want %d", c, ok, err, wantC)
+		}
+		if fm, ok, err := st2.FloorMeta(1); err != nil || !ok || string(fm) != "f-seg1" {
+			t.Fatalf("FloorMeta(1)=(%q,%v,%v)", fm, ok, err)
+		}
+		if fm, ok, err := st2.FloorMeta(10); err != nil || !ok || string(fm) != "inst-seg1" {
+			t.Fatalf("FloorMeta(10)=(%q,%v,%v)", fm, ok, err)
+		}
+		if ep10, err := st2.Epoch(10, 99); err != nil || ep10 != 7 {
+			t.Fatalf("Epoch(10, 99)=(%d,%v), want 7", ep10, err)
+		}
+		if sealed, err := st2.Sealed(11); err != nil || !sealed {
+			t.Fatalf("Sealed(11)=(%v,%v), want true", sealed, err)
+		}
+		if l12, err := st2.Last(12); err != nil || l12 != 0 {
+			t.Fatalf("Last(12)=(%d,%v), want 0", l12, err)
+		}
+		es, err := st2.Entries(1, last1-8, last1+1, math.MaxInt64)
+		if err != nil || len(es) != 9 {
+			t.Fatalf("tail Entries=(%d,%v)", len(es), err)
+		}
+	})
+}

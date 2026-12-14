@@ -9,68 +9,641 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"pgregory.net/rapid"
 )
 
-// modelEntryCache is the reference the ring cache must equal observably:
-// a globally keyed FIFO (insertion-ordered list + per-index map) — the
-// representation the ring replaced. Under the store's caller shapes
-// (contiguous appends, rewinds pre-dropped before re-put, floor raises
-// dropping prefixes) the two must agree on every probe, the resident
-// window, and the byte accounting — the ring's eviction-by-minimum-
-// insertion-stamp IS global FIFO, not an approximation of it.
+type fatalLogger interface {
+	Helper()
+	Fatalf(string, ...any)
+}
+
+// auditCacheRetainedBytes walks every reachable structure, ring slot, and
+// payload backing slice inside c independently of c.used and verifies:
+//   - c.used == c.usedBytes() and 0 <= c.used <= max(c.budget, 0)
+//   - active min-heap and intrusive idle FIFO list partition c.streams
+//   - unused ring slots hold zero residual Payload or cacheSlab pointers
+//   - every non-empty Payload subslice lies strictly inside its tracked
+//     cacheSlab.buf capacity (no hidden backing arrays behind capped subslices)
+//   - distinct cacheSlabs have non-overlapping backing memory and exact refcounts
+//   - sum of unique full backing capacities equals c.used to the exact byte.
+func auditCacheRetainedBytes(tb fatalLogger, c *entryCache) int64 {
+	tb.Helper()
+	if gotAtomic := c.usedBytes(); gotAtomic != c.used {
+		tb.Fatalf("usedAtomic %d != used %d", gotAtomic, c.used)
+	}
+	if c.used < 0 {
+		tb.Fatalf("negative cache used: %d", c.used)
+	}
+	effBudget := max(c.budget, 0)
+	if c.used > effBudget {
+		tb.Fatalf("cache used %d exceeds budget %d", c.used, effBudget)
+	}
+	if len(c.streams) > c.mapPeak {
+		tb.Fatalf("len(streams)=%d exceeds mapPeak=%d", len(c.streams), c.mapPeak)
+	}
+	if len(c.streams) == 0 {
+		if c.mapPeak != 0 || cap(c.active) != 0 || c.idleHead != nil || c.idleTail != nil || c.used != 0 {
+			tb.Fatalf("empty cache retains table slack: mapPeak=%d cap(active)=%d idle=(%v,%v) used=%d",
+				c.mapPeak, cap(c.active), c.idleHead != nil, c.idleTail != nil, c.used)
+		}
+	}
+
+	// Verify active min-heap invariants.
+	seenActive := make(map[*streamCache]bool, len(c.active))
+	for i, sc := range c.active {
+		if sc == nil {
+			tb.Fatalf("active[%d] is nil", i)
+		}
+		if sc.heapIdx != i {
+			tb.Fatalf("stream %d heapIdx=%d at active[%d]", sc.stream, sc.heapIdx, i)
+		}
+		if sc.n <= 0 || sc.onIdle {
+			tb.Fatalf("stream %d in active heap with n=%d onIdle=%v", sc.stream, sc.n, sc.onIdle)
+		}
+		if c.streams[sc.stream] != sc {
+			tb.Fatalf("active stream %d missing from c.streams", sc.stream)
+		}
+		if i > 0 {
+			parent := (i - 1) / 2
+			if sc.at(0).stamp < c.active[parent].at(0).stamp {
+				tb.Fatalf("min-heap order violated at %d (stamp %d < parent %d)",
+					i, sc.at(0).stamp, c.active[parent].at(0).stamp)
+			}
+		}
+		seenActive[sc] = true
+	}
+
+	// Verify intrusive idle FIFO doubly-linked list forward and backward.
+	seenIdle := make(map[*streamCache]bool)
+	var prev *streamCache
+	for cur := c.idleHead; cur != nil; cur = cur.idleNext {
+		if cur.idlePrev != prev {
+			tb.Fatalf("idle list prev mismatch on stream %d", cur.stream)
+		}
+		if !cur.onIdle || cur.n != 0 || cur.heapIdx != -1 {
+			tb.Fatalf("invalid idle stream %d: onIdle=%v n=%d heapIdx=%d",
+				cur.stream, cur.onIdle, cur.n, cur.heapIdx)
+		}
+		if c.streams[cur.stream] != cur {
+			tb.Fatalf("idle stream %d missing from c.streams", cur.stream)
+		}
+		if seenIdle[cur] {
+			tb.Fatalf("cycle in idle list at stream %d", cur.stream)
+		}
+		seenIdle[cur] = true
+		prev = cur
+	}
+	if prev != c.idleTail {
+		tb.Fatalf("idleTail=%v != last walked node=%v", c.idleTail, prev)
+	}
+
+	wantRefs := make(map[*cacheSlab]int)
+	var total int64
+	total += int64(cap(c.active)) * ptrBytes
+	total += int64(c.mapPeak) * streamMapSlotBytes
+
+	for id, sc := range c.streams {
+		if sc == nil || sc.stream != id {
+			tb.Fatalf("corrupt streams entry %d -> %+v", id, sc)
+		}
+		total += streamCacheBytes
+		if sc.n == 0 {
+			if !seenIdle[sc] || seenActive[sc] {
+				tb.Fatalf("empty stream %d not partitioned into idle list", id)
+			}
+		} else {
+			if !seenActive[sc] || seenIdle[sc] {
+				tb.Fatalf("non-empty stream %d (n=%d) not partitioned into active heap", id, sc.n)
+			}
+		}
+		if len(sc.slots) != cap(sc.slots) {
+			tb.Fatalf("stream %d len(slots)=%d != cap(slots)=%d", id, len(sc.slots), cap(sc.slots))
+		}
+		if cap(sc.slots) > 0 && (cap(sc.slots)&(cap(sc.slots)-1)) != 0 {
+			tb.Fatalf("stream %d cap(slots)=%d is not a power of two", id, cap(sc.slots))
+		}
+		if sc.n > len(sc.slots) {
+			tb.Fatalf("stream %d n=%d > len(slots)=%d", id, sc.n, len(sc.slots))
+		}
+		total += int64(cap(sc.slots)) * cacheSlotBytes
+
+		livePhys := make([]bool, len(sc.slots))
+		for i := 0; i < sc.n; i++ {
+			phys := (sc.head + i) & (len(sc.slots) - 1)
+			livePhys[phys] = true
+			slot := sc.slots[phys]
+			wantIdx := sc.base + uint64(i)
+			if slot.e.Index != wantIdx {
+				tb.Fatalf("stream %d pos %d: index=%d, want %d", id, i, slot.e.Index, wantIdx)
+			}
+			if len(slot.e.Payload) == 0 {
+				if slot.e.Payload != nil || slot.slab != nil {
+					tb.Fatalf("stream %d idx %d: empty payload retained non-nil slice/slab", id, wantIdx)
+				}
+				continue
+			}
+			if slot.slab == nil || cap(slot.slab.buf) == 0 {
+				tb.Fatalf("stream %d idx %d: non-empty payload has nil/zero cacheSlab", id, wantIdx)
+			}
+			fullSlab := slot.slab.buf[:cap(slot.slab.buf)]
+			slabStart := uintptr(unsafe.Pointer(unsafe.SliceData(fullSlab)))
+			slabEnd := slabStart + uintptr(cap(slot.slab.buf))
+			payStart := uintptr(unsafe.Pointer(unsafe.SliceData(slot.e.Payload)))
+			payEnd := payStart + uintptr(cap(slot.e.Payload))
+			if payStart < slabStart || payEnd > slabEnd {
+				tb.Fatalf("stream %d idx %d: payload [%#x,%#x) escapes tracked slab [%#x,%#x)",
+					id, wantIdx, payStart, payEnd, slabStart, slabEnd)
+			}
+			wantRefs[slot.slab]++
+		}
+		for phys, isLive := range livePhys {
+			if isLive {
+				continue
+			}
+			s := sc.slots[phys]
+			if s.e.Payload != nil || s.slab != nil || s.e.Index != 0 || s.e.Epoch != 0 || s.stamp != 0 {
+				tb.Fatalf("stream %d dead ring slot %d retained residual state: %+v", id, phys, s)
+			}
+		}
+		if sc.curSlab != nil {
+			if cap(sc.curSlab.buf) == 0 {
+				tb.Fatalf("stream %d curSlab has zero capacity", id)
+			}
+			wantRefs[sc.curSlab]++
+		}
+	}
+
+	type addrSpan struct {
+		start uintptr
+		end   uintptr
+		slab  *cacheSlab
+	}
+	spans := make([]addrSpan, 0, len(wantRefs))
+	for slab, refs := range wantRefs {
+		if slab.refs != refs {
+			tb.Fatalf("cacheSlab %p refs=%d, want %d", slab, slab.refs, refs)
+		}
+		total += cacheSlabBytes + int64(cap(slab.buf))
+		full := slab.buf[:cap(slab.buf)]
+		st := uintptr(unsafe.Pointer(unsafe.SliceData(full)))
+		spans = append(spans, addrSpan{start: st, end: st + uintptr(cap(slab.buf)), slab: slab})
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			tb.Fatalf("distinct cacheSlabs %p and %p alias overlapping backing arrays [%#x,%#x) vs [%#x,%#x)",
+				spans[i-1].slab, spans[i].slab, spans[i-1].start, spans[i-1].end, spans[i].start, spans[i].end)
+		}
+	}
+
+	if total != c.used {
+		tb.Fatalf("audited retained backing bytes %d != c.used %d", total, c.used)
+	}
+	return total
+}
+
+// modelEntryCache is a keyed global-FIFO reference oracle (insertion-ordered
+// doubly-linked list + per-(stream, index) map, with zero wrap-around ring
+// arithmetic and zero binary min-heap) against which entryCache is checked for
+// observational equivalence under retained-capacity accounting.
 type modelEntryCache struct {
-	budget int64
-	used   int64
-	ll     *list.List
-	byKey  map[cacheKey]*list.Element
+	budget    int64
+	used      int64
+	ll        *list.List
+	byKey     map[cacheKey]*list.Element
+	streams   map[uint64]*modelCacheStream
+	mapPeak   int
+	activeCap int
+	idleOrder []uint64
 }
 
 type cacheKey struct{ stream, idx uint64 }
 
+type modelSlab struct {
+	capBytes int
+	usedLen  int
+	refs     int
+}
+
+type modelCacheStream struct {
+	count   int
+	ringCap int
+	curSlab *modelSlab
+}
+
 type modelEnt struct {
 	key  cacheKey
 	e    Entry
-	cost int64
+	slab *modelSlab
 }
 
 func newModelEntryCache(budget int64) *modelEntryCache {
-	return &modelEntryCache{budget: budget, ll: list.New(), byKey: map[cacheKey]*list.Element{}}
+	if budget < 0 {
+		budget = 0
+	}
+	return &modelEntryCache{
+		budget:  budget,
+		ll:      list.New(),
+		byKey:   map[cacheKey]*list.Element{},
+		streams: map[uint64]*modelCacheStream{},
+	}
+}
+
+func (c *modelEntryCache) activeCount() int {
+	n := 0
+	for _, ms := range c.streams {
+		if ms.count > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *modelEntryCache) idleRingCap() int {
+	if c.budget < warmCacheThreshold {
+		return 0
+	}
+	return defaultIdleRingCap
+}
+
+func (c *modelEntryCache) retainSlab(s *modelSlab) {
+	if s == nil {
+		return
+	}
+	if s.refs == 0 {
+		c.used += cacheSlabBytes + int64(s.capBytes)
+	}
+	s.refs++
+}
+
+func (c *modelEntryCache) releaseSlab(s *modelSlab) {
+	if s == nil {
+		return
+	}
+	s.refs--
+	if s.refs == 0 {
+		c.used -= cacheSlabBytes + int64(s.capBytes)
+	}
+}
+
+func (c *modelEntryCache) setCurSlab(ms *modelCacheStream, next *modelSlab) {
+	if ms.curSlab == next {
+		return
+	}
+	if next != nil {
+		c.retainSlab(next)
+	}
+	if ms.curSlab != nil {
+		c.releaseSlab(ms.curSlab)
+	}
+	ms.curSlab = next
+}
+
+func (c *modelEntryCache) setRingCap(ms *modelCacheStream, next int) {
+	if ms.ringCap == next {
+		return
+	}
+	c.used += int64(next-ms.ringCap) * cacheSlotBytes
+	ms.ringCap = next
+}
+
+func (c *modelEntryCache) touchActiveGrow(prevActive int) {
+	cur := c.activeCount()
+	if cur > prevActive && cur > c.activeCap {
+		next := max(c.activeCap*2, 1)
+		for next < cur {
+			next *= 2
+		}
+		// Match Go's slice append growth for []*streamCache (8-byte pointers):
+		// powers of two through 256 elements, which covers all test streams.
+		c.used += int64(next-c.activeCap) * ptrBytes
+		c.activeCap = next
+	}
+}
+
+func (c *modelEntryCache) compactActive() {
+	cur := c.activeCount()
+	if c.activeCap != cur {
+		c.used -= int64(c.activeCap-cur) * ptrBytes
+		c.activeCap = cur
+	}
+}
+
+func (c *modelEntryCache) compactMap() {
+	if c.mapPeak != len(c.streams) {
+		c.used -= int64(c.mapPeak-len(c.streams)) * streamMapSlotBytes
+		c.mapPeak = len(c.streams)
+	}
+}
+
+func (c *modelEntryCache) maybeCompactTables() {
+	if len(c.streams) == 0 {
+		c.compactActive()
+		c.compactMap()
+		return
+	}
+	if c.activeCap > 16 && c.activeCount()*4 <= c.activeCap {
+		c.compactActive()
+	}
+	if c.mapPeak > 16 && len(c.streams)*4 <= c.mapPeak {
+		c.compactMap()
+	}
+}
+
+func (c *modelEntryCache) linkIdle(stream uint64) {
+	for i, id := range c.idleOrder {
+		if id == stream {
+			c.idleOrder = append(c.idleOrder[:i], c.idleOrder[i+1:]...)
+			break
+		}
+	}
+	c.idleOrder = append(c.idleOrder, stream)
+}
+
+func (c *modelEntryCache) unlinkIdle(stream uint64) {
+	for i, id := range c.idleOrder {
+		if id == stream {
+			c.idleOrder = append(c.idleOrder[:i], c.idleOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (c *modelEntryCache) removeElem(el *list.Element) {
+	me := el.Value.(*modelEnt)
+	c.ll.Remove(el)
+	delete(c.byKey, me.key)
+	c.releaseSlab(me.slab)
+	if ms := c.streams[me.key.stream]; ms != nil {
+		ms.count--
+	}
+}
+
+func (c *modelEntryCache) drainStreamEntries(stream uint64) {
+	for el := c.ll.Front(); el != nil; {
+		next := el.Next()
+		if el.Value.(*modelEnt).key.stream == stream {
+			c.removeElem(el)
+		}
+		el = next
+	}
+}
+
+func (c *modelEntryCache) deleteStream(stream uint64) {
+	c.drainStreamEntries(stream)
+	c.unlinkIdle(stream)
+	ms := c.streams[stream]
+	if ms == nil {
+		return
+	}
+	c.setCurSlab(ms, nil)
+	c.setRingCap(ms, 0)
+	delete(c.streams, stream)
+	c.used -= streamCacheBytes
+}
+
+func (c *modelEntryCache) reconcileStream(stream uint64, prevActive int) {
+	ms := c.streams[stream]
+	if ms == nil {
+		return
+	}
+	if ms.count == 0 {
+		if ms.curSlab != nil && (c.budget < warmCacheThreshold || ms.curSlab.usedLen == ms.curSlab.capBytes) {
+			c.setCurSlab(ms, nil)
+		}
+		idleCap := c.idleRingCap()
+		if ms.ringCap > idleCap {
+			c.setRingCap(ms, idleCap)
+		}
+		c.linkIdle(stream)
+		return
+	}
+	c.unlinkIdle(stream)
+	c.touchActiveGrow(prevActive)
+	minCap := max(c.idleRingCap(), 1)
+	if ms.ringCap > minCap && ms.count*4 <= ms.ringCap {
+		c.setRingCap(ms, max(nextPow2(ms.count*2), minCap))
+	}
+}
+
+func (c *modelEntryCache) enforceBudget() {
+	if c.used <= c.budget {
+		c.maybeCompactTables()
+		return
+	}
+	for _, id := range c.idleOrder {
+		if c.used <= c.budget {
+			break
+		}
+		if ms := c.streams[id]; ms != nil && ms.curSlab != nil {
+			c.setCurSlab(ms, nil)
+		}
+	}
+	if c.used > c.budget {
+		c.compactActive()
+		c.compactMap()
+	}
+	evictedIdle := false
+	for c.used > c.budget && len(c.idleOrder) > 0 {
+		c.deleteStream(c.idleOrder[0])
+		evictedIdle = true
+	}
+	if evictedIdle && c.used > c.budget {
+		c.compactMap()
+	}
+	for c.used > c.budget && c.ll.Front() != nil {
+		frontEl := c.ll.Front()
+		victimID := frontEl.Value.(*modelEnt).key.stream
+		ms := c.streams[victimID]
+		if ms.curSlab != nil {
+			c.setCurSlab(ms, nil)
+			if c.used <= c.budget {
+				break
+			}
+		}
+		if c.budget < 64<<10 {
+			if tight := nextPow2(ms.count); tight < ms.ringCap {
+				c.setRingCap(ms, tight)
+				if c.used <= c.budget {
+					break
+				}
+			}
+		}
+		c.removeElem(frontEl)
+		if ms.count == 0 {
+			c.deleteStream(victimID)
+			if c.used > c.budget {
+				c.compactActive()
+				c.compactMap()
+			}
+			continue
+		}
+		if c.budget < 64<<10 || ms.count*4 <= ms.ringCap {
+			minCap := 1
+			if c.budget >= 64<<10 {
+				minCap = defaultIdleRingCap
+			}
+			if target := max(nextPow2(ms.count), minCap); target < ms.ringCap {
+				c.setRingCap(ms, target)
+			}
+		}
+	}
+	if c.used > c.budget || len(c.streams) == 0 {
+		c.compactActive()
+		c.compactMap()
+	} else {
+		c.maybeCompactTables()
+	}
+}
+
+func (c *modelEntryCache) streamBounds(stream uint64) (lo, hi uint64, count int) {
+	for el := c.ll.Front(); el != nil; el = el.Next() {
+		me := el.Value.(*modelEnt)
+		if me.key.stream != stream {
+			continue
+		}
+		if count == 0 || me.key.idx < lo {
+			lo = me.key.idx
+		}
+		if count == 0 || me.key.idx > hi {
+			hi = me.key.idx
+		}
+		count++
+	}
+	return lo, hi, count
 }
 
 func (c *modelEntryCache) put(stream uint64, ents []Entry) {
 	if len(ents) == 0 || c.budget <= 0 {
 		return
 	}
-	if batchCacheCost(ents) > cacheAdmitLimit(c.budget) {
-		for el := c.ll.Front(); el != nil; {
-			next := el.Next()
-			if el.Value.(*modelEnt).key.stream == stream {
-				c.remove(el)
-			}
-			el = next
+	prevActive := c.activeCount()
+	if batchCacheCost(ents, c.budget) > cacheAdmitLimit(c.budget) {
+		if c.streams[stream] != nil {
+			c.drainStreamEntries(stream)
+			c.reconcileStream(stream, prevActive)
+			c.enforceBudget()
 		}
 		return
 	}
-	for _, e := range ents {
-		k := cacheKey{stream, e.Index}
-		if el, ok := c.byKey[k]; ok {
-			c.remove(el)
+	ms := c.streams[stream]
+	if ms == nil {
+		ms = &modelCacheStream{}
+		c.streams[stream] = ms
+		c.used += streamCacheBytes
+		if len(c.streams) > c.mapPeak {
+			c.used += int64(len(c.streams)-c.mapPeak) * streamMapSlotBytes
+			c.mapPeak = len(c.streams)
 		}
-		cost := entStoredSize(e) + cacheEntOverhead
-		c.byKey[k] = c.ll.PushBack(&modelEnt{key: k, e: e, cost: cost})
-		c.used += cost
 	}
-	for c.used > c.budget {
-		front := c.ll.Front()
-		if front == nil {
-			return
+	if lo, _, cnt := c.streamBounds(stream); cnt > 0 && (ents[0].Index < lo || ents[0].Index-lo != uint64(cnt)) {
+		c.drainStreamEntries(stream)
+		if ms.curSlab != nil && ms.curSlab.usedLen == ms.curSlab.capBytes {
+			c.setCurSlab(ms, nil)
 		}
-		c.remove(front)
+		minCap := max(nextPow2(len(ents)), c.idleRingCap())
+		if ms.ringCap > minCap {
+			c.setRingCap(ms, minCap)
+		}
 	}
+
+	chunkLim := streamSlabChunkCap(c.budget)
+	slabBytes := 0
+	for i := range ents {
+		slabBytes += len(ents[i].Payload)
+	}
+	slabs := make([]*modelSlab, len(ents))
+	if slabBytes > 0 {
+		if chunkLim > 0 && slabBytes <= inlineCacheSlabLimit {
+			if ms.curSlab == nil || ms.curSlab.capBytes-ms.curSlab.usedLen < slabBytes {
+				prevCap := 0
+				if ms.curSlab != nil {
+					prevCap = ms.curSlab.capBytes
+				}
+				nextCap := min(max(prevCap*2, 512), chunkLim)
+				nextCap = max(nextCap, max(nextPow2(slabBytes), slabBytes))
+				nextCap = min(nextCap, chunkLim)
+				nextCap = max(nextCap, slabBytes)
+				c.setCurSlab(ms, &modelSlab{capBytes: nextCap})
+			}
+			ms.curSlab.usedLen += slabBytes
+			for i := range ents {
+				if len(ents[i].Payload) > 0 {
+					slabs[i] = ms.curSlab
+				}
+			}
+		} else if chunkLim <= 0 {
+			for i := range ents {
+				if n := len(ents[i].Payload); n > 0 {
+					slabs[i] = &modelSlab{capBytes: n, usedLen: n}
+				}
+			}
+		} else {
+			for i := 0; i < len(ents); {
+				n0 := len(ents[i].Payload)
+				if n0 == 0 {
+					i++
+					continue
+				}
+				if n0 > chunkLim {
+					slabs[i] = &modelSlab{capBytes: n0, usedLen: n0}
+					i++
+					continue
+				}
+				run := n0
+				j := i + 1
+				for j < len(ents) {
+					nj := len(ents[j].Payload)
+					if nj > 0 && run+nj > chunkLim {
+						break
+					}
+					run += nj
+					j++
+				}
+				sl := &modelSlab{capBytes: run, usedLen: run}
+				for k := i; k < j; k++ {
+					if len(ents[k].Payload) > 0 {
+						slabs[k] = sl
+					}
+				}
+				i = j
+			}
+		}
+	}
+
+	for i, e := range ents {
+		eCopy := Entry{Index: e.Index, Epoch: e.Epoch, Tag: e.Tag}
+		if len(e.Payload) > 0 {
+			eCopy.Payload = bytes.Clone(e.Payload)
+		}
+		if lo, _, cnt := c.streamBounds(stream); cnt > 0 && (eCopy.Index < lo || eCopy.Index-lo != uint64(cnt)) {
+			c.drainStreamEntries(stream)
+		}
+		if ms.count == ms.ringCap {
+			minCap := max(c.idleRingCap(), 1)
+			c.setRingCap(ms, max(2*ms.ringCap, minCap))
+		}
+		c.retainSlab(slabs[i])
+		k := cacheKey{stream, eCopy.Index}
+		c.byKey[k] = c.ll.PushBack(&modelEnt{key: k, e: eCopy, slab: slabs[i]})
+		ms.count++
+	}
+	if ms.curSlab != nil && ms.curSlab.usedLen == ms.curSlab.capBytes {
+		c.setCurSlab(ms, nil)
+	}
+	prevAfter := prevActive
+	// Note: if stream was already active before put, prevActive already counted it;
+	// if it transitioned 0 -> >0, touchActiveGrow inside reconcileStream grows activeCap.
+	c.reconcileStream(stream, prevAfter)
+	c.enforceBudget()
 }
 
 func (c *modelEntryCache) get(stream, idx uint64) (Entry, bool) {
@@ -82,26 +655,45 @@ func (c *modelEntryCache) get(stream, idx uint64) (Entry, bool) {
 }
 
 func (c *modelEntryCache) dropRange(stream, lo, hi uint64) {
-	for i := lo; i <= hi; i++ {
+	if c.budget <= 0 {
+		return
+	}
+	ms := c.streams[stream]
+	if ms == nil || ms.count == 0 {
+		return
+	}
+	wlo, whi, _ := c.streamBounds(stream)
+	if hi < wlo || lo > whi {
+		return
+	}
+	prevActive := c.activeCount()
+	dropHi := hi
+	if lo > wlo {
+		dropHi = whi
+	}
+	for i := max(lo, wlo); i <= min(dropHi, whi); i++ {
 		if el, ok := c.byKey[cacheKey{stream, i}]; ok {
-			c.remove(el)
+			c.removeElem(el)
 		}
 	}
+	c.reconcileStream(stream, prevActive)
+	c.enforceBudget()
 }
 
-func (c *modelEntryCache) remove(el *list.Element) {
-	me := el.Value.(*modelEnt)
-	c.ll.Remove(el)
-	delete(c.byKey, me.key)
-	c.used -= me.cost
+func (c *modelEntryCache) drop(stream uint64) {
+	if c.budget <= 0 || c.streams[stream] == nil {
+		return
+	}
+	c.deleteStream(stream)
+	c.maybeCompactTables()
+	c.enforceBudget()
 }
 
-// TestCacheGapPutRestartsWindow pins the replay-fill gap shape: the
-// replay fold tolerates an index gap a later floor record legitimizes
-// (a reclaimed middle segment), so put can see a forward jump with no
-// pre-drop. The window must restart at the jump — never represent a
-// hole — or ring arithmetic would serve the wrong entry for an
-// in-spec post-replay read.
+// TestCacheGapPutRestartsWindow pins the replay-fill gap shape: the replay fold
+// tolerates an index gap a later floor record legitimizes (a reclaimed middle
+// segment), so put can see a forward jump with no pre-drop. The window must
+// restart at the jump — never represent a hole — and release all dropped slot
+// references cleanly.
 func TestCacheGapPutRestartsWindow(t *testing.T) {
 	c := newEntryCache(1 << 20)
 	ents := func(lo, hi uint64) []Entry {
@@ -112,7 +704,8 @@ func TestCacheGapPutRestartsWindow(t *testing.T) {
 		return out
 	}
 	c.put(1, ents(1, 10))
-	c.put(1, ents(15, 20)) // the reclaimed-segment jump: no drop preceded
+	auditCacheRetainedBytes(t, c)
+	c.put(1, ents(15, 20)) // reclaimed-segment jump: no drop preceded
 	if wlo, whi, ok := c.window(1); !ok || wlo != 15 || whi != 20 {
 		t.Fatalf("window after gap put: [%d,%d] ok=%v, want [15,20]", wlo, whi, ok)
 	}
@@ -127,37 +720,39 @@ func TestCacheGapPutRestartsWindow(t *testing.T) {
 			t.Fatalf("post-gap index %d: ok=%v e=%+v", i, ok, e)
 		}
 	}
-	// The restart uncharged the dropped prefix: residency accounting
-	// must equal exactly the six resident entries.
-	var want int64
-	for _, e := range ents(15, 20) {
-		want += entStoredSize(e) + cacheEntOverhead
-	}
-	c.mu.Lock()
-	used := c.used
-	c.mu.Unlock()
-	if used != want {
-		t.Fatalf("used %d after window restart, want %d", used, want)
+	gotUsed := auditCacheRetainedBytes(t, c)
+	fresh := newEntryCache(1 << 20)
+	fresh.put(1, ents(15, 20))
+	wantUsed := auditCacheRetainedBytes(t, fresh)
+	if gotUsed != wantUsed {
+		t.Fatalf("used %d after window restart, want fresh window charge %d", gotUsed, wantUsed)
 	}
 }
 
-// TestCacheRingEqualsGlobalFIFO drives the ring cache and the keyed-FIFO
-// model through random caller-shaped operation sequences and demands
-// observational equality: every index probe, the resident window, the
-// serveRangeInto feed, and the charged bytes.
+// TestCacheRingEqualsGlobalFIFO drives the ring cache and the keyed-FIFO model
+// through random caller-shaped operation sequences across disabled, tiny,
+// small, and warm budgets and demands exact observational equality plus exact
+// physical backing-capacity audit invariants after every step.
 func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		budget := int64(rapid.IntRange(0, 8<<10).Draw(rt, "budget"))
+		budget := rapid.OneOf(
+			rapid.Int64Range(0, 512),
+			rapid.Int64Range(513, 8<<10),
+			rapid.Int64Range(16<<10, 48<<10),
+		).Draw(rt, "budget")
 		ring := newEntryCache(budget)
 		model := newModelEntryCache(budget)
-		streams := []uint64{1, 2, 7}
+		streams := []uint64{1, 2, 7, 11}
 		last := map[uint64]uint64{}
 		floor := map[uint64]uint64{}
 
 		mkEnts := func(lo uint64, cnt int) []Entry {
 			ents := make([]Entry, cnt)
 			for i := range ents {
-				pl := rapid.IntRange(0, 256).Draw(rt, "plen")
+				pl := rapid.OneOf(
+					rapid.IntRange(0, 256),
+					rapid.IntRange(257, 6<<10),
+				).Draw(rt, "plen")
 				ents[i] = Entry{
 					Index:   lo + uint64(i),
 					Epoch:   uint64(rapid.IntRange(1, 5).Draw(rt, "epoch")),
@@ -168,10 +763,10 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 		}
 
 		check := func(s uint64) {
+			auditCacheRetainedBytes(rt, ring)
 			if ring.used != model.used {
-				rt.Fatalf("stream %d: used %d, model %d", s, ring.used, model.used)
+				rt.Fatalf("stream %d (budget=%d): ring.used=%d != model.used=%d", s, budget, ring.used, model.used)
 			}
-			// Probe the whole plausible range plus the edges beyond it.
 			for i := uint64(0); i <= last[s]+2; i++ {
 				ge, gok := ring.get(s, i)
 				me, mok := model.get(s, i)
@@ -182,8 +777,6 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 					rt.Fatalf("stream %d idx %d: ring %+v model %+v", s, i, ge, me)
 				}
 			}
-			// The window must be exactly the model's resident set (which
-			// is contiguous under caller shapes).
 			wlo, whi, ok := ring.window(s)
 			var mlo, mhi uint64
 			var mok bool
@@ -198,14 +791,8 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 			if ok != mok || (ok && (wlo != mlo || whi != mhi)) {
 				rt.Fatalf("stream %d window: ring [%d,%d] ok=%v, model [%d,%d] ok=%v", s, wlo, whi, ok, mlo, mhi, mok)
 			}
-			// serveRangeInto must feed the model's contiguous hit run from lo
-			// under the maxBytes budget, report exact payload slabBytes, and
-			// signal stopped with the declined index as next (the flag is what
-			// spares the caller a redundant cold run).
 			if last[s] > 0 {
 				lo := rapid.Uint64Range(1, last[s]).Draw(rt, "srlo")
-				// hi ranges below, at, and past the window end so the
-				// clamp to the requested range is under the model too.
 				srHi := rapid.Uint64Range(lo+1, last[s]+2).Draw(rt, "srhi")
 				maxB := rapid.SampledFrom([]int64{0, 1, 32, 64, 128, 1 << 30}).Draw(rt, "srmax")
 				preCount := rapid.IntRange(0, 2).Draw(rt, "srpre")
@@ -267,7 +854,7 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 		n := rapid.IntRange(1, 60).Draw(rt, "ops")
 		for range n {
 			s := rapid.SampledFrom(streams).Draw(rt, "stream")
-			switch rapid.IntRange(0, 3).Draw(rt, "op") {
+			switch rapid.IntRange(0, 4).Draw(rt, "op") {
 			case 0: // contiguous append
 				lo := last[s] + 1
 				cnt := rapid.IntRange(1, 4).Draw(rt, "cnt")
@@ -275,9 +862,9 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 				ring.put(s, ents)
 				model.put(s, ents)
 				last[s] = lo + uint64(cnt) - 1
-			case 1: // rewind: pre-drop the superseded suffix, re-put
+			case 1: // rewind: pre-drop superseded suffix, re-put
 				if last[s] <= floor[s] {
-					continue // nothing above the floor to rewind
+					continue
 				}
 				lo := rapid.Uint64Range(floor[s]+1, last[s]).Draw(rt, "rwlo")
 				ring.dropRange(s, lo, last[s])
@@ -287,7 +874,7 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 				ring.put(s, ents)
 				model.put(s, ents)
 				last[s] = lo + uint64(cnt) - 1
-			case 2: // floor raise: prefix drop
+			case 2: // floor raise: prefix drop (empties window when nf == last)
 				if last[s] <= floor[s] {
 					continue
 				}
@@ -295,9 +882,13 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 				ring.dropRange(s, floor[s]+1, nf)
 				model.dropRange(s, floor[s]+1, nf)
 				floor[s] = nf
-			case 3: // remove: full live-window drop
+			case 3: // full live-window drop without stream removal
 				ring.dropRange(s, floor[s]+1, last[s])
 				model.dropRange(s, floor[s]+1, last[s])
+				last[s], floor[s] = 0, 0
+			case 4: // stream removal (drop)
+				ring.drop(s)
+				model.drop(s)
 				last[s], floor[s] = 0, 0
 			}
 			check(s)
@@ -308,39 +899,72 @@ func TestCacheRingEqualsGlobalFIFO(t *testing.T) {
 	})
 }
 
-// A floor raise that empties the window keeps the stream's container:
-// the stream is still hot, and deleting it made every floor cycle pay
-// a fresh streamCache and ring backing. Removal drops it — that path
-// means cold.
+// A floor raise that empties the window on a warm-budgeted cache keeps the
+// stream's reusable container and ring, charges that reusable backing capacity
+// honestly in used, refills at 0 allocs/op, evicts idle containers before live
+// peer entries under budget pressure, and releases everything to 0 on drop.
 func TestCacheFloorDropKeepsContainer(t *testing.T) {
 	c := newEntryCache(1 << 20)
 	ents := []Entry{{Index: 1, Epoch: 1, Payload: []byte{1}}, {Index: 2, Epoch: 1, Payload: []byte{2}}}
 	c.put(1, ents)
-	c.mu.Lock()
 	sc := c.streams[1]
-	c.mu.Unlock()
+	auditCacheRetainedBytes(t, c)
+
 	c.dropRange(1, 1, 2) // floor raise over the whole window
-	c.mu.Lock()
 	kept := c.streams[1]
-	used := c.used
-	c.mu.Unlock()
+	usedIdle := auditCacheRetainedBytes(t, c)
 	if kept != sc {
-		t.Fatal("floor drop discarded the hot stream's container")
+		t.Fatal("floor drop discarded the hot stream's reusable container")
 	}
-	if used != 0 {
-		t.Fatalf("emptied window still charged %d", used)
+	wantIdleMin := streamCacheBytes + streamMapSlotBytes + int64(defaultIdleRingCap)*cacheSlotBytes
+	if usedIdle < wantIdleMin {
+		t.Fatalf("emptied reusable container under-charged: used=%d, want >= %d", usedIdle, wantIdleMin)
+	}
+
+	// Refilling within the warm ring and bump slab performs zero allocations.
+	allocs := testing.AllocsPerRun(50, func() {
+		c.put(1, ents)
+		c.dropRange(1, 1, 2)
+	})
+	if allocs != 0 {
+		t.Fatalf("warm floor-drop refill allocated %.2f allocs/op, want 0", allocs)
 	}
 	c.put(1, ents)
 	if _, ok := c.get(1, 2); !ok {
 		t.Fatal("refill after floor drop missed")
 	}
+	auditCacheRetainedBytes(t, c)
+
+	// Idle container eviction precedes live peer eviction when budget fills:
+	// fill peer streams until remaining budget headroom is smaller than one
+	// new empty-payload stream container (624 B), so admitting one more stream
+	// is satisfied purely by evicting stream 10's idle container while leaving
+	// oldest live stream 20 resident.
+	const tightBudget = 32 << 10
+	ct := newEntryCache(tightBudget)
+	ct.put(10, []Entry{{Index: 1, Epoch: 1, Payload: bytes.Repeat([]byte{0xaa}, 256)}})
+	ct.dropRange(10, 1, 1) // stream 10 is now idle (n == 0)
+	if ct.streams[10] == nil {
+		t.Fatal("expected stream 10 idle container before pressure")
+	}
+	ct.put(20, []Entry{{Index: 1, Epoch: 1, Payload: bytes.Repeat([]byte{0xbb}, 256)}}) // stream 20 is oldest live
+	for s := uint64(21); s <= 80 && ct.streams[10] != nil; s++ {
+		ct.put(s, []Entry{{Index: 1, Epoch: 1}})
+		auditCacheRetainedBytes(t, ct)
+	}
+	if ct.streams[10] != nil {
+		t.Fatal("expected budget pressure to evict idle stream 10 container")
+	}
+	if _, ok := ct.get(20, 1); !ok {
+		t.Fatal("live peer stream 20 was evicted before or alongside idle container")
+	}
+
+	// Removal drops the container and resets retained bytes to 0.
 	c.drop(1)
-	c.mu.Lock()
 	_, still := c.streams[1]
-	used = c.used
-	c.mu.Unlock()
-	if still || used != 0 {
-		t.Fatalf("drop left container=%v used=%d", still, used)
+	usedAfterDrop := auditCacheRetainedBytes(t, c)
+	if still || usedAfterDrop != 0 {
+		t.Fatalf("drop left container=%v used=%d", still, usedAfterDrop)
 	}
 }
 
@@ -391,6 +1015,7 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 			if _, _, ok := st.ix.cache.window(2); ok {
 				t.Fatal("stream 2 cache window remained populated after >admitLimit batch")
 			}
+			auditCacheRetainedBytes(t, st.ix.cache)
 			scansMid := st.Metrics().ColdScans
 			if s1Mid, merr := st.Entries(1, 1, 17, math.MaxInt64); merr != nil || len(s1Mid) != 16 || st.Metrics().ColdScans != scansMid {
 				t.Fatalf("256 KiB batch evicted peer stream 1 (err=%v len=%d coldDelta=%d)", merr, len(s1Mid), st.Metrics().ColdScans-scansMid)
@@ -399,7 +1024,7 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 			// Append 10 x 2 MiB batches (~20.25 MiB in segment 1), then an 18 MiB
 			// single record (rotates into segment 2), then a second 18 MiB single
 			// record (rotates into active segment 3, sealing segment 2 with an
-			// >16 MiB single record!).
+			// >16 MiB single record).
 			bigBuf := make([]byte, bigSize)
 			for i := range bigBuf {
 				bigBuf[i] = byte(i*29 + 7)
@@ -421,7 +1046,6 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 				}
 			}
 
-			// Verify s.scratch did NOT retain the multi-MiB transient frame buffer!
 			st.seg.mu.Lock()
 			scratchCap := cap(st.seg.scratch)
 			sealedCount := len(st.seg.sealed)
@@ -433,7 +1057,6 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 				t.Fatalf("expected >= 2 sealed 24 MiB segments, got %d", sealedCount)
 			}
 
-			// Verify peer stream 1's hot tail was NOT evicted by stream 2's multi-MiB writes!
 			scansBefore := st.Metrics().ColdScans
 			s1Ents, err := st.Entries(1, 1, 17, math.MaxInt64)
 			if err != nil || len(s1Ents) != 16 {
@@ -443,19 +1066,14 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 				t.Fatalf("peer stream 1 went cold (%d scans): oversized batches on stream 2 wiped peer cache", gotScans-scansBefore)
 			}
 
-			// Append a small tail entry on stream 2 in active segment 3: must start
-			// a fresh contiguous cached suffix [15, 15] while [1..14] stay cold.
 			if err := st.Append(2, []Entry{ent(15, 1, []byte("small-tail"))}, nil, Durable); err != nil {
 				t.Fatalf("s2 tail: %v", err)
 			}
 			if wlo, whi, ok := st.ix.cache.window(2); !ok || wlo != 15 || whi != 15 {
 				t.Fatalf("stream 2 cache window = [%d, %d] ok=%v, want [15, 15]", wlo, whi, ok)
 			}
+			auditCacheRetainedBytes(t, st.ix.cache)
 
-			// 2. Scrub the sealed segments (including segment 2's 18 MiB single
-			// record, which forces walkSealed's work buffer > maxRetainedScanBuf):
-			// must stream cleanly AND drop the >16 MiB buffer rather than retaining
-			// it in st.scrubBuf.
 			rep, err := st.Scrub(context.Background())
 			if err != nil || rep.Segments < 2 || rep.Bytes < 38<<20 || len(rep.Findings) != 0 {
 				t.Fatalf("Scrub = (%+v, %v), want >= 38 MiB across >= 2 segments clean", rep, err)
@@ -471,12 +1089,11 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 				t.Fatalf("close: %v", err)
 			}
 
-			// 3. Reopen: parallel streaming walkSealed + scanFinal (including
-			// active segment 3's 18 MiB single record > replayChunk) + admitLimit bypass.
 			st2, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}
+			auditCacheRetainedBytes(t, st2.ix.cache)
 			if wlo, whi, ok := st2.ix.cache.window(2); !ok || wlo != 15 || whi != 15 {
 				_ = st2.Close()
 				t.Fatalf("reopened stream 2 cache window = [%d, %d] ok=%v, want [15, 15]", wlo, whi, ok)
@@ -508,8 +1125,6 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 				t.Fatalf("close 2: %v", err)
 			}
 
-			// 4. Corrupt a byte deep inside chunk 3 (~10 MiB offset) of sealed segment 1:
-			// streaming walkSealed must refuse Open!
 			segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
 			sort.Strings(segs)
 			f, err := os.OpenFile(segs[0], os.O_RDWR, 0o644)
@@ -536,8 +1151,8 @@ func TestStreamingLargeSegmentCapsAndCacheAdmissionBypass(t *testing.T) {
 }
 
 // A legal floor-straddling rewind (Append([3..10]) when floor == 5) must never
-// admit already-compacted [3..5] into entryCache or trigger dropRange's back-evict
-// branch on a subsequent SetFloor(6).
+// admit already-compacted [3..5] into entryCache or trigger dropRange's
+// back-evict branch on a subsequent SetFloor(6).
 func TestFloorStraddlingRewindPreservesHotTail(t *testing.T) {
 	dir := testStoreDir(t)
 	st, err := Open(context.Background(), dir, testOptions(Options{
@@ -562,9 +1177,8 @@ func TestFloorStraddlingRewindPreservesHotTail(t *testing.T) {
 	if wlo, whi, ok := st.ix.cache.window(1); !ok || wlo != 6 || whi != 10 {
 		t.Fatalf("window after SetFloor(5) = [%d, %d] ok=%v, want [6, 10]", wlo, whi, ok)
 	}
+	auditCacheRetainedBytes(t, st.ix.cache)
 
-	// Floor-straddling rewind starting at 3 <= floor (5): [3..5] are already
-	// compacted and must NOT enter entryCache; [6..10] at epoch 2 must be hot.
 	var rw []Entry
 	for i := uint64(3); i <= 10; i++ {
 		rw = append(rw, ent(i, 2, []byte(fmt.Sprintf("e2-%d", i))))
@@ -575,14 +1189,15 @@ func TestFloorStraddlingRewindPreservesHotTail(t *testing.T) {
 	if wlo, whi, ok := st.ix.cache.window(1); !ok || wlo != 6 || whi != 10 {
 		t.Fatalf("window after straddling rewind = [%d, %d] ok=%v, want [6, 10]", wlo, whi, ok)
 	}
+	auditCacheRetainedBytes(t, st.ix.cache)
 
-	// Raise floor to 6: must popFront index 6 and keep [7..10] hot in cache!
 	if err := st.SetFloor(1, 6, nil); err != nil {
 		t.Fatalf("setfloor 6: %v", err)
 	}
 	if wlo, whi, ok := st.ix.cache.window(1); !ok || wlo != 7 || whi != 10 {
 		t.Fatalf("window after SetFloor(6) = [%d, %d] ok=%v, want [7, 10]", wlo, whi, ok)
 	}
+	auditCacheRetainedBytes(t, st.ix.cache)
 	scansBefore := st.Metrics().ColdScans
 	ents, err := st.Entries(1, 7, 11, math.MaxInt64)
 	if err != nil || len(ents) != 4 {
@@ -599,9 +1214,9 @@ func TestFloorStraddlingRewindPreservesHotTail(t *testing.T) {
 	}
 }
 
-// The cache honors its byte budget: with a tiny budget the head of the
-// log is evicted (reads fall through to the cold path and stay correct)
-// while accounting never exceeds the budget.
+// The cache honors its hard retained-capacity byte budget: with a small budget
+// the head of the log is evicted (reads fall through to the cold path and stay
+// correct) while retained backing capacity never exceeds the budget.
 func TestCacheBudget(t *testing.T) {
 	dir := testStoreDir(t)
 	st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 1 << 20, CacheBytes: 8 << 10}))
@@ -616,11 +1231,10 @@ func TestCacheBudget(t *testing.T) {
 		}
 	}
 	c := st.ix.cache
-	c.mu.Lock()
-	used, budget := c.used, c.budget
-	c.mu.Unlock()
-	if used > budget {
-		t.Fatalf("cache over budget: %d > %d", used, budget)
+	used := auditCacheRetainedBytes(t, c)
+	m := st.Metrics()
+	if m.CacheBytes != used || m.CacheBytes > m.CacheBudget {
+		t.Fatalf("Metrics cache %d/%d disagrees with audited %d", m.CacheBytes, m.CacheBudget, used)
 	}
 	if _, ok := c.get(1, 1); ok {
 		t.Fatalf("head entry survived a full budget of newer insertions")
@@ -628,26 +1242,290 @@ func TestCacheBudget(t *testing.T) {
 	if _, ok := c.get(1, n); !ok {
 		t.Fatalf("tail entry not resident")
 	}
-	// Head reads still correct via the cold path.
 	es, err := st.Entries(1, 1, 9, math.MaxInt64)
 	if err != nil || len(es) != 8 || es[0].Payload[0] != 1 {
 		t.Fatalf("cold fallback for evicted head: %d entries, err %v", len(es), err)
 	}
 
-	// A rewind reclaims the superseded tail's budget immediately: those
-	// entries are unreachable (reads stop at the new last; re-covering
-	// appends re-put), so leaving them charged would just crowd out live
-	// tail entries until FIFO eviction caught up.
-	c.mu.Lock()
-	usedBefore := c.used
-	c.mu.Unlock()
+	usedBefore := auditCacheRetainedBytes(t, c)
 	if err := st.Append(1, []Entry{ent(50, 2, []byte{9})}, cellOf(2, 1, 50), Durable); err != nil {
 		t.Fatalf("rewind: %v", err)
 	}
-	c.mu.Lock()
-	usedAfter := c.used
-	c.mu.Unlock()
+	usedAfter := auditCacheRetainedBytes(t, c)
 	if usedAfter >= usedBefore {
 		t.Fatalf("rewind did not reclaim superseded budget: %d -> %d", usedBefore, usedAfter)
 	}
+}
+
+func assertPointerFreeType(t *testing.T, typ reflect.Type) {
+	t.Helper()
+	switch typ.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return
+	case reflect.Array:
+		assertPointerFreeType(t, typ.Elem())
+	case reflect.Struct:
+		for i := 0; i < typ.NumField(); i++ {
+			assertPointerFreeType(t, typ.Field(i).Type)
+		}
+	default:
+		t.Fatalf("type %v contains GC-scanned kind %v", typ, typ.Kind())
+	}
+}
+
+// REQ-wal-metrics & REQ-wal-config-scale-free: Options.CacheBytes is a hard
+// store-wide retained-capacity ceiling across single-survivor batch slabs,
+// emptied multi-thousand-slot rings, shared replay arenas, tiny budgets, many
+// idle streams, and concurrent lock-free index.mu.RLock readers.
+func TestCacheRetainedCapacityRegimes(t *testing.T) {
+	if got := unsafe.Sizeof(segOp{}); got != 72 {
+		t.Fatalf("sizeof(segOp) = %d, want 72", got)
+	}
+	assertPointerFreeType(t, reflect.TypeFor[segOp]())
+
+	t.Run("slab-1MiB-batch-single-survivor-64-streams", func(t *testing.T) {
+		dir := testStoreDir(t)
+		st, err := Open(context.Background(), dir, testOptions(Options{
+			SegmentSize: 16 << 20,
+			CacheBytes:  16 << 20,
+			PoolDepth:   2,
+		}))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		runtime.GC()
+		runtime.GC()
+		var memBase runtime.MemStats
+		runtime.ReadMemStats(&memBase)
+
+		pay8k := make([]byte, 8<<10)
+		batch := make([]Entry, 128) // 128 * 8 KiB = 1 MiB per stream (64 MiB total written)
+		for s := uint64(1); s <= 64; s++ {
+			for i := range batch {
+				pay8k[0] = byte(s)
+				pay8k[1] = byte(i + 1)
+				batch[i] = Entry{Index: uint64(i + 1), Epoch: 1, Payload: pay8k}
+			}
+			if err := st.Append(s, batch, nil, Durable); err != nil {
+				t.Fatalf("append s=%d: %v", s, err)
+			}
+			if err := st.SetFloor(s, 127, nil); err != nil {
+				t.Fatalf("setfloor s=%d: %v", s, err)
+			}
+			used := auditCacheRetainedBytes(t, st.ix.cache)
+			if m := st.Metrics(); m.CacheBytes != used || m.CacheBytes > 16<<20 {
+				t.Fatalf("stream %d Metrics().CacheBytes=%d audited=%d budget=%d", s, m.CacheBytes, used, m.CacheBudget)
+			}
+		}
+
+		// All 64 surviving 8 KiB tail entries fit inside 64 * 32 KiB (~2.1 MiB << 16 MiB)
+		// and serve 100% hot without pinning 64 MiB of uncompacted 1 MiB batch slabs.
+		used := auditCacheRetainedBytes(t, st.ix.cache)
+		if used > 3<<20 {
+			t.Fatalf("64 single-survivor 8 KiB entries retained %d bytes, want <= 3 MiB", used)
+		}
+		scans0 := st.Metrics().ColdScans
+		for s := uint64(1); s <= 64; s++ {
+			es, err := st.Entries(s, 128, 129, math.MaxInt64)
+			if err != nil || len(es) != 1 || es[0].Payload[0] != byte(s) || es[0].Payload[1] != 128 {
+				t.Fatalf("Entries(s=%d, 128) = (%d, %v)", s, len(es), err)
+			}
+		}
+		if got := st.Metrics().ColdScans - scans0; got != 0 {
+			t.Fatalf("expected 0 cold scans for 64 hot survivors, got %d", got)
+		}
+
+		runtime.GC()
+		runtime.GC()
+		var memAfter runtime.MemStats
+		runtime.ReadMemStats(&memAfter)
+		var heapDelta int64
+		if memAfter.HeapAlloc > memBase.HeapAlloc {
+			heapDelta = int64(memAfter.HeapAlloc - memBase.HeapAlloc)
+		}
+		if heapDelta > 16<<20 {
+			t.Fatalf("live HeapAlloc delta %d bytes (> 16 MiB) indicates uncollected compacted payload slabs", heapDelta)
+		}
+	})
+
+	t.Run("empty-8192-slot-rings-64-streams", func(t *testing.T) {
+		c := newEntryCache(8 << 20)
+		batch := make([]Entry, 64)
+		for s := uint64(1); s <= 64; s++ {
+			for base := uint64(0); base < 4500; base += uint64(len(batch)) {
+				for k := range batch {
+					batch[k] = Entry{Index: base + uint64(k) + 1, Epoch: 1, Payload: []byte{byte(s)}}
+				}
+				c.put(s, batch)
+			}
+			// Ring reached 8,192 slots while holding 4,544 entries; now compact to empty.
+			c.dropRange(s, 1, 5000)
+			auditCacheRetainedBytes(t, c)
+		}
+		used := auditCacheRetainedBytes(t, c)
+		if used > 128<<10 {
+			t.Fatalf("64 emptied large rings retained %d bytes, want <= 128 KiB", used)
+		}
+	})
+
+	t.Run("replay-shared-arenas-and-tiny-budgets", func(t *testing.T) {
+		dir := testStoreDir(t)
+		baseOpts := testOptions(Options{SegmentSize: 32 << 10, CacheBytes: 512 << 10})
+		st, err := Open(context.Background(), dir, baseOpts)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		// Interleave 8 streams across >= 4 sealed segments + active segment with
+		// small arena-packed records, multi-entry batches, floors, installs, and
+		// stream removal + recreation from index 1.
+		nextIdx := make([]uint64, 9)
+		for s := uint64(1); s <= 8; s++ {
+			nextIdx[s] = 1
+		}
+		for round := 1; round <= 24; round++ {
+			for s := uint64(1); s <= 8; s++ {
+				idx := nextIdx[s]
+				nextIdx[s]++
+				pl := bytes.Repeat([]byte{byte(s*17 + idx)}, 96+(round*19)%300)
+				if err := st.Append(s, []Entry{ent(idx, 1, pl)}, cellOf(1, s, idx), Durable); err != nil {
+					t.Fatalf("append r=%d s=%d: %v", round, s, err)
+				}
+			}
+			if round == 12 {
+				for s := uint64(1); s <= 4; s++ {
+					if err := st.SetFloor(s, 10, []byte("f10")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := st.Remove(8); err != nil {
+					t.Fatal(err)
+				}
+				nextIdx[8] = 1
+			}
+		}
+		if err := st.Install(7, 40, 2, []byte("inst40")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(7, []Entry{ent(41, 2, bytes.Repeat([]byte{0x77}, 512))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, budget := range []int64{-1, 1, 64, 240, 1100, 16 << 10, 128 << 10, 1 << 20} {
+			st2, err := Open(context.Background(), dir, testOptions(Options{
+				SegmentSize: 32 << 10,
+				CacheBytes:  budget,
+			}))
+			if err != nil {
+				t.Fatalf("reopen budget=%d: %v", budget, err)
+			}
+			used := auditCacheRetainedBytes(t, st2.ix.cache)
+			m := st2.Metrics()
+			if m.CacheBytes != used || m.CacheBytes > m.CacheBudget {
+				_ = st2.Close()
+				t.Fatalf("reopen budget=%d Metrics=%d/%d audited=%d", budget, m.CacheBytes, m.CacheBudget, used)
+			}
+			// Verify hot/cold reads remain intact under every budget.
+			ents1, err := st2.Entries(1, 11, 25, math.MaxInt64)
+			if err != nil || len(ents1) != 14 {
+				_ = st2.Close()
+				t.Fatalf("budget=%d Entries(1, 11, 25) = (%d, %v)", budget, len(ents1), err)
+			}
+			if err := st2.Close(); err != nil {
+				t.Fatalf("close budget=%d: %v", budget, err)
+			}
+		}
+	})
+
+	t.Run("many-idle-streams-and-concurrent-lockfree-readers", func(t *testing.T) {
+		dir := testStoreDir(t)
+		st, err := Open(context.Background(), dir, testOptions(Options{
+			SegmentSize: 1 << 20,
+			CacheBytes:  64 << 10,
+		}))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		for s := uint64(1); s <= 8; s++ {
+			var seed []Entry
+			for i := uint64(1); i <= 16; i++ {
+				seed = append(seed, ent(i, 3, []byte(fmt.Sprintf("hot-%d-%d", s, i))))
+			}
+			if err := st.Append(s, seed, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		stop := make(chan struct{})
+		var rwg sync.WaitGroup
+		var readErr atomic.Pointer[error]
+		for r := uint64(1); r <= 8; r++ {
+			rwg.Add(1)
+			go func(stream uint64) {
+				defer rwg.Done()
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					idx := uint64(i%16) + 1
+					ep, err := st.Epoch(stream, idx)
+					if err != nil || ep != 3 {
+						e := fmt.Errorf("Epoch(%d,%d)=(%d,%v)", stream, idx, ep, err)
+						readErr.CompareAndSwap(nil, &e)
+						return
+					}
+					es, err := st.Entries(stream, idx, min(idx+4, 17), math.MaxInt64)
+					if err != nil || len(es) == 0 {
+						e := fmt.Errorf("Entries(%d,%d)=(%d,%v)", stream, idx, len(es), err)
+						readErr.CompareAndSwap(nil, &e)
+						return
+					}
+					m := st.Metrics()
+					if m.CacheBytes < 0 || m.CacheBytes > m.CacheBudget {
+						e := fmt.Errorf("Metrics cache %d > %d", m.CacheBytes, m.CacheBudget)
+						readErr.CompareAndSwap(nil, &e)
+						return
+					}
+				}
+			}(r)
+		}
+
+		// Churn 256 transient streams through Append -> SetFloor (emptied idle)
+		// while readers hammer Epoch, Entries, and Metrics concurrently.
+		for s := uint64(100); s < 356; s++ {
+			if err := st.Append(s, []Entry{
+				ent(1, 1, bytes.Repeat([]byte{byte(s)}, 128)),
+				ent(2, 1, bytes.Repeat([]byte{byte(s + 1)}, 128)),
+			}, nil, Durable); err != nil {
+				close(stop)
+				rwg.Wait()
+				t.Fatal(err)
+			}
+			if err := st.SetFloor(s, 2, nil); err != nil {
+				close(stop)
+				rwg.Wait()
+				t.Fatal(err)
+			}
+		}
+
+		close(stop)
+		rwg.Wait()
+		if ep := readErr.Load(); ep != nil {
+			t.Fatal(*ep)
+		}
+		used := auditCacheRetainedBytes(t, st.ix.cache)
+		if used > 64<<10 {
+			t.Fatalf("audited cache %d > 64 KiB budget", used)
+		}
+	})
 }

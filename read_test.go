@@ -894,3 +894,542 @@ func TestNonCanonicalDirColdReadsOverPathKeyedFS(t *testing.T) {
 		t.Fatalf("Epoch over non-canonical dir = (%d, %v), want (3, nil)", ep, err)
 	}
 }
+
+type fdLimitReadFS struct {
+	FS
+	limit    int64
+	liveOpen atomic.Int64
+	peakOpen atomic.Int64
+	onReadAt func(name string)
+	onClose  func(name string)
+}
+
+type fdLimitReadFile struct {
+	File
+	parent *fdLimitReadFS
+	name   string
+	closed atomic.Bool
+}
+
+func (f *fdLimitReadFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.closed.Load() {
+		return 0, errors.New("wal test: ReadAt on already-closed read File (EBADF)")
+	}
+	if f.parent.onReadAt != nil {
+		f.parent.onReadAt(f.name)
+	}
+	if f.closed.Load() {
+		return 0, errors.New("wal test: ReadAt raced with File.Close (EBADF)")
+	}
+	return f.File.ReadAt(p, off)
+}
+
+func (f *fdLimitReadFile) Close() error {
+	if !f.closed.CompareAndSwap(false, true) {
+		return errors.New("wal test: double Close on read File")
+	}
+	if f.parent.onClose != nil {
+		f.parent.onClose(f.name)
+	}
+	f.parent.liveOpen.Add(-1)
+	return f.File.Close()
+}
+
+func (fsys *fdLimitReadFS) OpenRead(name string) (File, error) {
+	base := filepath.Base(name)
+	isSeg := filepath.Ext(base) == ".seg"
+	if isSeg {
+		cur := fsys.liveOpen.Add(1)
+		for {
+			pk := fsys.peakOpen.Load()
+			if cur <= pk || fsys.peakOpen.CompareAndSwap(pk, cur) {
+				break
+			}
+		}
+		if fsys.limit > 0 && cur > fsys.limit {
+			fsys.liveOpen.Add(-1)
+			return nil, fmt.Errorf("wal test: EMFILE open read handles %d > limit %d", cur, fsys.limit)
+		}
+	}
+	f, err := fsys.FS.OpenRead(name)
+	if err != nil {
+		if isSeg {
+			fsys.liveOpen.Add(-1)
+		}
+		return nil, err
+	}
+	if !isSeg {
+		return f, nil
+	}
+	return &fdLimitReadFile{File: f, parent: fsys, name: base}, nil
+}
+
+// REQ-wal-reads & REQ-wal-concurrency: concurrent ScanLive snapshots, cold
+// Entries/Epoch reads, and SetFloor prefix reclamation across 96+ segments keep
+// simultaneously open segment read file descriptors bounded by the LRU handle
+// table (falling back to ephemeral handles without EBADF if active concurrent
+// readers temporarily exceed the cache table size) and drain to 0 on Close.
+func TestBoundedReadFileDescriptorsConcurrentScans(t *testing.T) {
+	dir := testStoreDir(t)
+	const (
+		segSize = 1024
+		fdLimit = 32 // well below the 96+ segment count (maxCachedReadFiles == 24)
+	)
+	lfs := &fdLimitReadFS{FS: testFS(), limit: fdLimit}
+	st, err := Open(context.Background(), dir, Options{
+		SegmentSize:   segSize,
+		CacheBytes:    -1,
+		UnsafeNoFsync: true,
+		PoolDepth:     4,
+		FS:            lfs,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	const (
+		nStreams = 8
+		nPerStr  = 20
+		payBytes = 480 // ~2 entries per 1 KiB segment -> ~85+ segments
+	)
+	for round := 1; round <= nPerStr; round++ {
+		for s := uint64(1); s <= nStreams; s++ {
+			pl := bytes.Repeat([]byte{byte(s*13 + uint64(round))}, payBytes)
+			if err := st.Append(s, []Entry{ent(uint64(round), 1, pl)}, nil, Durable); err != nil {
+				_ = st.Close()
+				t.Fatalf("append r=%d s=%d: %v", round, s, err)
+			}
+		}
+	}
+	if segs := st.Metrics().Segments; segs < 80 {
+		_ = st.Close()
+		t.Fatalf("expected >= 80 segments, got %d", segs)
+	}
+
+	// Reset peak counter after writes; now pause ScanLive A on segment 1 while
+	// ScanLive B walks all 80+ segments and 4 cold Entries/Epoch readers + a
+	// SetFloor reclamation run concurrently under the strict 32-FD cap!
+	lfs.peakOpen.Store(lfs.liveOpen.Load())
+	scanAPaused := make(chan struct{})
+	scanAResume := make(chan struct{})
+	var pauseOnce atomic.Bool
+	errCh := make(chan error, 8)
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cnt := 0
+		err := st.ScanLive(context.Background(), func(_ uint64, ents []Entry) error {
+			cnt += len(ents)
+			if pauseOnce.CompareAndSwap(false, true) {
+				close(scanAPaused)
+				<-scanAResume
+			}
+			return nil
+		})
+		if err != nil {
+			errCh <- fmt.Errorf("scanA: %w", err)
+			return
+		}
+		if cnt != nStreams*nPerStr {
+			errCh <- fmt.Errorf("scanA count=%d, want %d", cnt, nStreams*nPerStr)
+		}
+	}()
+
+	<-scanAPaused
+
+	// ScanLive B walks all 80+ segments while ScanLive A holds pins on all 80+!
+	scanBSnapshotted := make(chan struct{})
+	var scanBOnce atomic.Bool
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cnt := 0
+		err := st.ScanLive(context.Background(), func(_ uint64, ents []Entry) error {
+			cnt += len(ents)
+			if scanBOnce.CompareAndSwap(false, true) {
+				close(scanBSnapshotted)
+			}
+			return nil
+		})
+		if err != nil {
+			if scanBOnce.CompareAndSwap(false, true) {
+				close(scanBSnapshotted)
+			}
+			errCh <- fmt.Errorf("scanB: %w", err)
+			return
+		}
+		if cnt != nStreams*nPerStr {
+			errCh <- fmt.Errorf("scanB count=%d, want %d", cnt, nStreams*nPerStr)
+		}
+	}()
+	<-scanBSnapshotted
+
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 1; i <= nPerStr; i++ {
+				s := uint64((worker+i)%nStreams) + 1
+				idx := uint64(i)
+				es, rerr := st.Entries(s, idx, idx+1, math.MaxInt64)
+				if rerr != nil && !errors.Is(rerr, ErrCompacted) {
+					errCh <- fmt.Errorf("reader %d Entries(%d,%d): %w", worker, s, idx, rerr)
+					return
+				}
+				if rerr == nil && (len(es) != 1 || es[0].Index != idx) {
+					errCh <- fmt.Errorf("reader %d bad Entries result: %+v", worker, es)
+					return
+				}
+			}
+		}(r)
+	}
+
+	// Compact prefix [1..4] across all streams while scans are active, then release ScanLive A.
+	for s := uint64(1); s <= nStreams; s++ {
+		if err := st.SetFloor(s, 4, nil); err != nil {
+			close(scanAResume)
+			wg.Wait()
+			_ = st.Close()
+			t.Fatalf("SetFloor(%d, 4): %v", s, err)
+		}
+	}
+	close(scanAResume)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		_ = st.Close()
+		t.Fatal(e)
+	}
+
+	if pk := lfs.peakOpen.Load(); pk > maxCachedReadFiles+6 {
+		_ = st.Close()
+		t.Fatalf("peak open segment read FDs = %d, want <= %d", pk, maxCachedReadFiles+6)
+	}
+	if live := lfs.liveOpen.Load(); live > maxCachedReadFiles {
+		_ = st.Close()
+		t.Fatalf("idle open segment read FDs = %d, want <= %d", live, maxCachedReadFiles)
+	}
+
+	// Ephemeral surge fallback: lower maxFiles to 4 and park 10 concurrent cold
+	// readers inside ReadAt on 10 distinct segments simultaneously (> maxFiles).
+	st.seg.readPins.mu.Lock()
+	st.seg.readPins.maxFiles = 4
+	st.seg.readPins.mu.Unlock()
+	lfs.limit = 0 // allow the 10 active in-flight readers to exceed 4 ephemerally
+
+	const surgeReaders = 10
+	var atBarrier atomic.Int32
+	releaseSurge := make(chan struct{})
+	allParked := make(chan struct{})
+	lfs.onReadAt = func(_ string) {
+		if atBarrier.Add(1) == surgeReaders {
+			close(allParked)
+		}
+		<-releaseSurge
+	}
+
+	var surgeWG sync.WaitGroup
+	surgeErr := make(chan error, surgeReaders)
+	for k := 0; k < surgeReaders; k++ {
+		surgeWG.Add(1)
+		go func(k int) {
+			defer surgeWG.Done()
+			s := uint64(k%nStreams) + 1
+			idx := uint64(5 + k)
+			if _, rerr := st.Entries(s, idx, idx+1, math.MaxInt64); rerr != nil {
+				surgeErr <- rerr
+			}
+		}(k)
+	}
+	<-allParked
+	lfs.onReadAt = nil
+	close(releaseSurge)
+	surgeWG.Wait()
+	close(surgeErr)
+	for e := range surgeErr {
+		_ = st.Close()
+		t.Fatalf("surge read failed: %v", e)
+	}
+	if live := lfs.liveOpen.Load(); live > 4 {
+		_ = st.Close()
+		t.Fatalf("ephemeral handles leaked after surge completed: liveOpen=%d, want <= 4", live)
+	}
+
+	// Recovering from a panicking ScanLive callback must still release the
+	// active cachedReadFile lease so reclamation and Close never leak the FD.
+	func() {
+		defer func() {
+			if r := recover(); r != "test-scanlive-callback-panic" {
+				t.Fatalf("expected recovered callback panic, got %v", r)
+			}
+		}()
+		_ = st.ScanLive(context.Background(), func(_ uint64, _ []Entry) error {
+			panic("test-scanlive-callback-panic")
+		})
+	}()
+	// Populate all 4 cache slots with segments in [5..8], then park
+	// removeDeletable's detached File.Close() (leaving closingFiles == 4 while
+	// len(p.files) == 0) and run ScanLive over [16..20]: closingFiles must
+	// prevent p.files from refilling and doubling liveOpen to 8 > maxFiles (4).
+	for s := uint64(1); s <= 4; s++ {
+		if _, rerr := st.Entries(s, 5, 6, math.MaxInt64); rerr != nil {
+			_ = st.Close()
+			t.Fatalf("pre-park Entries(%d, 5): %v", s, rerr)
+		}
+	}
+	closeParked := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var parkCloseOnce atomic.Bool
+	lfs.onClose = func(_ string) {
+		if parkCloseOnce.CompareAndSwap(false, true) {
+			close(closeParked)
+			<-releaseClose
+		}
+	}
+	var reclaimWG sync.WaitGroup
+	reclaimWG.Add(1)
+	go func() {
+		defer reclaimWG.Done()
+		for s := uint64(1); s <= nStreams; s++ {
+			if ferr := st.SetFloor(s, 15, nil); ferr != nil {
+				t.Errorf("post-panic SetFloor(%d, 15): %v", s, ferr)
+				return
+			}
+		}
+	}()
+	<-closeParked
+	if err := st.ScanLive(context.Background(), func(uint64, []Entry) error { return nil }); err != nil {
+		lfs.onClose = nil
+		close(releaseClose)
+		reclaimWG.Wait()
+		_ = st.Close()
+		t.Fatalf("ScanLive during parked reclaim Close: %v", err)
+	}
+	if live := lfs.liveOpen.Load(); live > 4 {
+		lfs.onClose = nil
+		close(releaseClose)
+		reclaimWG.Wait()
+		_ = st.Close()
+		t.Fatalf("liveOpen while reclaim Close parked = %d, want <= 4 (closingFiles bound)", live)
+	}
+	lfs.onClose = nil
+	close(releaseClose)
+	reclaimWG.Wait()
+
+	// Populate one cached read FD and park G1's Close() mid-File.Close() to
+	// verify a second concurrent st.Close() caller waits until all cached read
+	// FDs have actually closed before returning.
+	if _, rerr := st.Entries(1, 16, 17, math.MaxInt64); rerr != nil {
+		_ = st.Close()
+		t.Fatalf("pre-close Entries(1, 16): %v", rerr)
+	}
+	closeAllParked := make(chan struct{})
+	releaseCloseAll := make(chan struct{})
+	var closeAllOnce atomic.Bool
+	lfs.onClose = func(_ string) {
+		if closeAllOnce.CompareAndSwap(false, true) {
+			close(closeAllParked)
+			<-releaseCloseAll
+		}
+	}
+	close1Done := make(chan error, 1)
+	close2Done := make(chan error, 1)
+	go func() { close1Done <- st.Close() }()
+	<-closeAllParked
+	go func() { close2Done <- st.Close() }()
+	for {
+		st.seg.readPins.mu.Lock()
+		waiters := st.seg.readPins.waiters
+		st.seg.readPins.mu.Unlock()
+		if waiters > 0 {
+			break
+		}
+		select {
+		case cerr2 := <-close2Done:
+			lfs.onClose = nil
+			close(releaseCloseAll)
+			<-close1Done
+			t.Fatalf("concurrent Close() returned (%v) while read FD Close was still in flight (liveOpen=%d)", cerr2, lfs.liveOpen.Load())
+		default:
+			runtime.Gosched()
+		}
+	}
+	lfs.onClose = nil
+	close(releaseCloseAll)
+	if err1 := <-close1Done; err1 != nil {
+		t.Fatalf("close 1: %v", err1)
+	}
+	if err2 := <-close2Done; err2 != nil {
+		t.Fatalf("close 2: %v", err2)
+	}
+	if live := lfs.liveOpen.Load(); live != 0 {
+		t.Fatalf("open read FDs after Close = %d, want 0", live)
+	}
+}
+
+// REQ-wal-reads: cold Entries clamps provider-span planning and segment pinning
+// to the strict upper bound of entries remaining maxBytes can accept, so a
+// small-maxBytes query over thousands of fragmented cold spans plans and scans
+// only the needed prefix rather than allocating megabytes across [lo, hi).
+func TestColdEntriesMaxBytesPlanningClamp(t *testing.T) {
+	dir := testStoreDir(t)
+	st, err := Open(context.Background(), dir, testOptions(Options{
+		SegmentSize: 512,
+		CacheBytes:  -1,
+		PoolDepth:   -1,
+	}))
+	if err != nil {
+		t.Fatalf("open 512B store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 4,096 distinct 1-entry segments -> 4,096 coldSpans (>1.3 MiB of planning
+	// slice doublings if Entries(1, 1, 4097, 0) failed to clamp runHi).
+	const totalEntries = 4096
+	want := make([]Entry, totalEntries)
+	for i := uint64(1); i <= totalEntries; i++ {
+		pl := bytes.Repeat([]byte{byte(i)}, 200)
+		if i%17 == 0 {
+			pl = nil // exercise 0-byte payload min-size (entHeaderLen == 21) boundary too
+		}
+		e := ent(i, 1+(i%5), pl)
+		want[i-1] = e
+		if err := st.Append(1, []Entry{e}, nil, Durable); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+
+	// Warm segment 1's cached read handle once, then measure TotalAlloc and
+	// ColdScans for Entries(1, 1, 4097, 0) spanning 4,096 cold segments. Under
+	// -race, sync.Pool randomly drops ~25% of Put items (causing a 560 KiB
+	// coldScratch allocation on miss), which is still well below the >1.3 MiB
+	// unclamped span-planning allocation; without -race, the warm call allocates
+	// <= 4 KiB total.
+	if _, err := st.Entries(1, 1, 2, 0); err != nil {
+		t.Fatal(err)
+	}
+	scansBefore := st.Metrics().ColdScans
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	got0, err := st.Entries(1, 1, totalEntries+1, 0)
+	runtime.ReadMemStats(&m1)
+	if err != nil || len(got0) != 1 || !bytes.Equal(got0[0].Payload, want[0].Payload) {
+		t.Fatalf("Entries(1, 1, %d, 0) = (len=%d, err=%v)", totalEntries+1, len(got0), err)
+	}
+	if scanDelta := st.Metrics().ColdScans - scansBefore; scanDelta != 1 {
+		t.Fatalf("Entries(..., maxBytes=0) performed %d cold scans, want 1", scanDelta)
+	}
+	maxExpectedAlloc := uint64(8 << 10)
+	if raceEnabled {
+		maxExpectedAlloc = 640 << 10
+	}
+	if allocDelta := m1.TotalAlloc - m0.TotalAlloc; allocDelta > maxExpectedAlloc {
+		t.Fatalf("Entries(1, 1, %d, 0) allocated %d bytes, want <= %d (clamped planning)", totalEntries+1, allocDelta, maxExpectedAlloc)
+	}
+
+	// Verify exact maxBytes semantics across boundary budgets against the
+	// reference oracle (including 0-byte payload entries at index 17).
+	for _, tc := range []struct {
+		lo       uint64
+		hi       uint64
+		maxBytes int64
+	}{
+		{1, totalEntries + 1, math.MinInt64},
+		{1, totalEntries + 1, -1},
+		{1, totalEntries + 1, 0},
+		{1, totalEntries + 1, 20},
+		{1, totalEntries + 1, 21},
+		{1, totalEntries + 1, 221},
+		{1, totalEntries + 1, 441},
+		{1, totalEntries + 1, 442},
+		{1, totalEntries + 1, 1200},
+		{17, totalEntries + 1, 0},  // starts on 0-byte payload entry (21B)
+		{17, totalEntries + 1, 21}, // 21B entry + next 221B entry > 21 -> 1 entry
+		{17, totalEntries + 1, 241},
+		{17, totalEntries + 1, 242}, // 21B + 221B == 242B -> exact 2 entries!
+		{17, totalEntries + 1, 243},
+		{1, 12, math.MaxInt64 - 1},
+	} {
+		got, err := st.Entries(1, tc.lo, tc.hi, tc.maxBytes)
+		if err != nil {
+			t.Fatalf("Entries(%d, %d, %d): %v", tc.lo, tc.hi, tc.maxBytes, err)
+		}
+		var exp []Entry
+		var sz int64
+		for idx := tc.lo; idx < tc.hi; idx++ {
+			e := want[idx-1]
+			s := entStoredSize(e)
+			if len(exp) > 0 && sz+s > tc.maxBytes {
+				break
+			}
+			exp = append(exp, e)
+			sz += s
+		}
+		if len(got) != len(exp) {
+			t.Fatalf("Entries(%d, %d, %d) len=%d, want %d", tc.lo, tc.hi, tc.maxBytes, len(got), len(exp))
+		}
+		for k := range exp {
+			if got[k].Index != exp[k].Index || got[k].Epoch != exp[k].Epoch || !bytes.Equal(got[k].Payload, exp[k].Payload) {
+				t.Fatalf("Entries(%d, %d, %d)[%d] mismatch", tc.lo, tc.hi, tc.maxBytes, k)
+			}
+		}
+	}
+
+	// Hybrid cold-prefix [1..2] + hot-tail [3..5] maxBytes boundary matrix
+	// (exercising size == maxBytes - entHeaderLen vs size == maxBytes - entHeaderLen + 1
+	// right at the cold-to-hot wlo transition).
+	hdir := testStoreDir(t)
+	hst, err := Open(context.Background(), hdir, testOptions(Options{
+		SegmentSize: 16 << 10,
+		CacheBytes:  1100, // trailing 3 x 180B entries [3..5] hot; [1..2] cold
+	}))
+	if err != nil {
+		t.Fatalf("open hybrid store: %v", err)
+	}
+	defer func() { _ = hst.Close() }()
+	var hwant []Entry
+	for i := uint64(1); i <= 5; i++ {
+		e := ent(i, 1, bytes.Repeat([]byte{byte(i)}, 180)) // stored size = 201
+		hwant = append(hwant, e)
+		if err := hst.Append(1, []Entry{e}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Index 6 has 0-byte payload (stored size = entHeaderLen = 21; 0 slab bytes),
+	// so the 4-slot ring holds [3, 4, 5, 6] at 1020B <= 1100B while [1, 2] are cold.
+	e6 := ent(6, 1, nil)
+	hwant = append(hwant, e6)
+	if err := hst.Append(1, []Entry{e6}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if wlo, whi, ok := hst.ix.cache.window(1); !ok || wlo != 3 || whi != 6 {
+		t.Fatalf("hybrid cache window = [%d,%d] ok=%v, want [3,6]", wlo, whi, ok)
+	}
+	// Cold prefix [1, 2] has stored size 2*201 = 402.
+	for _, maxB := range []int64{0, 201, 401, 402, 402 + entHeaderLen - 1, 402 + entHeaderLen, 602, 603, 804, 1005, 1026, math.MaxInt64 - 1} {
+		got, err := hst.Entries(1, 1, 7, maxB)
+		if err != nil {
+			t.Fatalf("hybrid Entries(1, 1, 7, %d): %v", maxB, err)
+		}
+		var exp []Entry
+		var sz int64
+		for _, e := range hwant {
+			s := entStoredSize(e)
+			if len(exp) > 0 && sz+s > maxB {
+				break
+			}
+			exp = append(exp, e)
+			sz += s
+		}
+		if len(got) != len(exp) {
+			t.Fatalf("hybrid Entries(maxB=%d) len=%d, want %d", maxB, len(got), len(exp))
+		}
+		for k := range exp {
+			if got[k].Index != exp[k].Index || !bytes.Equal(got[k].Payload, exp[k].Payload) {
+				t.Fatalf("hybrid Entries(maxB=%d)[%d] mismatch", maxB, k)
+			}
+		}
+	}
+}

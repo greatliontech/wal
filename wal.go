@@ -121,9 +121,9 @@ type Stats struct {
 	LiveBytes    int64
 }
 
-// entStoredSize is an entry's persisted footprint — the maxBytes
-// accounting unit for Entries reads and the cache charge: the fixed
-// per-entry header in the append record plus the payload.
+// entStoredSize is an entry's persisted footprint — the maxBytes accounting
+// unit for Entries reads: the fixed per-entry header in the append record plus
+// the payload.
 func entStoredSize(e Entry) int64 {
 	return entHeaderLen + int64(len(e.Payload))
 }

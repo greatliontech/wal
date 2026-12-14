@@ -61,7 +61,9 @@ type Metrics struct {
 	// misses that went to disk).
 	ColdScans int64
 	// wal.cache_bytes (gauge) / wal.cache_budget (gauge):
-	// entry-cache occupancy and its configured bound.
+	// store-wide retained entry-cache capacity (full payload slabs, ring
+	// backing slices, reusable idle containers, and cache bookkeeping) and its
+	// configured hard bound (0 when caching is disabled).
 	CacheBytes  int64
 	CacheBudget int64
 	// wal.scrubs (counter): completed scrub passes.
@@ -124,9 +126,7 @@ func (w *Store) Metrics() Metrics {
 	m.PoolDepth = len(s.pool)
 	s.mu.Unlock()
 	c := w.ix.cache
-	c.mu.Lock()
-	m.CacheBytes, m.CacheBudget = c.used, c.budget
-	c.mu.Unlock()
+	m.CacheBytes, m.CacheBudget = c.usedBytes(), c.budget
 	return m
 }
 

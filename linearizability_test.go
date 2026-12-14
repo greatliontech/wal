@@ -336,13 +336,15 @@ func TestColdReadPinnedAcrossConcurrentReclaimAndRecycle(t *testing.T) {
 func TestHybridColdToHotRewindNeverProducesChimera(t *testing.T) {
 	dir := testStoreDir(t)
 	hfs := &hookReadFS{FS: testFS()}
-	// Each entry costs 21 + 200 + 96 = 317B. CacheBytes = 1300 holds 4 entries
-	// (4 * 317 = 1268 <= 1300) AND admits the 4-entry rewind batch [4..7]
-	// (1268 <= cacheAdmitLimit(1300) == 1300) so serveRange hits hot post-rewind
-	// entries across the cold-to-hot seam.
+	// Under retained-capacity accounting (CacheBytes < 16 KiB -> exact per-entry
+	// slabs): 1 stream base (96+24+8 = 128B) + 4-slot ring (4*64 = 256B) + 4
+	// entries * (32B slab + 200B payload) = 1312B (5 entries would require an
+	// 8-slot ring + 5 slabs = 1800B). CacheBytes = 1400 holds 4 entries [5..8]
+	// AND admits the 4-entry rewind batch [4..7] (1312 <= cacheAdmitLimit(1400))
+	// so serveRange hits hot post-rewind entries across the cold-to-hot seam.
 	st, err := Open(context.Background(), dir, Options{
 		SegmentSize: 64 << 10,
-		CacheBytes:  1300,
+		CacheBytes:  1400,
 		FS:          hfs,
 	})
 	if err != nil {

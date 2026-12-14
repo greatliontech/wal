@@ -354,14 +354,15 @@ func TestDSTExploreSameStreamRewindReadSweep(t *testing.T) {
 		var failErr error
 		simulation.Host("db", func() {
 			simulation.Process("wal", func() {
-				// CacheBytes sized to hold the trailing 3 entries ([3, 4, 5]:
-				// 3 * (21 + 180 + 96) = 891 <= 900) AND admit the 3-entry rewind
-				// batch ([2, 3, 4]: 891 <= cacheAdmitLimit(900) == 900) into
-				// entryCache, forcing Entries(1, 1, 5) across the cold [1, 2] ->
-				// hot [3, 4] serveRange seam.
+				// CacheBytes sized under retained-capacity accounting to hold the
+				// trailing 3 entries ([3, 4, 5]: 128B base (96+24+8) + 256B 4-slot
+				// ring + 3 * (32 + 180) = 1020 <= 1100; 4 entries = 1232 > 1100)
+				// AND admit the 3-entry rewind batch ([2, 3, 4]: 1020 <=
+				// cacheAdmitLimit(1100)) into entryCache, forcing Entries(1, 1, 5)
+				// across the cold [1, 2] -> hot [3, 4] serveRange seam.
 				opts := Options{
 					SegmentSize: 16 << 10,
-					CacheBytes:  900,
+					CacheBytes:  1100,
 					FS:          NoSyncFS(OSFS()),
 				}
 				st, err := Open(context.Background(), "/wal", opts)
@@ -1323,4 +1324,125 @@ func TestDSTExploreScanLiveCallbackWriteAndDeferredReclaimSweep(t *testing.T) {
 	}
 	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 500}, sut)
 	sweepReport(t, seed, res, classes, []string{"scan-saw-s2-pre-floor", "scan-saw-s2-post-floor"})
+}
+
+// REQ-wal-reads, REQ-wal-concurrency & REQ-wal-metrics: DPOR exploration of
+// bounded cached read-file eviction (maxFiles == 2 across 5 segments) +
+// ephemeral fallback + cold maxBytes planning clamp + SetFloor reclamation
+// takeFilesBeforeLocked + retained-capacity entryCache under concurrent
+// index.mu.RLock readers and index.mu.Lock writers.
+func TestDSTExploreBoundedReadFDAndCacheSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("DPOR schedule exploration skipped under -short")
+	}
+	const seed = 79
+	classes := map[string]int{}
+	sut := func() error {
+		var failErr error
+		simulation.Host("db", func() {
+			simulation.Process("wal", func() {
+				lfs := &fdLimitReadFS{FS: NoSyncFS(OSFS())}
+				st, err := Open(context.Background(), "/wal", Options{
+					SegmentSize: 384,
+					CacheBytes:  1100, // trailing 3 x 180B entries hot; leading entries cold
+					PoolDepth:   2,
+					FS:          lfs,
+				})
+				if err != nil {
+					failErr = fmt.Errorf("open: %w", err)
+					return
+				}
+				st.seg.readPins.mu.Lock()
+				st.seg.readPins.maxFiles = 2
+				st.seg.readPins.mu.Unlock()
+
+				mkPay := func(idx byte) []byte {
+					b := make([]byte, 180)
+					b[0], b[len(b)-1] = idx, idx^0x5a
+					return b
+				}
+				for i := uint64(1); i <= 5; i++ {
+					if err := st.Append(1, []Entry{ent(i, 1, mkPay(byte(i)))}, nil, Durable); err != nil {
+						_ = st.Close()
+						failErr = fmt.Errorf("seed %d: %w", i, err)
+						return
+					}
+				}
+
+				start := make(chan struct{})
+				done := make(chan struct{}, 3)
+				var (
+					scanCnt  int
+					scanErr  error
+					readEnts []Entry
+					readErr  error
+					writeErr error
+				)
+				go func() {
+					<-start
+					scanErr = st.ScanLive(context.Background(), func(_ uint64, ents []Entry) error {
+						scanCnt += len(ents)
+						return nil
+					})
+					done <- struct{}{}
+				}()
+				go func() {
+					<-start
+					// Clamped cold+hot read (maxBytes=410 accepts at most 2 x 201B entries).
+					readEnts, readErr = st.Entries(1, 1, 6, 410)
+					done <- struct{}{}
+				}()
+				go func() {
+					<-start
+					if ferr := st.SetFloor(1, 2, nil); ferr != nil {
+						writeErr = ferr
+					} else {
+						writeErr = st.Append(1, []Entry{ent(6, 2, mkPay(6))}, nil, Durable)
+					}
+					done <- struct{}{}
+				}()
+
+				close(start)
+				<-done
+				<-done
+				<-done
+
+				m := st.Metrics()
+				idleFDs := lfs.liveOpen.Load()
+				closeErr := st.Close()
+				postCloseFDs := lfs.liveOpen.Load()
+				if scanErr != nil || writeErr != nil || closeErr != nil {
+					failErr = fmt.Errorf("scanErr=%v writeErr=%v closeErr=%v", scanErr, writeErr, closeErr)
+					return
+				}
+				if idleFDs > 2 || postCloseFDs != 0 {
+					failErr = fmt.Errorf("read FD bound violated: idle=%d (want <=2) postClose=%d (want 0)", idleFDs, postCloseFDs)
+					return
+				}
+				if m.CacheBytes < 0 || m.CacheBytes > m.CacheBudget {
+					failErr = fmt.Errorf("cache budget violated: %d > %d", m.CacheBytes, m.CacheBudget)
+					return
+				}
+				if scanCnt < 3 || scanCnt > 6 {
+					failErr = fmt.Errorf("unexpected ScanLive count %d", scanCnt)
+					return
+				}
+				switch {
+				case errors.Is(readErr, ErrCompacted):
+					classes["floor-before-read"]++
+				case readErr == nil:
+					if len(readEnts) != 2 || readEnts[0].Index != 1 || readEnts[1].Index != 2 {
+						failErr = fmt.Errorf("unexpected clamped Entries: %+v", readEnts)
+						return
+					}
+					classes["read-before-floor"]++
+				default:
+					failErr = fmt.Errorf("unexpected Entries err: %v", readErr)
+				}
+			})
+		})
+		return failErr
+	}
+	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 400}, sut)
+	sweepReport(t, seed, res, classes, []string{"floor-before-read", "read-before-floor"})
 }

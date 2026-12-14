@@ -3,11 +3,13 @@ package wal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -199,7 +201,8 @@ func benchAppendAsyncPipelined(b *testing.B, key []byte) {
 				b.SetBytes(recordBytes(b, st, 1, entBuf[:], nil))
 				ring := make([]<-chan error, depth)
 				b.ReportAllocs()
-				for i := 0; b.Loop(); i++ {
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
 					pos := i % depth
 					if ring[pos] != nil {
 						if err := <-ring[pos]; err != nil {
@@ -213,7 +216,8 @@ func benchAppendAsyncPipelined(b *testing.B, key []byte) {
 					}
 					ring[pos] = done
 				}
-				b.StopTimer()
+				// Drain remaining in-flight completions before StopTimer so every
+				// accepted AppendAsync in b.N includes its durability barrier.
 				for _, d := range ring {
 					if d != nil {
 						if err := <-d; err != nil {
@@ -221,6 +225,7 @@ func benchAppendAsyncPipelined(b *testing.B, key []byte) {
 						}
 					}
 				}
+				b.StopTimer()
 			})
 		}
 	}
@@ -836,9 +841,11 @@ func BenchmarkScrubInterference(b *testing.B) {
 				b.Fatal(err)
 			}
 			stop := make(chan struct{})
+			scrubCtx, cancelScrub := context.WithCancel(context.Background())
+			defer cancelScrub()
 			var wg sync.WaitGroup
-			var passes atomic.Int64
 			var scrubErr atomic.Pointer[error]
+			baseScrubBytes := st.Metrics().ScrubBytes
 			if leg == "scrubbing" {
 				wg.Add(1)
 				go func() {
@@ -849,16 +856,29 @@ func BenchmarkScrubInterference(b *testing.B) {
 							return
 						default:
 						}
-						if _, err := st.Scrub(context.Background()); err != nil {
+						if _, err := st.Scrub(scrubCtx); err != nil {
+							select {
+							case <-stop:
+								if errors.Is(err, context.Canceled) {
+									return
+								}
+							default:
+							}
 							scrubErr.Store(&err)
 							return
 						}
-						passes.Add(1)
 					}
 				}()
+				// Wait until the scrub goroutine has verified at least one
+				// segment so timed appends always overlap active scrub work.
+				for st.Metrics().ScrubBytes == baseScrubBytes && scrubErr.Load() == nil {
+					runtime.Gosched()
+				}
 			}
 			cell := Cell{Words: [5]uint64{1, 0, 0}}
 			b.ReportAllocs()
+			timedStartBytes := st.Metrics().ScrubBytes
+			b.ResetTimer()
 			for i := 0; b.Loop(); i++ {
 				cell.Words[2] = uint64(i)
 				if err := st.Append(2, nil, &cell, Durable); err != nil {
@@ -866,17 +886,24 @@ func BenchmarkScrubInterference(b *testing.B) {
 				}
 			}
 			b.StopTimer()
+			elapsed := b.Elapsed()
+			timedEndBytes := st.Metrics().ScrubBytes
 			close(stop)
+			cancelScrub()
 			wg.Wait()
-			// A scrubbing leg that never overlapped a pass with the
-			// timed appends measured the QUIET leg twice — a false
-			// flat on the interference curve.
+			// Verify the background scrub overlapped the timed region without
+			// error: pre-timer wait confirmed scrub entry (timedStartBytes >
+			// baseScrubBytes), and sustained measurement windows must also
+			// observe additional scrub progress inside [ResetTimer, StopTimer].
 			if leg == "scrubbing" {
 				if ep := scrubErr.Load(); ep != nil {
 					b.Fatalf("concurrent scrub failed: %v", *ep)
 				}
-				if passes.Load() == 0 {
-					b.Fatal("no scrub pass overlapped the timed region")
+				if timedStartBytes == baseScrubBytes {
+					b.Fatal("scrub did not start before timed region")
+				}
+				if elapsed >= 50*time.Millisecond && timedEndBytes == timedStartBytes {
+					b.Fatal("no scrub progress overlapped sustained timed region")
 				}
 			}
 		})
@@ -1057,20 +1084,33 @@ func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
 			})
 			var probe [1]Entry
 			probe[0] = Entry{Index: 1, Epoch: 1, Payload: raftPayload}
-			b.SetBytes(recordBytes(b, st, 999, probe[:], nil))
+			raftRecBytes := recordBytes(b, st, 999, probe[:], nil)
+			b.SetBytes(raftRecBytes)
 			if err := st.Remove(999); err != nil {
 				b.Fatal(err)
 			}
+			var olapProbe [1]Entry
+			olapProbe[0] = Entry{Index: 1, Epoch: 1, Payload: olapPayload}
+			olapRecBytes := recordBytes(b, st, 998, olapProbe[:], nil)
+			if err := st.Remove(998); err != nil {
+				b.Fatal(err)
+			}
 
+			const reservoirCap = 8192
 			perWorkerSamples := make([][]int64, raftStreams)
 			for i := range perWorkerSamples {
-				perWorkerSamples[i] = make([]int64, 0, 8192)
+				perWorkerSamples[i] = make([]int64, 0, reservoirCap)
 			}
 
 			var ready, raftWG, olapWG sync.WaitGroup
 			start := make(chan struct{})
 			stopOLAP := make(chan struct{})
-			var budget atomic.Int64
+			var (
+				budget        atomic.Int64
+				raftCompleted atomic.Int64
+				olapCompleted atomic.Int64
+				raftTimedStop atomic.Bool
+			)
 			errc := make(chan error, raftStreams+olapStreams)
 
 			for g := 1; g <= olapStreams; g++ {
@@ -1093,6 +1133,9 @@ func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
 							errc <- err
 							return
 						}
+						if !raftTimedStop.Load() {
+							olapCompleted.Add(1)
+						}
 						if idx > 8 && idx%8 == 0 {
 							if err := st.SetFloor(stream, idx-4, nil); err != nil {
 								errc <- err
@@ -1109,6 +1152,8 @@ func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
 				go func(workerIdx int, stream uint64) {
 					defer raftWG.Done()
 					samples := perWorkerSamples[workerIdx]
+					rng := uint64(workerIdx+1) * 0x9e3779b97f4a7c15
+					var seen uint64
 					var entBuf [1]Entry
 					entBuf[0] = Entry{Epoch: 1, Payload: raftPayload}
 					ready.Done()
@@ -1120,8 +1165,20 @@ func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
 							errc <- err
 							return
 						}
-						if len(samples) < cap(samples) {
-							samples = append(samples, time.Since(t0).Nanoseconds())
+						lat := time.Since(t0).Nanoseconds()
+						raftCompleted.Add(1)
+						seen++
+						if len(samples) < reservoirCap {
+							samples = append(samples, lat)
+						} else {
+							// Deterministic xorshift64* Algorithm R reservoir sample
+							// so p50/p99 represent the entire timed window uniformly.
+							rng ^= rng >> 12
+							rng ^= rng << 25
+							rng ^= rng >> 27
+							if j := (rng * 0x2545f4914f6cdd1d) % seen; j < reservoirCap {
+								samples[j] = lat
+							}
 						}
 						if idx > 32 && idx%16 == 0 {
 							if err := st.SetFloor(stream, idx-16, nil); err != nil {
@@ -1139,7 +1196,9 @@ func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
 			b.ResetTimer()
 			close(start)
 			raftWG.Wait()
+			raftTimedStop.Store(true)
 			b.StopTimer()
+			elapsed := b.Elapsed()
 			close(stopOLAP)
 			olapWG.Wait()
 
@@ -1147,6 +1206,14 @@ func BenchmarkAppendMixedRaftAndOLAP(b *testing.B) {
 			case err := <-errc:
 				b.Fatal(err)
 			default:
+			}
+
+			if secs := elapsed.Seconds(); secs > 0 {
+				raftMBs := float64(raftCompleted.Load()*raftRecBytes) / secs / 1e6
+				olapMBs := float64(olapCompleted.Load()*olapRecBytes) / secs / 1e6
+				b.ReportMetric(raftMBs, "raft-MB/s")
+				b.ReportMetric(olapMBs, "olap-MB/s")
+				b.ReportMetric(raftMBs+olapMBs, "total-MB/s")
 			}
 
 			var merged []int64
@@ -1465,5 +1532,112 @@ func BenchmarkIntrospectionHighStreamCount(b *testing.B) {
 				b.Fatalf("ReclaimBlockers = (len=%d, sealed=%d, err=%v)", len(dst), sealedN, err)
 			}
 		}
+	})
+}
+
+// BenchmarkConcurrentHotReads prices non-tail Epoch and Entries hot-cache
+// reads solo vs across 8 concurrent readers on distinct streams under
+// index.mu.RLock without inner cache-mutex serialization.
+//
+//gofresh:pure
+func BenchmarkConcurrentHotReads(b *testing.B) {
+	const (
+		nStreams = 8
+		nPerStr  = 512
+	)
+	st := benchOpen(b, benchDir(b), Options{
+		SegmentSize:   16 << 20,
+		CacheBytes:    16 << 20,
+		UnsafeNoFsync: true,
+	})
+	pl := make([]byte, 64)
+	batch := make([]Entry, 64)
+	for g := uint64(1); g <= nStreams; g++ {
+		for base := 0; base < nPerStr; base += len(batch) {
+			for k := range batch {
+				batch[k] = Entry{Index: uint64(base + k + 1), Epoch: 1, Payload: pl}
+			}
+			if err := st.Append(g, batch, nil, Durable); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	b.Run("epoch-solo", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			// Probe non-tail indices [2..nPerStr-1] so every read hits entryCache.get.
+			idx := uint64(i%(nPerStr-2) + 2)
+			if ep, err := st.Epoch(1, idx); err != nil || ep != 1 {
+				b.Fatalf("Epoch = (%d, %v)", ep, err)
+			}
+		}
+	})
+
+	b.Run("epoch-readers-8", func(b *testing.B) {
+		b.ReportAllocs()
+		var ready, wg sync.WaitGroup
+		start := make(chan struct{})
+		var budget atomic.Int64
+		for r := 1; r <= nStreams; r++ {
+			ready.Add(1)
+			wg.Add(1)
+			go func(stream uint64) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				for i := 0; budget.Add(1) <= int64(b.N); i++ {
+					idx := uint64(i%(nPerStr-2) + 2)
+					if ep, err := st.Epoch(stream, idx); err != nil || ep != 1 {
+						panic(fmt.Sprintf("Epoch(%d, %d) = (%d, %v)", stream, idx, ep, err))
+					}
+				}
+			}(uint64(r))
+		}
+		ready.Wait()
+		b.ResetTimer()
+		close(start)
+		wg.Wait()
+		b.StopTimer()
+	})
+
+	const entriesWindow = 16
+	b.Run("entries-solo", func(b *testing.B) {
+		b.SetBytes(int64(entriesWindow) * entStoredSize(Entry{Payload: pl}))
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			lo := uint64(i%(nPerStr-entriesWindow) + 1)
+			if es, err := st.Entries(1, lo, lo+entriesWindow, math.MaxInt64); err != nil || len(es) != entriesWindow {
+				b.Fatalf("Entries = (%d, %v)", len(es), err)
+			}
+		}
+	})
+
+	b.Run("entries-readers-8", func(b *testing.B) {
+		b.SetBytes(int64(entriesWindow) * entStoredSize(Entry{Payload: pl}))
+		b.ReportAllocs()
+		var ready, wg sync.WaitGroup
+		start := make(chan struct{})
+		var budget atomic.Int64
+		for r := 1; r <= nStreams; r++ {
+			ready.Add(1)
+			wg.Add(1)
+			go func(stream uint64) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				for i := 0; budget.Add(1) <= int64(b.N); i++ {
+					lo := uint64(i%(nPerStr-entriesWindow) + 1)
+					if es, err := st.Entries(stream, lo, lo+entriesWindow, math.MaxInt64); err != nil || len(es) != entriesWindow {
+						panic(fmt.Sprintf("Entries(%d, %d) = (%d, %v)", stream, lo, len(es), err))
+					}
+				}
+			}(uint64(r))
+		}
+		ready.Wait()
+		b.ResetTimer()
+		close(start)
+		wg.Wait()
+		b.StopTimer()
 	})
 }

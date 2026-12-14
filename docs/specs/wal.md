@@ -977,7 +977,11 @@ prewarm_served + warm_stalls`:
 - `flushes`, `appends`, `bytes_written`, `live_bytes`, `segments`,
   `pool_depth`, `rotations`, `recycles`, `prewarm_served`,
   `warm_stalls`, `flush_duration_ema`, `flush_in_flight_age`,
-  `last_wave`, `cold_scans`, `cache_bytes`, `cache_budget`, `scrubs`,
+  `last_wave`, `cold_scans`, `cache_bytes` (the store-wide retained
+  entry-cache capacity charge — counting full payload backing slabs
+  once, full ring backing slices including unused slots, reusable idle
+  containers, and cache-controlled bookkeeping, never exceeding
+  `cache_budget` after any mutation), `cache_budget`, `scrubs`,
   `scrub_bytes`, `scrub_findings`, `reclaim_failures` and
   `reclaim_error_active` (with the most recent original post-commit
   reclamation cleanup error cause retained alongside the monotone
@@ -993,8 +997,9 @@ segments exist and defaults to `64 MiB`, `DefaultSegmentSize`, on
 creation, with a `256`-byte `MinSegmentSize` lower bound and upfront
 zero-mutation `ErrSegmentSizeMismatch` refusal when a non-zero value
 disagrees with a valid surviving store), sync mode, pre-warming, pool
-depth (`0` defaults to `4`; `< 0` disables pooling), entry-cache
-budget (`0` defaults to `16 MiB`; `< 0` disables caching), the scrub
+depth (`0` defaults to `4`; `< 0` disables pooling), store-wide
+entry-cache retained-capacity budget (`0` defaults to `16 MiB`; `< 0`
+disables caching), the scrub
 cadence (zero = no background scrub; the pass stays callable either
 way, REQ-wal-scrub), the optional encryption key (`len == 0` =
 unencrypted, `len == 32` = encrypted, any other length refuses with

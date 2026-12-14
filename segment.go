@@ -131,9 +131,11 @@ type Options struct {
 	NoFullFsync bool
 	// FS overrides the filesystem seam (nil = the real filesystem).
 	FS FS
-	// CacheBytes bounds the entry cache (the hot tail served from
-	// memory, while everything else cold-reads from segments). 0 = default
-	// 16MiB, and <0 disables the cache entirely (every read goes cold).
+	// CacheBytes caps the entry cache's store-wide retained capacity (the hot
+	// tail served from memory, counting full payload backing slabs, ring backing
+	// slices, reusable idle containers, and cache bookkeeping, while everything
+	// else cold-reads from segments). 0 = default 16 MiB, and < 0 disables the
+	// cache entirely (every read goes cold).
 	CacheBytes int64
 	// ScrubEvery runs the background integrity scrub at this cadence, where
 	// <= 0 disables background scrubs while
@@ -332,15 +334,31 @@ type segments struct {
 	flushState atomic.Uint64
 }
 
-// segReadPins coordinates cold-read segment file pins and per-segment
-// cached read-only File handles with prefix-only segment reclamation
-// (removeDeletable) and Close. Lock order: {segments.mu, index.mu} ->
-// segReadPins.mu (segReadPins is a leaf).
+const maxCachedReadFiles = 24
+
+type cachedReadFile struct {
+	seg     int
+	f       File
+	readers int
+	stamp   uint64
+	evicted bool
+}
+
+// segReadPins coordinates cold-read segment file pins and bounded LRU cached
+// read-only File handles with prefix-only segment reclamation
+// (removeDeletable) and Close. Logical segment existence pins (refs) are
+// decoupled from open File handle leases (cachedReadFile.readers), so
+// multi-segment snapshots such as ScanLive never hold open file descriptors on
+// segments they are not actively reading. Lock order: {segments.mu, index.mu}
+// -> segReadPins.mu (segReadPins is a leaf).
 type segReadPins struct {
 	mu             sync.Mutex
 	cond           *sync.Cond
 	refs           map[int]int
-	files          map[int]File
+	files          map[int]*cachedReadFile
+	fileClock      uint64
+	maxFiles       int
+	closingFiles   int
 	closing        bool
 	minLiveSeq     int
 	waiters        int
@@ -352,7 +370,7 @@ type segReadPins struct {
 func (p *segReadPins) init() {
 	p.cond = sync.NewCond(&p.mu)
 	p.refs = map[int]int{}
-	p.files = map[int]File{}
+	p.files = map[int]*cachedReadFile{}
 }
 
 func (p *segReadPins) tryAcquire(seg int) bool {
@@ -402,37 +420,110 @@ func (p *segReadPins) release(seg int) {
 	p.mu.Unlock()
 }
 
-// openCachedRead returns a cached read-only File for a pinned segment,
-// opening and caching one on demand outside p.mu. If the segment was fenced
-// or the store began closing while OpenRead was in flight (the caller's pin
-// still keeps the file on disk until release), ownClose is true so the
-// caller closes f upon completing its scan rather than caching it.
-func (p *segReadPins) openCachedRead(fsys FS, dir string, seg int) (f File, ownClose bool, err error) {
+// acquireCachedRead returns a leased read-only File handle for a pinned
+// segment, evicting and closing any excess idle (readers == 0) LRU handles
+// before opening on demand outside p.mu, and accounting for detached handles
+// still mid-Close (closingFiles) so len(p.files) + p.closingFiles never
+// exceeds maxCachedReadFiles. If all slots are occupied by active readers or
+// in-flight closes, or the segment was fenced / store began closing while
+// OpenRead was in flight, an uncached ephemeral handle (evicted == true) is
+// returned so releaseCachedRead closes it immediately upon scan completion.
+func (p *segReadPins) acquireCachedRead(fsys FS, dir string, seg int) (*cachedReadFile, error) {
 	p.mu.Lock()
-	if f = p.files[seg]; f != nil {
+	if cf := p.files[seg]; cf != nil {
+		cf.readers++
+		p.fileClock++
+		cf.stamp = p.fileClock
 		p.mu.Unlock()
-		return f, false, nil
+		return cf, nil
+	}
+	limit := p.maxFiles
+	if limit <= 0 {
+		limit = maxCachedReadFiles
+	}
+	var victimBuf [4]File
+	victims := victimBuf[:0]
+	if !p.closing && seg >= p.minLiveSeq {
+		for len(p.files)+p.closingFiles >= limit {
+			var lru *cachedReadFile
+			for _, cand := range p.files {
+				if cand.readers == 0 && (lru == nil || cand.stamp < lru.stamp) {
+					lru = cand
+				}
+			}
+			if lru == nil {
+				break
+			}
+			delete(p.files, lru.seg)
+			lru.evicted = true
+			victims = append(victims, lru.f)
+		}
+		p.closingFiles += len(victims)
 	}
 	p.mu.Unlock()
+	if len(victims) > 0 {
+		p.closeDetachedFiles(victims)
+	}
 
-	f, err = fsys.OpenRead(segFilePath(dir, seg))
+	f, err := fsys.OpenRead(segFilePath(dir, seg))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
 	p.mu.Lock()
 	if p.closing || seg < p.minLiveSeq {
 		p.mu.Unlock()
-		return f, true, nil
+		return &cachedReadFile{seg: seg, f: f, readers: 1, evicted: true}, nil
 	}
 	if existing := p.files[seg]; existing != nil {
+		existing.readers++
+		p.fileClock++
+		existing.stamp = p.fileClock
 		p.mu.Unlock()
 		_ = f.Close()
-		return existing, false, nil
+		return existing, nil
 	}
-	p.files[seg] = f
+	limit = p.maxFiles
+	if limit <= 0 {
+		limit = maxCachedReadFiles
+	}
+	if len(p.files)+p.closingFiles < limit {
+		p.fileClock++
+		cf := &cachedReadFile{seg: seg, f: f, readers: 1, stamp: p.fileClock}
+		p.files[seg] = cf
+		p.mu.Unlock()
+		return cf, nil
+	}
 	p.mu.Unlock()
-	return f, false, nil
+	return &cachedReadFile{seg: seg, f: f, readers: 1, evicted: true}, nil
+}
+
+func (p *segReadPins) closeDetachedFiles(files []File) {
+	if len(files) == 0 {
+		return
+	}
+	for _, f := range files {
+		_ = f.Close()
+	}
+	p.mu.Lock()
+	p.closingFiles -= len(files)
+	if p.closingFiles == 0 && p.waiters > 0 {
+		p.cond.Broadcast()
+	}
+	p.mu.Unlock()
+}
+
+func (p *segReadPins) releaseCachedRead(cf *cachedReadFile) {
+	if cf == nil {
+		return
+	}
+	p.mu.Lock()
+	cf.readers--
+	closeNow := cf.readers == 0 && cf.evicted
+	p.mu.Unlock()
+	if closeNow {
+		_ = cf.f.Close()
+	}
 }
 
 func (p *segReadPins) closeAll() {
@@ -440,19 +531,28 @@ func (p *segReadPins) closeAll() {
 	p.closing = true
 	p.minDeferredSeq = 0
 	p.deferFenceSeq = 0
-	for len(p.refs) > 0 {
-		p.waiters++
-		p.cond.Wait()
-		p.waiters--
-	}
-	var out []File
-	for seg, f := range p.files {
-		out = append(out, f)
-		delete(p.files, seg)
-	}
-	p.mu.Unlock()
-	for _, f := range out {
-		_ = f.Close()
+	for {
+		for len(p.refs) > 0 || p.closingFiles > 0 {
+			p.waiters++
+			p.cond.Wait()
+			p.waiters--
+		}
+		if len(p.files) == 0 {
+			p.mu.Unlock()
+			return
+		}
+		out := make([]File, 0, len(p.files))
+		for seg, cf := range p.files {
+			delete(p.files, seg)
+			cf.evicted = true
+			if cf.readers == 0 {
+				out = append(out, cf.f)
+			}
+		}
+		p.closingFiles += len(out)
+		p.mu.Unlock()
+		p.closeDetachedFiles(out)
+		p.mu.Lock()
 	}
 }
 
@@ -468,12 +568,16 @@ func (p *segReadPins) minPinnedBeforeLocked(limitSeq int) int {
 
 func (p *segReadPins) takeFilesBeforeLocked(limitSeq int) []File {
 	var out []File
-	for seg, f := range p.files {
+	for seg, cf := range p.files {
 		if seg < limitSeq {
-			out = append(out, f)
 			delete(p.files, seg)
+			cf.evicted = true
+			if cf.readers == 0 {
+				out = append(out, cf.f)
+			}
 		}
 	}
+	p.closingFiles += len(out)
 	return out
 }
 
@@ -1147,18 +1251,18 @@ func scan(data []byte, segEpoch, recSeq, seed uint64, ciph *xaesCipher, onAppend
 	}
 }
 
-// segOp is one buffered fold operation, in record order within its
-// segment: parallel sealed-segment scans buffer their folds so the
-// apply runs strictly in seq-then-chain order — the
-// observable fold is sequential, only reading and digest verification
-// parallelize.
+// segOp is one pointer-free (noscan, 72-byte) buffered fold operation, in
+// record order within its segment: multi-segment parallel sealed scans buffer
+// their folds so the apply runs strictly in seq-then-chain order while rare
+// cell values and floor/install metadata live in side slices on segScan.
 type segOp struct {
 	kind      byte // 'a' append, 'f' floor, 't' tombstone, 's' seal, 'i' install
 	hasCell   bool
 	skipCache bool
 	hasEnts   bool
-	entStart  int // slice offset into segScan.entsSlab when entLen > 0
-	entLen    int
+	auxIdx    int32 // index into segScan.cells ('a' with hasCell) or segScan.metas ('f'/'i'), or -1
+	entStart  int32 // slice offset into segScan.entsSlab / segScan.slabsSlab when entLen > 0
+	entLen    int32
 	stream    uint64
 	off       int64  // record-area offset (append)
 	seed      uint64 // chain seed (append) or index (floor/install)
@@ -1166,9 +1270,6 @@ type segOp struct {
 	loIdx     uint64 // first entry index (append when hasEnts)
 	hiIdx     uint64 // last entry index (append when hasEnts)
 	lastEpoch uint64 // last entry epoch (append when hasEnts)
-	rev       uint64 // cell revision (append when hasCell)
-	cell      Cell   // cell value (append when hasCell)
-	meta      []byte // floor/install metadata
 }
 
 // segScan is one sealed segment's parallel scan result: its ordered
@@ -1177,12 +1278,15 @@ type segOp struct {
 // judged at apply time in seq order, so refusal stays deterministic
 // regardless of worker completion order.
 type segScan struct {
-	valid    int
-	chain    uint64
-	recCount uint64
-	ops      []segOp
-	entsSlab []Entry
-	err      error
+	valid     int
+	chain     uint64
+	recCount  uint64
+	ops       []segOp
+	entsSlab  []Entry
+	slabsSlab []*cacheSlab
+	cells     []replayCell
+	metas     [][]byte
+	err       error
 }
 
 // scanSealed reads and verifies one sealed segment — speculative read,
@@ -1244,6 +1348,16 @@ func walkActivePrefix(ctx context.Context, fs FS, p string, seq int, activeEnd, 
 }
 
 func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, exactStop int64, sealed bool, ciph *xaesCipher, bufScratch *[]byte,
+	onAppend func(appendRec, int64, uint64, uint64) error,
+	onFloor func(floorRec) error,
+	onTombstone, onSeal func(uint64) error,
+	onInstall func(installRec) error) (int, uint64, uint64, error) {
+	return walkSegmentPrefixHint(ctx, fs, p, seq, maxSize, exactStop, sealed, ciph, bufScratch, nil,
+		onAppend, onFloor, onTombstone, onSeal, onInstall)
+}
+
+func walkSegmentPrefixHint(ctx context.Context, fs FS, p string, seq int, maxSize, exactStop int64, sealed bool, ciph *xaesCipher, bufScratch *[]byte,
+	onRecordSpan func(int64),
 	onAppend func(appendRec, int64, uint64, uint64) error,
 	onFloor func(floorRec) error,
 	onTombstone, onSeal func(uint64) error,
@@ -1342,6 +1456,9 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 	var fh []byte
 	var valid int
 	var chain, recCount uint64
+	if onRecordSpan != nil && (specEOF || int64(sn) >= min(need, int64(replayChunk))) {
+		onRecordSpan(sealPt - headerLen)
+	}
 
 	if specEOF || int64(sn) >= need {
 		if sealed && int64(sn) > sealPt {
@@ -1482,30 +1599,45 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 	return valid, chain, recCount, nil
 }
 
-func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, fill bool, admitLimit int64, bufScratch *[]byte, sc *segScan) *segScan {
+func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, fill bool, cacheBytes, admitLimit int64, payChunkCap int, bufScratch *[]byte, sc *segScan) *segScan {
 	if sc == nil {
 		sc = &segScan{}
 	}
-	var payArena []byte
-	payChunkCap := 0
-	if fill && admitLimit > 0 {
-		payChunkCap = int(min(int64(maxStreamSlabCap), max(admitLimit, int64(inlineCacheSlabLimit))))
+	var payArena *cacheSlab
+	var recordSpan int64
+	sizedFromSample := false
+	pushOp := func(op segOp, curOff int64) {
+		if !sizedFromSample && len(sc.ops) == 64 && recordSpan > curOff && curOff > 0 {
+			sizedFromSample = true
+			avg := max(curOff/64, 24)
+			est := int(min(recordSpan/avg+64, 1<<20))
+			if est > cap(sc.ops) {
+				grown := make([]segOp, len(sc.ops), est)
+				copy(grown, sc.ops)
+				sc.ops = grown
+			}
+		}
+		sc.ops = append(sc.ops, op)
 	}
-	valid, chain, recCount, err := walkSegmentPrefix(ctx, fs, p, seq, maxSize, 0, true, ciph, bufScratch,
+	valid, chain, recCount, err := walkSegmentPrefixHint(ctx, fs, p, seq, maxSize, 0, true, ciph, bufScratch,
+		func(span int64) { recordSpan = span },
 		func(r appendRec, off int64, seed, recSeq uint64) error {
-			// Detach from the scan buffer: payloads survive only for
-			// batches admitted by the tail cache, whereas non-cached segments
-			// and oversized batches retain only index bounds and final epoch
-			// (avoiding both entry-slice and payload allocations during Open()).
+			// Detach from the scan buffer: payloads survive only for batches
+			// admitted by the tail cache, whereas non-cached segments and
+			// oversized batches retain only index bounds and final epoch
+			// (avoiding both entry-slice and payload allocations during Open).
 			op := segOp{
 				kind:    'a',
 				stream:  r.stream,
 				hasCell: r.hasCell,
-				cell:    r.cell,
-				rev:     r.rev,
+				auxIdx:  -1,
 				off:     off,
 				seed:    seed,
 				recSeq:  recSeq,
+			}
+			if r.hasCell {
+				op.auxIdx = int32(len(sc.cells))
+				sc.cells = append(sc.cells, replayCell{cell: r.cell, rev: r.rev})
 			}
 			if len(r.ents) > 0 {
 				op.hasEnts = true
@@ -1513,7 +1645,8 @@ func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ci
 				last := r.ents[len(r.ents)-1]
 				op.hiIdx = last.Index
 				op.lastEpoch = last.Epoch
-				doDetach := fill && admitLimit > 0 && batchCacheCost(r.ents) <= admitLimit
+				canSlice := int64(len(sc.entsSlab))+int64(len(r.ents)) <= math.MaxInt32
+				doDetach := fill && admitLimit > 0 && canSlice && batchCacheCost(r.ents, cacheBytes) <= admitLimit
 				if fill && !doDetach {
 					op.skipCache = true
 				}
@@ -1521,34 +1654,34 @@ func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ci
 					base := len(sc.entsSlab)
 					sc.entsSlab = append(sc.entsSlab, r.ents...)
 					ents := sc.entsSlab[base:len(sc.entsSlab):len(sc.entsSlab)]
-					slabBytes := 0
-					for k := range ents {
-						slabBytes += len(ents[k].Payload)
-					}
-					detachPayloadsArena(ents, slabBytes, &payArena, payChunkCap)
-					op.entStart = base
-					op.entLen = len(ents)
+					sc.slabsSlab = packDetachedPayloads(ents, sc.slabsSlab, &payArena, payChunkCap)
+					op.entStart = int32(base)
+					op.entLen = int32(len(ents))
 				}
 			}
-			sc.ops = append(sc.ops, op)
+			pushOp(op, off)
 			return nil
 		},
 		func(c floorRec) error {
 			meta := append(make([]byte, 0, len(c.meta)), c.meta...)
-			sc.ops = append(sc.ops, segOp{kind: 'f', stream: c.stream, seed: c.index, recSeq: c.epoch, meta: meta})
+			idx := int32(len(sc.metas))
+			sc.metas = append(sc.metas, meta)
+			pushOp(segOp{kind: 'f', stream: c.stream, auxIdx: idx, seed: c.index, recSeq: c.epoch}, 0)
 			return nil
 		},
 		func(stream uint64) error {
-			sc.ops = append(sc.ops, segOp{kind: 't', stream: stream})
+			pushOp(segOp{kind: 't', auxIdx: -1, stream: stream}, 0)
 			return nil
 		},
 		func(stream uint64) error {
-			sc.ops = append(sc.ops, segOp{kind: 's', stream: stream})
+			pushOp(segOp{kind: 's', auxIdx: -1, stream: stream}, 0)
 			return nil
 		},
 		func(r installRec) error {
 			meta := append(make([]byte, 0, len(r.meta)), r.meta...)
-			sc.ops = append(sc.ops, segOp{kind: 'i', stream: r.stream, seed: r.index, recSeq: r.epoch, meta: meta})
+			idx := int32(len(sc.metas))
+			sc.metas = append(sc.metas, meta)
+			pushOp(segOp{kind: 'i', stream: r.stream, auxIdx: idx, seed: r.index, recSeq: r.epoch}, 0)
 			return nil
 		})
 	if err != nil {
@@ -1561,67 +1694,117 @@ func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ci
 	return sc
 }
 
-// applyOp folds one buffered record into the replay state — byte for
-// byte the fold live writes perform, in the order the segment holds.
-// detached says the op's payloads and meta are already owned (a
-// parallel scan detached them), whereas the final segment's streaming path
-// passes false and the retention points copy here instead.
-func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMeta, seq int, fill bool, admitLimit int64, detached bool, ents []Entry, op segOp) {
+func foldReplayAppendMeta(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMeta, seq int, fill bool, cacheBytes, admitLimit int64,
+	stream uint64, hasEnts bool, loIdx, hiIdx, lastEpoch uint64, ents []Entry, slabs []*cacheSlab, skipCache bool,
+	hasCell bool, cell Cell, rev uint64, off int64, seed, recSeq uint64) {
+	if hasEnts {
+		loc := recLoc{
+			seg: seq, off: headerLen + off, seed: seed, recSeq: recSeq,
+		}
+		if fill {
+			skip := skipCache
+			if slabs == nil && (admitLimit <= 0 || batchCacheCost(ents, cacheBytes) > admitLimit) {
+				skip = true
+			}
+			if skip {
+				ix.noteAppendMeta(stream, loIdx, hiIdx, lastEpoch, loc, true)
+			} else if slabs != nil {
+				ix.noteAppendPreDetached(stream, ents, slabs, loc)
+			} else {
+				ix.commitAppend(stream, ents, loc, nil, 0)
+			}
+		} else {
+			ix.noteAppendMeta(stream, loIdx, hiIdx, lastEpoch, loc, false)
+		}
+	}
+	if hasCell {
+		cur, had := cellsRS[stream]
+		if !had || rev > cur.rev {
+			cellsRS[stream] = replayCell{cell: cell, rev: rev}
+		}
+	}
+	var touch writeTouch
+	touch.stream = stream
+	if hasEnts {
+		touch.lastIdx = hiIdx
+	}
+	if hasCell {
+		touch.hasCell = true
+		touch.cellRev = rev
+	}
+	if touch.lastIdx > 0 || touch.hasCell {
+		applyCoreTouch(meta, &s.stream(stream).cur, touch)
+	}
+}
+
+func foldReplayStreamingAppend(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMeta, seq int, fill bool, cacheBytes, admitLimit int64, r appendRec, off int64, seed, recSeq uint64) {
+	var hasEnts bool
+	var loIdx, hiIdx, lastEpoch uint64
+	if len(r.ents) > 0 {
+		hasEnts = true
+		loIdx = r.ents[0].Index
+		last := r.ents[len(r.ents)-1]
+		hiIdx = last.Index
+		lastEpoch = last.Epoch
+	}
+	foldReplayAppendMeta(s, ix, cellsRS, meta, seq, fill, cacheBytes, admitLimit,
+		r.stream, hasEnts, loIdx, hiIdx, lastEpoch, r.ents, nil, false,
+		r.hasCell, r.cell, r.rev, off, seed, recSeq)
+}
+
+func foldReplayFloor(s *segments, ix *index, meta *segMeta, stream, index, epoch uint64, floorMeta []byte) {
+	ix.noteFloor(stream, index, epoch, floorMeta)
+	applyCoreTouch(meta, &s.stream(stream).cur, writeTouch{stream: stream, floorIdx: index})
+}
+
+func foldReplayTombstone(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMeta, seq int, stream uint64) {
+	ix.removeStream(stream, seq)
+	delete(cellsRS, stream)
+	st := s.stream(stream)
+	*st = streamState{}
+	applyCoreTouch(meta, &st.cur, writeTouch{stream: stream, tombstone: true})
+}
+
+func foldReplaySeal(s *segments, ix *index, meta *segMeta, stream uint64) {
+	ix.noteSeal(stream)
+	applyCoreTouch(meta, &s.stream(stream).cur, writeTouch{stream: stream, seal: true})
+}
+
+func foldReplayInstall(s *segments, ix *index, meta *segMeta, stream, index, epoch uint64, installMeta []byte) {
+	ix.noteInstall(stream, index, epoch, installMeta)
+	applyCoreTouch(meta, &s.stream(stream).cur, writeTouch{stream: stream, floorIdx: index})
+}
+
+// applyOp folds one buffered record from a parallel sealed scan into replay
+// state — byte for byte the fold live writes and streaming replay perform.
+func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMeta, seq int, fill bool, cacheBytes, admitLimit int64, sc *segScan, op segOp) {
 	switch op.kind {
 	case 'a':
-		if op.hasEnts {
-			loc := recLoc{
-				seg: seq, off: headerLen + op.off, seed: op.seed, recSeq: op.recSeq,
-			}
-			if fill {
-				skip := op.skipCache
-				if !detached && (admitLimit <= 0 || batchCacheCost(ents) > admitLimit) {
-					skip = true
-				}
-				if skip {
-					ix.noteAppendMeta(op.stream, op.loIdx, op.hiIdx, op.lastEpoch, loc, true)
-				} else if detached {
-					ix.noteAppend(op.stream, ents, loc, true)
-				} else {
-					ix.commitAppend(op.stream, ents, loc, nil, 0, true, false)
-				}
-			} else {
-				ix.noteAppendMeta(op.stream, op.loIdx, op.hiIdx, op.lastEpoch, loc, false)
-			}
+		var (
+			ents  []Entry
+			slabs []*cacheSlab
+			rc    replayCell
+		)
+		if op.entLen > 0 {
+			start := int(op.entStart)
+			end := start + int(op.entLen)
+			ents = sc.entsSlab[start:end]
+			slabs = sc.slabsSlab[start:end]
 		}
 		if op.hasCell {
-			cur, had := cellsRS[op.stream]
-			if !had || op.rev > cur.rev {
-				cellsRS[op.stream] = replayCell{cell: op.cell, rev: op.rev}
-			}
+			rc = sc.cells[op.auxIdx]
 		}
-		var touch writeTouch
-		touch.stream = op.stream
-		if op.hasEnts {
-			touch.lastIdx = op.hiIdx
-		}
-		if op.hasCell {
-			touch.hasCell = true
-			touch.cellRev = op.rev
-		}
-		if touch.lastIdx > 0 || touch.hasCell {
-			applyCoreTouch(meta, &s.stream(op.stream).cur, touch)
-		}
+		foldReplayAppendMeta(s, ix, cellsRS, meta, seq, fill, cacheBytes, admitLimit,
+			op.stream, op.hasEnts, op.loIdx, op.hiIdx, op.lastEpoch, ents, slabs, op.skipCache,
+			op.hasCell, rc.cell, rc.rev, op.off, op.seed, op.recSeq)
 	case 'f':
-		ix.noteFloor(op.stream, op.seed, op.recSeq, op.meta)
-		applyCoreTouch(meta, &s.stream(op.stream).cur, writeTouch{stream: op.stream, floorIdx: op.seed})
-	case 't': // tombstone: prior records are dead
-		ix.removeStream(op.stream, seq)
-		delete(cellsRS, op.stream)
-		st := s.stream(op.stream)
-		*st = streamState{}
-		applyCoreTouch(meta, &st.cur, writeTouch{stream: op.stream, tombstone: true})
-	case 's': // seal: the stream refuses appends
-		ix.noteSeal(op.stream)
-		applyCoreTouch(meta, &s.stream(op.stream).cur, writeTouch{stream: op.stream, seal: true})
-	case 'i': // install: floor past last with metadata
-		ix.noteInstall(op.stream, op.seed, op.recSeq, op.meta)
-		applyCoreTouch(meta, &s.stream(op.stream).cur, writeTouch{stream: op.stream, floorIdx: op.seed})
+		foldReplayFloor(s, ix, meta, op.stream, op.seed, op.recSeq, sc.metas[op.auxIdx])
+	case 't':
+		foldReplayTombstone(s, ix, cellsRS, meta, seq, op.stream)
+	case 's':
+		foldReplaySeal(s, ix, meta, op.stream)
+	case 'i':
+		foldReplayInstall(s, ix, meta, op.stream, op.seed, op.recSeq, sc.metas[op.auxIdx])
 	}
 }
 
@@ -2098,8 +2281,45 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedS
 	}
 
 	admitLimit := cacheAdmitLimit(cacheBytes)
+	payChunkCap := streamSlabChunkCap(cacheBytes)
+	var singleSealedBuf []byte
 	var scanBufPool sync.Pool
-	if nSealed > 0 {
+	if nSealed == 1 {
+		// Single sealed segment: stream verified records directly into replay
+		// state without spawning worker goroutines or buffering intermediate
+		// segOps, reusing singleSealedBuf for the final segment below.
+		fill0 := cacheBytes > 0 && 0 >= fillFrom
+		meta0 := newSegMeta(seqs[0], paths[0])
+		valid0, chain0, recCount0, werr := walkSegmentPrefix(ctx, s.fs, paths[0], seqs[0], s.maxSize, 0, true, s.cipher, &singleSealedBuf,
+			func(r appendRec, off int64, seed, recSeq uint64) error {
+				foldReplayStreamingAppend(s, ix, cellsRS, meta0, seqs[0], fill0, cacheBytes, admitLimit, r, off, seed, recSeq)
+				return nil
+			},
+			func(c floorRec) error {
+				foldReplayFloor(s, ix, meta0, c.stream, c.index, c.epoch, c.meta)
+				return nil
+			},
+			func(stream uint64) error {
+				foldReplayTombstone(s, ix, cellsRS, meta0, seqs[0], stream)
+				return nil
+			},
+			func(stream uint64) error {
+				foldReplaySeal(s, ix, meta0, stream)
+				return nil
+			},
+			func(r installRec) error {
+				foldReplayInstall(s, ix, meta0, r.stream, r.index, r.epoch, r.meta)
+				return nil
+			})
+		if werr != nil {
+			return nil, false, false, false, werr
+		}
+		meta0.size = int64(headerLen + valid0)
+		s.liveBytes.Add(meta0.size)
+		s.sealed = append(s.sealed, meta0)
+		lastSealedChain = chain0
+		lastSealedRecCount = recCount0
+	} else if nSealed > 1 {
 		scans := make([]*segScan, nSealed)
 		done := make([]chan struct{}, nSealed)
 		for i := range done {
@@ -2161,7 +2381,7 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedS
 					bp := scanBufPool.Get().(*[]byte)
 					sc := segScanPool.Get().(*segScan)
 					fillSeg := cacheBytes > 0 && i >= fillFrom
-					scans[i] = scanSealed(ctx, s.fs, paths[i], seqs[i], s.maxSize, s.cipher, fillSeg, admitLimit, bp, sc)
+					scans[i] = scanSealed(ctx, s.fs, paths[i], seqs[i], s.maxSize, s.cipher, fillSeg, cacheBytes, admitLimit, payChunkCap, bp, sc)
 					if cap(*bp) <= maxRetainedScanBuf {
 						*bp = (*bp)[:0]
 						scanBufPool.Put(bp)
@@ -2182,11 +2402,7 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedS
 			meta := newSegMeta(seqs[i], paths[i])
 			fill := cacheBytes > 0 && i >= fillFrom
 			for _, op := range sc.ops {
-				var ents []Entry
-				if op.entLen > 0 {
-					ents = sc.entsSlab[op.entStart : op.entStart+op.entLen]
-				}
-				applyOp(s, ix, cellsRS, meta, seqs[i], fill, admitLimit, true, ents, op)
+				applyOp(s, ix, cellsRS, meta, seqs[i], fill, cacheBytes, admitLimit, sc, op)
 			}
 			meta.size = int64(headerLen + sc.valid)
 			s.liveBytes.Add(meta.size)
@@ -2196,11 +2412,15 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedS
 				lastSealedRecCount = sc.recCount
 			}
 			scans[i] = nil // free the ops before admitting the next worker
-			if cap(sc.ops) <= 65536 && cap(sc.entsSlab) <= 65536 {
-				clear(sc.ops)
-				sc.ops = sc.ops[:0]
+			if cap(sc.ops) <= 262144 && cap(sc.entsSlab) <= 65536 {
+				sc.ops = sc.ops[:0] // segOp is pointer-free (noscan)
 				clear(sc.entsSlab)
 				sc.entsSlab = sc.entsSlab[:0]
+				clear(sc.slabsSlab)
+				sc.slabsSlab = sc.slabsSlab[:0]
+				sc.cells = sc.cells[:0]
+				clear(sc.metas)
+				sc.metas = sc.metas[:0]
 				sc.valid = 0
 				sc.chain = 0
 				sc.recCount = 0
@@ -2229,7 +2449,9 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedS
 			specCap = int(diskSegSize + 1)
 		}
 		var spec []byte
-		if nSealed > 0 {
+		if nSealed == 1 && cap(singleSealedBuf) >= specCap {
+			spec = singleSealedBuf[:specCap]
+		} else if nSealed > 1 {
 			bp := scanBufPool.Get().(*[]byte)
 			if cap(*bp) >= specCap {
 				spec = (*bp)[:specCap]
@@ -2317,40 +2539,23 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedS
 			var valid int
 			valid, chain, recCount, tornTail, err = scanFinal(ctx, sf, uint64(seq), pHdr.rootSeed, s.cipher, spec[headerLen:], specEOF,
 				func(r appendRec, off int64, seed, recSeq uint64) error {
-					op := segOp{
-						kind:    'a',
-						stream:  r.stream,
-						hasCell: r.hasCell,
-						cell:    r.cell,
-						rev:     r.rev,
-						off:     off,
-						seed:    seed,
-						recSeq:  recSeq,
-					}
-					if len(r.ents) > 0 {
-						op.hasEnts = true
-						op.loIdx = r.ents[0].Index
-						last := r.ents[len(r.ents)-1]
-						op.hiIdx = last.Index
-						op.lastEpoch = last.Epoch
-					}
-					applyOp(s, ix, cellsRS, meta, seq, fillCache, admitLimit, false, r.ents, op)
+					foldReplayStreamingAppend(s, ix, cellsRS, meta, seq, fillCache, cacheBytes, admitLimit, r, off, seed, recSeq)
 					return nil
 				},
 				func(c floorRec) error {
-					applyOp(s, ix, cellsRS, meta, seq, fillCache, admitLimit, false, nil, segOp{kind: 'f', stream: c.stream, seed: c.index, recSeq: c.epoch, meta: c.meta})
+					foldReplayFloor(s, ix, meta, c.stream, c.index, c.epoch, c.meta)
 					return nil
 				},
 				func(stream uint64) error {
-					applyOp(s, ix, cellsRS, meta, seq, fillCache, admitLimit, false, nil, segOp{kind: 't', stream: stream})
+					foldReplayTombstone(s, ix, cellsRS, meta, seq, stream)
 					return nil
 				},
 				func(stream uint64) error {
-					applyOp(s, ix, cellsRS, meta, seq, fillCache, admitLimit, false, nil, segOp{kind: 's', stream: stream})
+					foldReplaySeal(s, ix, meta, stream)
 					return nil
 				},
 				func(r installRec) error {
-					applyOp(s, ix, cellsRS, meta, seq, fillCache, admitLimit, false, nil, segOp{kind: 'i', stream: r.stream, seed: r.index, recSeq: r.epoch, meta: r.meta})
+					foldReplayInstall(s, ix, meta, r.stream, r.index, r.epoch, r.meta)
 					return nil
 				})
 			_ = sf.Close()
@@ -3946,9 +4151,7 @@ func (s *segments) removeDeletable(report *pinReport, mustSync bool) (int64, int
 		filesToClose  []File
 	)
 	unpinnedCount, deferred, wakeCh, filesToClose = s.readPins.fenceUnpinnedPrefix(s.sealed[:victimCount])
-	for _, rf := range filesToClose {
-		_ = rf.Close()
-	}
+	s.readPins.closeDetachedFiles(filesToClose)
 	if unpinnedCount == 0 {
 		return 0, maxSealedSeq, nil
 	}

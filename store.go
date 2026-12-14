@@ -215,7 +215,7 @@ func (w *Store) appendSubmit(stream uint64, ents []Entry, cell *Cell, class Clas
 		return 0, false, err
 	}
 	if len(ents) > 0 || cell != nil {
-		w.ix.commitAppend(stream, ents, loc, cell, rev, true, false)
+		w.ix.commitAppend(stream, ents, loc, cell, rev)
 	}
 	return seq, class != Lazy, nil
 }

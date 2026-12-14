@@ -3,8 +3,9 @@
 // One [Store] multiplexes many independent uint64-identified record streams
 // onto a single physical chain of preallocated segment files. Appends from
 // different streams interleave on disk and share durability barriers
-// (fdatasync), segment warming, and bounded segment-pool recycling, paying the
-// cost of media flushes once per batch rather than once per stream.
+// (fdatasync), segment warming, bounded segment-pool recycling, and a
+// hard-budgeted store-wide hot-tail entry cache ([Options.CacheBytes]), paying
+// the cost of media flushes once per batch rather than once per stream.
 //
 // # Data Model
 //
