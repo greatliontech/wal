@@ -9,8 +9,10 @@ import (
 	"io"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -397,12 +399,17 @@ func (c *crashFS) Remove(name string) error {
 	return nil
 }
 
+func matchCrashGlob(pattern, name string) bool {
+	ok, err := path.Match(strings.ReplaceAll(pattern, `\`, "/"), strings.ReplaceAll(name, `\`, "/"))
+	return err == nil && ok
+}
+
 func (c *crashFS) globTest(pattern string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []string
 	for name := range c.names {
-		if ok, _ := filepath.Match(pattern, name); ok {
+		if matchCrashGlob(pattern, name) {
 			out = append(out, name)
 		}
 	}
@@ -2326,4 +2333,39 @@ func splitCellCandidate(base, next *ackedState, g uint64) *ackedState {
 		cgr.durW2 = igr.cell.Words[2]
 	}
 	return cand
+}
+
+func TestCrashFSGlobCrossPlatformSeparators(t *testing.T) {
+	disk := newCrashFS()
+	keys := []string{
+		"wal/0000000000000001.seg",
+		`wal\0000000000000002.pool`,
+		`wal\0000000000000003.seg`,
+		`wal\sub\0000000000000004.pool`,
+		`other\0000000000000005.pool`,
+	}
+	for _, k := range keys {
+		f, err := disk.Create(k)
+		if err != nil {
+			t.Fatalf("Create(%q): %v", k, err)
+		}
+		_ = f.Close()
+	}
+
+	gotPools := disk.globTest("wal/*.pool")
+	if len(gotPools) != 1 || gotPools[0] != `wal\0000000000000002.pool` {
+		t.Fatalf("globTest(wal/*.pool) = %v, want [wal\\0000000000000002.pool]", gotPools)
+	}
+	gotWinPools := disk.globTest(`wal\*.pool`)
+	if len(gotWinPools) != 1 || gotWinPools[0] != `wal\0000000000000002.pool` {
+		t.Fatalf("globTest(wal\\*.pool) = %v, want [wal\\0000000000000002.pool]", gotWinPools)
+	}
+	gotSegs := disk.globTest("wal/*.seg")
+	sort.Strings(gotSegs)
+	if len(gotSegs) != 2 || gotSegs[0] != "wal/0000000000000001.seg" || gotSegs[1] != `wal\0000000000000003.seg` {
+		t.Fatalf("globTest(wal/*.seg) = %v", gotSegs)
+	}
+	if bad := disk.globTest("wal/[*.pool"); len(bad) != 0 {
+		t.Fatalf("malformed glob pattern matched %v, want empty", bad)
+	}
 }

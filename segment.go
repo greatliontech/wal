@@ -1800,10 +1800,10 @@ func (s *segments) statsInto(st *Stats) {
 }
 
 func (s *segments) beginClose() (driver, deferReclaim bool) {
-	s.closed.Store(true)
 	s.sy.mu.Lock()
 	wasClosing := s.sy.closing
 	s.sy.closing = true
+	s.closed.Store(true)
 	driver = s.sy.compDriverOn
 	deferReclaim = s.sy.deferReclaimOn
 	if deferReclaim && !wasClosing {

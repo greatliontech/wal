@@ -747,17 +747,18 @@ func TestAsyncAppendCloseDrainsAcceptedAndPoisonsOnFailedFinalFlush(t *testing.T
 			// begins, so Close() parks on w.scrubSem BEFORE w.seg.close() runs.
 			st.scrubRan.Store(true)
 			st.scrubSem <- struct{}{}
+			scrubHeld := true
+			defer func() {
+				if scrubHeld {
+					<-st.scrubSem
+				}
+			}()
 			closed := make(chan error, 1)
 			go func() { closed <- st.Close() }()
-			deadline := time.Now().Add(5 * time.Second)
-			for !st.seg.closed.Load() {
-				if time.Now().After(deadline) {
-					<-st.scrubSem
-					t.Fatal("timed out waiting for Close to set s.closed")
-				}
-				runtime.Gosched()
+			waitClosingFlag(t, st)
+			if !st.seg.closed.Load() {
+				t.Fatal("sy.closing set before s.closed became visible")
 			}
-			time.Sleep(time.Millisecond)
 
 			// Release the straddling AppendAsync while Close() is STILL parked on
 			// scrubSem: shutdown has already begun, so registerCompletion must
@@ -765,6 +766,7 @@ func TestAsyncAppendCloseDrainsAcceptedAndPoisonsOnFailedFinalFlush(t *testing.T
 			// rather than queueing onto sy.comps for Close's final flush to ack nil.
 			close(releaseSync)
 			wg.Wait()
+			scrubHeld = false
 			<-st.scrubSem
 			closeErr := <-closed
 			if submitErr != nil {
@@ -2022,16 +2024,29 @@ func TestWaveFormationDeadlineBoundsTrickle(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	// Prime the flush EMA (~1ms): limit = EMA/8 = ~125us.
+	// Prime the flush EMA (~1ms on Unix; >=1ms tick on Windows).
 	if err := st.Append(1, []Entry{ent(1, 1, make([]byte, 64))}, nil, Durable); err != nil {
 		t.Fatalf("append: %v", err)
 	}
+	primedEMA := st.seg.flushEMA.Load()
 	st.seg.lastBatch.Store(8) // evident concurrency: the guard admits
+
+	// Control without trickle: quiet stability (512 polls) or the 500us
+	// deadline closes well below the 16384-poll backstop.
+	st.seg.flushEMA.Store(int64(400 * time.Millisecond))
+	if quietPolls, _ := st.seg.runWaveFormation(); quietPolls >= 16384 {
+		t.Fatalf("quiet waveFormation exhausted poll cap (%d)", quietPolls)
+	}
+	st.seg.flushEMA.Store(primedEMA)
+
 	stop := make(chan struct{})
+	ready := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() { // the trickle: growth on every poll, quiet never fires
 		defer wg.Done()
+		st.seg.writeSeq.Add(1)
+		close(ready)
 		for {
 			select {
 			case <-stop:
@@ -2042,16 +2057,75 @@ func TestWaveFormationDeadlineBoundsTrickle(t *testing.T) {
 			}
 		}
 	}()
-	t0 := time.Now()
-	st.seg.waveFormation()
-	el := time.Since(t0)
-	close(stop)
-	wg.Wait()
-	// Deadline exit: ~125us (+ scheduler slack). Cap exit under the
-	// contending trickle: >=3ms. The gate sits far from both.
-	if el > 1500*time.Microsecond {
-		t.Fatalf("formation ran %v under a continuous trickle; the deadline bound (~125us) did not close it", el)
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+	<-ready
+
+	checkDeadlineExit := func(label string, minBound, unixMaxBound time.Duration) {
+		t.Helper()
+		maxBound := unixMaxBound
+		if runtime.GOOS == "windows" {
+			// Go's runtime.nanotime1 on Windows reads KUSER_SHARED_DATA.InterruptTime,
+			// which advances in discrete 1.5625ms..15.625ms OS timer ticks; 25ms
+			// accommodates one full coarse tick while still refuting an unclamped
+			// 400ms/8 = 50ms window.
+			maxBound = 25 * time.Millisecond
+		}
+		const retryBudget = 750 * time.Millisecond
+		retryEnd := time.Now().Add(retryBudget)
+		attempts := 0
+		deadlineHits := 0
+		bestEl := time.Duration(math.MaxInt64)
+		bestPolls := 0
+		for time.Now().Before(retryEnd) {
+			// Ensure the trickle goroutine is actively scheduled before each sample
+			// so a descheduled M1 cannot burn attempts via quietPolls.
+			prev := st.seg.writeSeq.Load()
+			for st.seg.writeSeq.Load() == prev && time.Now().Before(retryEnd) {
+				runtime.Gosched()
+			}
+			attempts++
+			t0 := time.Now()
+			polls, byDeadline := st.seg.runWaveFormation()
+			el := time.Since(t0)
+			if !byDeadline {
+				continue
+			}
+			deadlineHits++
+			if polls <= 0 || polls > 16384 {
+				t.Fatalf("%s: deadline exit reported invalid poll count %d", label, polls)
+			}
+			if el < minBound {
+				t.Fatalf("%s: formation exited early after %v < min deadline %v", label, el, minBound)
+			}
+			if polls == 16384 {
+				// Boundary hit where deadline expired on the final iteration (n == 16383):
+				// retry so acceptance requires strictly fewer polls than capPolls.
+				continue
+			}
+			if el < bestEl {
+				bestEl = el
+				bestPolls = polls
+			}
+			if el <= maxBound {
+				return
+			}
+		}
+		if bestPolls > 0 {
+			t.Fatalf("%s: best sub-cap deadline exit across %d hits (%d attempts) took %v > max deadline bound %v (polls=%d)",
+				label, deadlineHits, attempts, bestEl, maxBound, bestPolls)
+		}
+		t.Fatalf("%s: waveFormation never closed via deadline exit across %d attempts in %v under trickle",
+			label, attempts, retryBudget)
 	}
+
+	checkDeadlineExit("primed-1ms", 0, 1500*time.Microsecond)
+	// Verify the 500us upper clamp (unclamped 400ms/8 = 50ms >> maxBound) and
+	// exact monotonic lower bound (el >= 500us whenever byDeadline is true).
+	st.seg.flushEMA.Store(int64(400 * time.Millisecond))
+	checkDeadlineExit("clamped-500us", 500*time.Microsecond, 2500*time.Microsecond)
 }
 
 // Keep the entire schedule inside the bubble. Arm faults only after Open's
@@ -2745,8 +2819,6 @@ func TestRotationSealSkipsCoveredFlushElection(t *testing.T) {
 	}
 }
 
-// If a concurrent rotation fails after clearing s.f = nil and latching poison
-// while removeDeletable is between Phase 1 sync and Phase 2 (or waiting for
 // If poison latches between SetFloor's initial sync(target) and Phase 2 of
 // removeDeletable (either via a failed rotation leaving s.f == nil or a failed
 // wave flush leaving s.f != nil), SetFloor must report the latched poison cause

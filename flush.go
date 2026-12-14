@@ -128,14 +128,18 @@ func (s *segments) compDriver() {
 // the flush it precedes — before lastBatch falls back to 1 and the
 // skip resumes.
 func (s *segments) waveFormation() {
+	s.runWaveFormation()
+}
+
+func (s *segments) runWaveFormation() (polls int, byDeadline bool) {
 	if s.pipe || s.sy.poisoned.Load() || s.closed.Load() {
-		return
+		return 0, false
 	}
 	// Read synced first: a rotation can publish a seal during formation,
 	// and writeSeq must be at least as high as the sampled watermark.
 	base := s.synced()
 	if pending := s.writeSeq.Load() - base; pending <= 1 && s.lastBatch.Load() <= 1 {
-		return
+		return 0, false
 	}
 	// Measured curve (8-group lockstep, ~5ms device flush): the
 	// deadline divisor is flat across EMA/4..EMA/16 (0.129-0.130
@@ -143,7 +147,7 @@ func (s *segments) waveFormation() {
 	// deadline is the fast-device and trickle bound.
 	limit := time.Duration(s.flushEMA.Load()) / 8
 	if limit <= 0 {
-		return // no observation yet: first flush runs eager
+		return 0, false // no observation yet: first flush runs eager
 	}
 	if limit > 500*time.Microsecond {
 		limit = 500 * time.Microsecond
@@ -169,18 +173,22 @@ func (s *segments) waveFormation() {
 	quiet := 0
 	for n := 0; n < capPolls; n++ {
 		runtime.Gosched()
-		if s.sy.poisoned.Load() || s.closed.Load() || !time.Now().Before(deadline) {
-			return
+		if s.sy.poisoned.Load() || s.closed.Load() {
+			return n + 1, false
+		}
+		if !time.Now().Before(deadline) {
+			return n + 1, true
 		}
 		cur := s.writeSeq.Load()
 		if cur == prev {
 			if quiet++; quiet >= quietPolls {
-				return
+				return n + 1, false
 			}
 			continue
 		}
 		prev, quiet = cur, 0
 	}
+	return capPolls, false
 }
 
 func (s *segments) synced() uint64 {

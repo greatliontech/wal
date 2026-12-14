@@ -1881,14 +1881,15 @@ func TestSequenceExhaustionBoundaryAndRecovery(t *testing.T) {
 	rf, _ := resDisk.Create(segFilePath("wal", maxSegSeq))
 	_, _ = rf.WriteAt(make([]byte, MinSegmentSize), 0)
 	_ = rf.Close()
-	sf, _ := resDisk.Create("wal/00000001.spare")
+	sparePath := filepath.Join("wal", "00000001.spare")
+	sf, _ := resDisk.Create(sparePath)
 	_, _ = sf.WriteAt([]byte("spare"), 0)
 	_ = sf.Close()
 	if _, err := Open(ctx, "wal", Options{FS: resDisk, SegmentSize: MinSegmentSize, UnsafeNoFsync: true}); !errors.Is(err, ErrSequenceExhausted) {
 		t.Fatalf("Open with only residue at maxSegSeq = %v, want ErrSequenceExhausted", err)
 	}
 	_, hasRes := resDisk.names[segFilePath("wal", maxSegSeq)]
-	_, hasSpare := resDisk.names["wal/00000001.spare"]
+	_, hasSpare := resDisk.names[sparePath]
 	if !hasRes || !hasSpare {
 		t.Fatal("ErrSequenceExhausted on Open mutated residue or spare files")
 	}
