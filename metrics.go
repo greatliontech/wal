@@ -72,6 +72,16 @@ type Metrics struct {
 	Scrubs        int64
 	ScrubBytes    int64
 	ScrubFindings int64
+	// wal.reclaim_failures (counter) / wal.reclaim_error_active (gauge, 0/1)
+	// with the most recent original cause: retryable post-commit segment-to-pool
+	// rename or segment-unlink cleanup failures (immediate and deferred passes
+	// alike). ReclaimFailures and LastReclaimError persist for the store's
+	// lifetime (including after a successful retry and after Close), while
+	// ReclaimErrorActive clears once a subsequent pass resolves the blocked
+	// cleanup. Reader-pin deferral is not a failure.
+	ReclaimFailures    int64
+	ReclaimErrorActive bool
+	LastReclaimError   error
 	// wal.poisoned (gauge, 0/1) with the latched cause: the store
 	// has failed permanently and every operation errors.
 	Poisoned    bool
@@ -98,6 +108,7 @@ func (w *Store) Metrics() Metrics {
 		PoisonCause:      s.poisonErr(),
 	}
 	m.Poisoned = m.PoisonCause != nil
+	s.reclaimMetricsInto(&m)
 	s.mu.Lock()
 	m.Rotations = s.rotations.Load()
 	m.Recycles = s.recycles.Load()

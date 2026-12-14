@@ -32,9 +32,11 @@ package wal
 // occurrences; the cell sweep's classes both appear well inside 250.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sync/atomic"
 	"syscall"
@@ -1174,4 +1176,151 @@ func TestDSTExploreReclaimBlockersFloorSweep(t *testing.T) {
 			sweepReport(t, seed, res, classes, []string{"observed-blocking", "observed-cleared"})
 		})
 	}
+}
+
+// TestDSTExploreScanLiveCallbackWriteAndDeferredReclaimSweep explores unforced
+// concurrent schedules between ScanLive — whose callback directly invokes
+// SetFloor on the scanned stream while pinning sealed segments — and a
+// concurrent cross-stream SetFloor, verifying non-blocking callback progress,
+// point-in-time snapshot isolation, and automatic background reclamation once
+// ScanLive releases its pins with zero subsequent writes (REQ-wal-reads,
+// REQ-wal-reclaim-safety, REQ-wal-concurrency).
+func TestDSTExploreScanLiveCallbackWriteAndDeferredReclaimSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exploration sweep: off the -short path")
+	}
+	const seed = 73
+	classes := map[string]int{}
+	sut := func() error {
+		var failErr error
+		simulation.Host("db", func() {
+			simulation.Process("wal", func() {
+				opts := Options{
+					SegmentSize: 512,
+					CacheBytes:  -1,
+					PoolDepth:   4,
+					FS:          NoSyncFS(OSFS()),
+				}
+				st, err := Open(context.Background(), "/wal", opts)
+				if err != nil {
+					failErr = fmt.Errorf("open: %w", err)
+					return
+				}
+				// Seg 1 (sealed): stream 1 entries 1..2 (2 * 140B -> 454B).
+				for i := uint64(1); i <= 2; i++ {
+					if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 140))}, nil, Durable); err != nil {
+						failErr = fmt.Errorf("seed s1/%d: %w", i, err)
+						return
+					}
+				}
+				// Seg 2 (active): stream 2 entry 1 (180B) + stream 1 entry 3 (8B),
+				// leaving room in Seg 2 for both SetFloor records without rotating
+				// Seg 2 so Seg 1 is the sole sealed segment and must drain to 0.
+				if err := st.Append(2, []Entry{ent(1, 1, bytes.Repeat([]byte{0x22}, 180))}, nil, Durable); err != nil {
+					failErr = fmt.Errorf("seed s2/1: %w", err)
+					return
+				}
+				if err := st.Append(1, []Entry{ent(3, 1, []byte("tail-1-3"))}, nil, Durable); err != nil {
+					failErr = fmt.Errorf("seed s1/3: %w", err)
+					return
+				}
+
+				reclaimedDone := make(chan struct{}, 1)
+				st.seg.deferReclaimHook = func() {
+					if _, sn, berr := st.ReclaimBlockers(nil); berr == nil && sn == 0 {
+						select {
+						case reclaimedDone <- struct{}{}:
+						default:
+						}
+					}
+				}
+
+				var (
+					got1, got2 []Entry
+					scanErr    error
+					flr2Err    error
+				)
+				start := make(chan struct{})
+				done := make(chan struct{}, 2)
+				go func() {
+					<-start
+					cbRan := false
+					scanErr = st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
+						switch stream {
+						case 1:
+							got1 = append(got1, ents...)
+							if !cbRan && got1[len(got1)-1].Index >= 2 {
+								cbRan = true
+								if ferr := st.SetFloor(1, 2, []byte("cb-f2")); ferr != nil {
+									return ferr
+								}
+							}
+						case 2:
+							got2 = append(got2, ents...)
+						}
+						return nil
+					})
+					done <- struct{}{}
+				}()
+				go func() {
+					<-start
+					flr2Err = st.SetFloor(2, 1, []byte("s2-f1"))
+					done <- struct{}{}
+				}()
+				close(start)
+				<-done
+				<-done
+
+				if scanErr != nil || flr2Err != nil {
+					_ = st.Close()
+					failErr = fmt.Errorf("scanErr=%v flr2Err=%v", scanErr, flr2Err)
+					return
+				}
+
+				// Zero subsequent writes: if foreground SetFloor(2, 1) did not
+				// already sweep Seg 1 after release(1), block on the background
+				// deferred-reclaim worker completing the sweep.
+				if _, sealedN, berr := st.ReclaimBlockers(nil); berr != nil || sealedN != 0 {
+					<-reclaimedDone
+				}
+				_, finalSealed, bErr := st.ReclaimBlockers(nil)
+				m := st.Metrics()
+				f1, f1Err := st.First(1)
+				f2, f2Err := st.First(2)
+				tail1, t1Err := st.Entries(1, 3, 4, math.MaxInt64)
+				closeErr := st.Close()
+				if closeErr != nil || bErr != nil || f1Err != nil || f2Err != nil || t1Err != nil {
+					failErr = fmt.Errorf("close=%v bErr=%v f1Err=%v f2Err=%v t1Err=%v", closeErr, bErr, f1Err, f2Err, t1Err)
+					return
+				}
+				if finalSealed != 0 || m.PoolDepth < 1 || m.ReclaimFailures != 0 || m.ReclaimErrorActive {
+					failErr = fmt.Errorf("deferred reclaim did not drain cleanly: sealed=%d metrics=%+v", finalSealed, m)
+					return
+				}
+				if f1 != 3 || f2 != 2 || len(tail1) != 1 || string(tail1[0].Payload) != "tail-1-3" {
+					failErr = fmt.Errorf("post-reclaim state mismatch: f1=%d f2=%d tail1=%+v", f1, f2, tail1)
+					return
+				}
+				if len(got1) != 3 || got1[0].Index != 1 || got1[1].Index != 2 || got1[2].Index != 3 {
+					failErr = fmt.Errorf("unexpected stream 1 ScanLive snapshot: %+v", got1)
+					return
+				}
+				switch len(got2) {
+				case 1:
+					if got2[0].Index != 1 || len(got2[0].Payload) != 180 {
+						failErr = fmt.Errorf("corrupted stream 2 ScanLive entry: %+v", got2)
+						return
+					}
+					classes["scan-saw-s2-pre-floor"]++
+				case 0:
+					classes["scan-saw-s2-post-floor"]++
+				default:
+					failErr = fmt.Errorf("unexpected stream 2 ScanLive count: %d", len(got2))
+				}
+			})
+		})
+		return failErr
+	}
+	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 500}, sut)
+	sweepReport(t, seed, res, classes, []string{"scan-saw-s2-pre-floor", "scan-saw-s2-post-floor"})
 }

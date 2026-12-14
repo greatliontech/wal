@@ -287,25 +287,32 @@ func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
 				}
 			}
 
-			// Rotate past segment 1 via active stream 5000 (~900 KiB pushes past 1 MiB
-			// into segment 2 while leaving > 600 KiB free in segment 2 for the 2,000-stream refresh).
+			// Rotate past segment 1 via active stream 5000 (~960 KiB pushes past 1 MiB
+			// into segment 2 in both plaintext and encrypted modes while leaving ample
+			// room in segment 2 for the 2,000-stream refresh).
 			fill := bytes.Repeat([]byte{0x42}, 32<<10)
-			for i := uint64(1); i <= 28; i++ {
+			for i := uint64(1); i <= 30; i++ {
 				if err := st.Append(5000, []Entry{ent(i, 1, fill)}, nil, Durable); err != nil {
 					t.Fatalf("fill 5000/%d: %v", i, err)
 				}
 			}
+			if _, sealedBefore, err := st.ReclaimBlockers(nil); err != nil || sealedBefore == 0 {
+				t.Fatalf("expected rotation out of segment 1 before SetFloor, got sealed=%d err=%v", sealedBefore, err)
+			}
 			// Compact stream 5000: triggers batched refreshPins for all 2,000 idle streams!
-			if err := st.SetFloor(5000, 28, nil); err != nil {
+			if err := st.SetFloor(5000, 30, nil); err != nil {
 				t.Fatalf("floor 5000: %v", err)
 			}
 			if _, sealedN, err := st.ReclaimBlockers(nil); err != nil || sealedN != 0 {
 				t.Fatalf("expected all sealed segments reclaimed after 2,000-stream refreshPins, got sealed=%d err=%v", sealedN, err)
 			}
+			if st.Metrics().PoolDepth == 0 {
+				t.Fatal("expected reclaimed segment 1 in recycle pool after 2,000-stream refreshPins")
+			}
 
 			// With len(s.sealed) == 0 and 2,001 streams in s.streams, SetFloor
 			// MUST still flush durably AND allocate near-zero heap (no 2,001-entry map clone).
-			for i := uint64(29); i <= 33; i++ {
+			for i := uint64(31); i <= 35; i++ {
 				if err := st.Append(5000, []Entry{ent(i, 1, []byte("small"))}, nil, Durable); err != nil {
 					t.Fatal(err)
 				}
@@ -313,7 +320,7 @@ func TestHighStreamCountNarrowedSnapAndBatchedRefresh(t *testing.T) {
 			flushesBefore := st.Stats().Flushes
 			var mBefore, mAfter runtime.MemStats
 			runtime.ReadMemStats(&mBefore)
-			for f := uint64(29); f <= 33; f++ {
+			for f := uint64(31); f <= 35; f++ {
 				if err := st.SetFloor(5000, f, nil); err != nil {
 					t.Fatal(err)
 				}
@@ -788,8 +795,8 @@ func TestPinRefreshUnblocksReclamation(t *testing.T) {
 	if err := st.SetFloor(2, 2, nil); err != nil {
 		t.Fatalf("idle setfloor: %v", err)
 	}
-	// A second idle stream in a LATER segment: stacked blockers need one
-	// SetFloor call each (retry-once bound) — the churn loop provides them.
+	// A second idle stream in a LATER segment so multiple stacked idle-pinned
+	// segments sit ahead of active stream 1's churn.
 	if err := st.Append(3, []Entry{
 		ent(1, 5, []byte{7, 7, 7, 7, 7, 7, 7, 7, 7, 7}),
 	}, cellOf(5, 1, 1), Durable); err != nil {
@@ -1007,7 +1014,7 @@ func TestStaleInstallRefreshKeepsAuthoritativePin(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := st.refreshPins(pinReport{instStreams: []uint64{7}}); err != nil {
+		if err := st.refreshPins(pinReport{floorStreams: []uint64{7}}); err != nil {
 			t.Errorf("refreshPins: %v", err)
 		}
 	}()
@@ -1020,8 +1027,13 @@ func TestStaleInstallRefreshKeepsAuthoritativePin(t *testing.T) {
 	close(release)
 	wg.Wait()
 
+	before, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
 	if err := st.SetFloor(8, last8, nil); err != nil {
 		t.Fatalf("floor 8: %v", err)
+	}
+	after, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+	if len(after) >= len(before) {
+		t.Fatalf("squeeze reclaimed nothing (%d -> %d segments) — reclamation stalled", len(before), len(after))
 	}
 
 	check := func(stage string, s *Store) {
@@ -1178,10 +1190,11 @@ func (f *gatedSegReadFile) ReadAt(p []byte, off int64) (int, error) {
 	return f.File.ReadAt(p, off)
 }
 
-// REQ-wal-reclaim-safety & REQ-wal-concurrency: reclaimMu serializes
-// concurrent reclamation passes while a pass waits outside s.mu in waitDrained
-// for an in-flight cold reader to release a fenced sealed prefix, ensuring a
-// second reclamation pass cannot advance s.sealed underneath the waiting pass.
+// REQ-wal-reclaim-safety & REQ-wal-concurrency: concurrent reclamation callers
+// (SetFloor and Remove) return promptly without blocking when an in-flight cold
+// reader pins the oldest sealed segment, preserve all pinned and live segments
+// on disk while the pin is held, and automatically reclaim the deferred prefix
+// (and only the deletable prefix) once the reader releases its pin.
 func TestConcurrentReclaimWaitDrainedRace(t *testing.T) {
 	dir := testStoreDir(t)
 	var armed atomic.Bool
@@ -1229,11 +1242,11 @@ func TestConcurrentReclaimWaitDrainedRace(t *testing.T) {
 
 	// Pin segment 1 inside a cold Entries read.
 	armed.Store(true)
-	var wg sync.WaitGroup
+	var readWG sync.WaitGroup
 	errCh := make(chan error, 3)
-	wg.Add(1)
+	readWG.Add(1)
 	go func() {
-		defer wg.Done()
+		defer readWG.Done()
 		ents, rerr := st.Entries(1, 1, 2, math.MaxInt64)
 		if rerr != nil {
 			errCh <- fmt.Errorf("cold read: %w", rerr)
@@ -1245,56 +1258,62 @@ func TestConcurrentReclaimWaitDrainedRace(t *testing.T) {
 	}()
 	<-entered
 
-	var reclaimCalls atomic.Int32
-	removeAtReclaimMu := make(chan struct{})
+	// Synchronize SetFloor(1, 3) and Remove(99) at reclaimGate so both
+	// concurrently contend on reclaimMu while segment 1 is pinned; neither
+	// may block waiting for the pinned cold reader to finish.
+	var gateArrivals atomic.Int32
+	bothAtGate := make(chan struct{})
 	st.seg.reclaimGate = func() {
-		if reclaimCalls.Add(1) == 2 {
-			close(removeAtReclaimMu)
+		if gateArrivals.Add(1) == 2 {
+			close(bothAtGate)
 		}
+		<-bothAtGate
 	}
 
-	// Launch two concurrent reclamation callers: SetFloor(1, 3) makes both
-	// segment 1 and segment 2 deletable (fenceSeq = 3) and blocks in
-	// waitDrained(3) while holding reclaimMu; Remove(99) concurrently writes
-	// and syncs its tombstone, reaches reclaimGate, and contends on reclaimMu.
-	wg.Add(1)
+	var writeWG sync.WaitGroup
+	writeWG.Add(2)
 	go func() {
-		defer wg.Done()
+		defer writeWG.Done()
 		if ferr := st.SetFloor(1, 3, nil); ferr != nil {
 			errCh <- fmt.Errorf("SetFloor(1, 3): %w", ferr)
 		}
 	}()
-	waitDeadline := time.Now().Add(5 * time.Second)
-	for {
-		st.seg.readPins.mu.Lock()
-		waiters := st.seg.readPins.waiters
-		st.seg.readPins.mu.Unlock()
-		if waiters >= 1 {
-			break
-		}
-		if time.Now().After(waitDeadline) {
-			close(release)
-			t.Fatal("timed out waiting for SetFloor(1, 3) to enter waitDrained")
-		}
-		runtime.Gosched()
-	}
-
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer writeWG.Done()
 		if rerr := st.Remove(99); rerr != nil {
 			errCh <- fmt.Errorf("Remove(99): %w", rerr)
 		}
 	}()
-	<-removeAtReclaimMu
-	runtime.Gosched()
+	writeWG.Wait()
+	st.seg.reclaimGate = nil
+
+	// While the cold reader still holds segment 1's pin, both segment 1 and
+	// segment 2 (behind segment 1 by prefix-only deletion) remain sealed on disk.
+	if _, sealedWhilePinned, berr := st.ReclaimBlockers(nil); berr != nil || sealedWhilePinned != 3 {
+		close(release)
+		t.Fatalf("sealed segments while seg 1 pinned = (%d, %v), want 3", sealedWhilePinned, berr)
+	}
 
 	armed.Store(false)
 	close(release)
-	wg.Wait()
+	readWG.Wait()
 	close(errCh)
 	for gerr := range errCh {
 		t.Fatal(gerr)
+	}
+
+	// Automatic background retry reclaims segments 1 and 2 into the pool once
+	// the pin drains, stopping strictly at segment 3 (stream 3 live entry 1).
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		blockers, sealedN, berr := st.ReclaimBlockers(nil)
+		if berr == nil && sealedN == 1 && slices.Equal(blockers, []uint64{3}) {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for deferred reclamation of segments 1..2 (sealed=%d blockers=%v err=%v)", sealedN, blockers, berr)
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	// Segment 3 (holding stream 3's live entry 1) must still be intact on disk
@@ -1962,5 +1981,1235 @@ func TestReclaimBlockersLinearizableWithReads(t *testing.T) {
 		if err != nil || sealedN < 1 || !slices.Equal(blockers, []uint64{2}) {
 			t.Fatalf("ReclaimBlockers after second ix.removeStream = (%v, %d, %v), want ([2], >=1, nil)", blockers, sealedN, err)
 		}
+	})
+}
+
+func waitForSealedCount(t *testing.T, st *Store, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, sealedN, err := st.ReclaimBlockers(nil)
+		if err == nil && sealedN == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for sealed segment count %d (got %d, err=%v)", want, sealedN, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// REQ-wal-reads, REQ-wal-reclaim-safety, REQ-wal-concurrency, REQ-wal-poison-latch,
+// REQ-wal-metrics: ScanLive callbacks may directly invoke SetFloor, Install,
+// Remove, Seal, Append, and AppendAsync (or block waiting on another writer
+// goroutine) without deadlocking against the scan's own snapshot pins; unpinned
+// prefixes reclaim immediately, pinned bytes stay intact for the whole scan
+// (including overlapping scans), cancellation and early callback exit release
+// pins and reclaim automatically with zero later writes, pooled files recycle
+// safely afterward, and deferred cleanup failures report via Metrics.
+func TestScanLiveCallbackWritesAndAutomaticDeferredReclaim(t *testing.T) {
+	t.Run("direct-callback-writes-prefix-split-recycle-and-zero-later-writes", func(t *testing.T) {
+		dir := testStoreDir(t)
+		opts := testOptions(Options{
+			SegmentSize: 512,
+			CacheBytes:  -1,
+			PoolDepth:   4,
+		})
+		st, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Seg 1: stream 10 only (260B) -> compacted before ScanLive so Seg 1 is
+		// NOT pinned by ScanLive, except stream 20 holds Seg 1 until callback!
+		if err := st.Append(20, []Entry{ent(1, 1, bytes.Repeat([]byte{0x20}, 260))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetFloor(20, 1, []byte("s20-seg1")); err != nil {
+			t.Fatal(err)
+		}
+		// Seg 1 holds stream 20's floor pin (no live entries above floor);
+		// streams 1, 2, and 3 span Segs 2..4 so ScanLive pins multiple sealed
+		// segments and releases them incrementally as scanning advances.
+		p1 := bytes.Repeat([]byte{0xA1}, 240)
+		p2 := bytes.Repeat([]byte{0xB2}, 240)
+		p3 := bytes.Repeat([]byte{0xC3}, 240)
+		if err := st.Append(1, []Entry{ent(1, 1, p1)}, cellOf(1, 1, 1), Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(2, []Entry{ent(1, 1, p2)}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(1, []Entry{ent(2, 1, p3)}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(3, []Entry{ent(1, 1, []byte("s3-tail"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+
+		got := map[uint64][]Entry{}
+		var asyncDone <-chan error
+		err = st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
+			for _, e := range ents {
+				got[stream] = append(got[stream], Entry{
+					Index:   e.Index,
+					Epoch:   e.Epoch,
+					Payload: append([]byte(nil), e.Payload...),
+				})
+			}
+			switch {
+			case stream == 1 && ents[len(ents)-1].Index == 1:
+				// Same-stream SetFloor on the segment currently being scanned,
+				// plus cross-stream Install, Seal, and AppendAsync!
+				if ferr := st.SetFloor(1, 1, []byte("cb-f1")); ferr != nil {
+					return fmt.Errorf("callback SetFloor(1, 1): %w", ferr)
+				}
+				if ierr := st.Install(40, 9, 2, []byte("cb-inst40")); ierr != nil {
+					return fmt.Errorf("callback Install(40): %w", ierr)
+				}
+				if serr := st.Seal(50); serr != nil {
+					return fmt.Errorf("callback Seal(50): %w", serr)
+				}
+				if serr := st.Append(55, []Entry{ent(1, 1, bytes.Repeat([]byte{0x55}, 120))}, cellOf(55, 1, 1), Durable); serr != nil {
+					return fmt.Errorf("callback Append(55): %w", serr)
+				}
+				var aerr error
+				_, asyncDone, aerr = st.AppendAsync(60, []Entry{ent(1, 1, bytes.Repeat([]byte{0x60}, 180))}, nil)
+				if aerr != nil {
+					return fmt.Errorf("callback AppendAsync(60): %w", aerr)
+				}
+			case stream == 2:
+				// Remove stream 2 directly from callback while its segment is pinned!
+				if rerr := st.Remove(2); rerr != nil {
+					return fmt.Errorf("callback Remove(2): %w", rerr)
+				}
+			case stream == 1 && ents[len(ents)-1].Index == 2:
+				// Compact stream 1's second entry and stream 3's entry so every
+				// pre-callback segment becomes reclaimable once ScanLive exits!
+				if ferr := st.SetFloor(1, 2, []byte("cb-f2")); ferr != nil {
+					return fmt.Errorf("callback SetFloor(1, 2): %w", ferr)
+				}
+				if rerr := st.Remove(3); rerr != nil {
+					return fmt.Errorf("callback Remove(3): %w", rerr)
+				}
+				if ferr := st.SetFloor(60, 1, []byte("cb-f60")); ferr != nil {
+					return fmt.Errorf("callback SetFloor(60, 1): %w", ferr)
+				}
+				if ferr := st.SetFloor(55, 1, []byte("cb-f55")); ferr != nil {
+					return fmt.Errorf("callback SetFloor(55, 1): %w", ferr)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanLive with callback writes: %v", err)
+		}
+		if asyncDone == nil {
+			t.Fatal("callback AppendAsync did not execute")
+		}
+		if aerr := <-asyncDone; aerr != nil {
+			t.Fatalf("callback AppendAsync completion: %v", aerr)
+		}
+
+		// Point-in-time snapshot integrity: ScanLive saw stream 1 [1, 2], stream 2 [1],
+		// stream 3 [1], and NONE of stream 40 or stream 60 written during the callback.
+		if len(got[1]) != 2 || !bytes.Equal(got[1][0].Payload, p1) || !bytes.Equal(got[1][1].Payload, p3) {
+			t.Fatalf("ScanLive stream 1 snapshot corrupted: len=%d", len(got[1]))
+		}
+		if len(got[2]) != 1 || !bytes.Equal(got[2][0].Payload, p2) {
+			t.Fatalf("ScanLive stream 2 snapshot corrupted: len=%d", len(got[2]))
+		}
+		if len(got[3]) != 1 || string(got[3][0].Payload) != "s3-tail" {
+			t.Fatalf("ScanLive stream 3 snapshot corrupted: %+v", got[3])
+		}
+		if len(got[40]) != 0 || len(got[55]) != 0 || len(got[60]) != 0 {
+			t.Fatalf("ScanLive leaked post-snapshot callback writes: s40=%d s55=%d s60=%d", len(got[40]), len(got[55]), len(got[60]))
+		}
+
+		// Automatic background retry WITHOUT any subsequent writes must drain all
+		// sealed segments into the recycle pool.
+		waitForSealedCount(t, st, 0)
+		m := st.Metrics()
+		if m.PoolDepth == 0 || m.ReclaimFailures != 0 || m.ReclaimErrorActive {
+			t.Fatalf("post-drain Metrics = %+v, want PoolDepth>0 and zero reclaim errors", m)
+		}
+
+		// Subsequent rotations must recycle the pooled segments cleanly.
+		for i := uint64(1); i <= 6; i++ {
+			if err := st.Append(70, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 220))}, nil, Durable); err != nil {
+				t.Fatalf("recycle append %d: %v", i, err)
+			}
+		}
+		if st.Metrics().Recycles == 0 {
+			t.Fatal("expected pooled deferred segments to be recycled")
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		st2, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+		if f1, _ := st2.First(1); f1 != 3 {
+			t.Fatalf("reopened First(1) = %d, want 3", f1)
+		}
+		if l2, _ := st2.Last(2); l2 != 0 {
+			t.Fatalf("reopened Last(2) = %d, want 0 (removed)", l2)
+		}
+		if f40, _ := st2.First(40); f40 != 10 {
+			t.Fatalf("reopened First(40) = %d, want 10", f40)
+		}
+		if sealed50, _ := st2.Sealed(50); !sealed50 {
+			t.Fatal("reopened Sealed(50) = false, want true")
+		}
+		if c55, ok55, err := st2.CellOf(55); err != nil || !ok55 || c55 != *cellOf(55, 1, 1) {
+			t.Fatalf("reopened CellOf(55) = (%+v, %v, %v)", c55, ok55, err)
+		}
+	})
+
+	t.Run("unpinned-prefix-reclaims-immediately-while-pinned-suffix-defers", func(t *testing.T) {
+		dir := testStoreDir(t)
+		var armed atomic.Bool
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		// Gate cold read on segment 2 (leaving segment 1 unpinned!).
+		gfs := &gatedSegReadFS{
+			FS:           testFS(),
+			targetSuffix: "0000000000000002.seg",
+			armed:        &armed,
+			entered:      entered,
+			release:      release,
+		}
+		st, err := Open(context.Background(), dir, testOptions(Options{
+			SegmentSize: 512,
+			CacheBytes:  -1,
+			PoolDepth:   4,
+			FS:          gfs,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Seg 1: stream 1 entry 1 (300B). Seg 2: stream 1 entry 2 (300B).
+		// Seg 3: stream 1 entry 3 (300B). Seg 4 (active): stream 1 entry 4 (50B).
+		for i := uint64(1); i <= 3; i++ {
+			if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 300))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.Append(1, []Entry{ent(4, 1, make([]byte, 50))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+
+		// Cold read [2, 3) pins ONLY segment 2!
+		armed.Store(true)
+		readDone := make(chan error, 1)
+		go func() {
+			es, rerr := st.Entries(1, 2, 3, math.MaxInt64)
+			if rerr == nil && len(es) != 1 {
+				rerr = fmt.Errorf("len=%d", len(es))
+			}
+			readDone <- rerr
+		}()
+		<-entered
+
+		// SetFloor(1, 3) makes Segs 1, 2, 3 all deletable: Seg 1 (< minPin=2)
+		// MUST reclaim immediately into .pool, while Seg 2 (pinned) and Seg 3
+		// (behind Seg 2 by prefix-only deletion) defer!
+		if err := st.SetFloor(1, 3, []byte("f3")); err != nil {
+			close(release)
+			t.Fatalf("SetFloor(1, 3): %v", err)
+		}
+		if st.Metrics().PoolDepth != 1 {
+			close(release)
+			t.Fatalf("PoolDepth while seg 2 pinned = %d, want 1 (unpinned seg 1 reclaimed immediately)", st.Metrics().PoolDepth)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "0000000000000002.seg")); err != nil {
+			close(release)
+			t.Fatalf("pinned seg 2 vanished prematurely: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "0000000000000003.seg")); err != nil {
+			close(release)
+			t.Fatalf("suffix seg 3 behind pinned seg 2 violated prefix-only deletion: %v", err)
+		}
+
+		armed.Store(false)
+		close(release)
+		if rerr := <-readDone; rerr != nil {
+			t.Fatalf("cold read seg 2: %v", rerr)
+		}
+		// Zero later writes: Seg 2 and Seg 3 automatically drain into .pool!
+		waitForSealedCount(t, st, 0)
+		if st.Metrics().PoolDepth != 3 {
+			t.Fatalf("PoolDepth after pin release = %d, want 3", st.Metrics().PoolDepth)
+		}
+	})
+
+	t.Run("callback-waiting-on-other-writer-overlapping-scans-cancel-and-early-exit", func(t *testing.T) {
+		dir := testStoreDir(t)
+		st, err := Open(context.Background(), dir, testOptions(Options{
+			SegmentSize: 512,
+			CacheBytes:  -1,
+			PoolDepth:   4,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		for i := uint64(1); i <= 4; i++ {
+			if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 280))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Scan A and Scan B overlap: Scan A enters callback on entry 1 (holding
+		// pins on Segs 1..4) and blocks waiting for an external writer goroutine
+		// to run SetFloor(1, 3)! Scan B concurrently pauses on entry 2 (Seg 2)
+		// and exits early via context cancellation after Scan A exits early with
+		// a sentinel callback error.
+		scanBEntered := make(chan struct{})
+		scanBRelease := make(chan struct{})
+		ctxB, cancelB := context.WithCancel(context.Background())
+		defer cancelB()
+		scanBDone := make(chan error, 1)
+		go func() {
+			scanBDone <- st.ScanLive(ctxB, func(stream uint64, ents []Entry) error {
+				if stream == 1 && ents[0].Index == 2 {
+					close(scanBEntered)
+					<-scanBRelease
+					cancelB()
+				}
+				return nil
+			})
+		}()
+		<-scanBEntered
+		// Notice Scan B has already finished Seg 1 (released Seg 1's pin!) and
+		// currently holds pins on Segs 2..4!
+
+		errStopA := errors.New("stop-scan-a")
+		err = st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
+			if stream == 1 && ents[0].Index == 1 {
+				writerDone := make(chan error, 1)
+				go func() {
+					writerDone <- st.SetFloor(1, 3, []byte("ext-writer"))
+				}()
+				if werr := <-writerDone; werr != nil {
+					return werr
+				}
+				return errStopA
+			}
+			return nil
+		})
+		if !errors.Is(err, errStopA) {
+			close(scanBRelease)
+			t.Fatalf("Scan A err = %v, want %v", err, errStopA)
+		}
+
+		// Scan A exited early and released all its pins, while Scan B already
+		// released Seg 1 and still holds Segs 2..4: Seg 1 MUST reclaim
+		// automatically while Seg 2 and Seg 3 stay protected for Scan B!
+		deadline := time.Now().Add(5 * time.Second)
+		for st.Metrics().PoolDepth < 1 {
+			if time.Now().After(deadline) {
+				close(scanBRelease)
+				t.Fatal("Seg 1 did not automatically reclaim after Scan A exited while Scan B held Seg 2")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "0000000000000002.seg")); err != nil {
+			close(scanBRelease)
+			t.Fatalf("Seg 2 vanished while overlapping Scan B still pinned it: %v", err)
+		}
+
+		close(scanBRelease)
+		if berr := <-scanBDone; !errors.Is(berr, context.Canceled) {
+			t.Fatalf("Scan B canceled err = %v, want context.Canceled", berr)
+		}
+
+		// Once Scan B aborts on ctx cancellation, Segs 2 and 3 automatically
+		// reclaim into .pool with zero later writes (leaving 0 sealed segments
+		// since entry 4 sits in active Seg 4).
+		waitForSealedCount(t, st, 0)
+		if st.Metrics().PoolDepth != 3 {
+			t.Fatalf("PoolDepth after overlapping scans drained = %d, want 3", st.Metrics().PoolDepth)
+		}
+	})
+
+	t.Run("deferred-background-cleanup-failure-reports-metrics-and-recovers", func(t *testing.T) {
+		dir := testStoreDir(t)
+		ffs := newFaultFS()
+		st, err := Open(context.Background(), dir, Options{
+			SegmentSize: 512,
+			CacheBytes:  -1,
+			PoolDepth:   4,
+			FS:          ffs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		for i := uint64(1); i <= 3; i++ {
+			if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 280))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Arm .pool rename failure BEFORE ScanLive releases pins so the failure
+		// occurs asynchronously inside the deferred background retry worker!
+		ffs.arm("rename", func(name string) error {
+			if strings.HasSuffix(name, ".pool") {
+				return errInjected
+			}
+			return nil
+		})
+		err = st.ScanLive(context.Background(), func(stream uint64, ents []Entry) error {
+			if stream == 1 && ents[len(ents)-1].Index == 2 {
+				return st.SetFloor(1, 2, []byte("deferred-fault"))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanLive: %v", err)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			m := st.Metrics()
+			if m.ReclaimFailures >= 1 {
+				if m.Poisoned || !m.ReclaimErrorActive || !errors.Is(m.LastReclaimError, errInjected) {
+					t.Fatalf("unexpected deferred failure Metrics: %+v", m)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for deferred background reclaim failure telemetry")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Heal the fault and run another reclamation pass: clears ReclaimErrorActive
+		// while preserving ReclaimFailures and LastReclaimError across Close.
+		ffs.arm("rename", nil)
+		if err := st.Remove(999); err != nil {
+			t.Fatalf("retry Remove: %v", err)
+		}
+		waitForSealedCount(t, st, 0)
+		mHealed := st.Metrics()
+		if mHealed.Poisoned || mHealed.ReclaimErrorActive || mHealed.ReclaimFailures < 1 || !errors.Is(mHealed.LastReclaimError, errInjected) {
+			t.Fatalf("Metrics after healed retry = %+v", mHealed)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		mClosed := st.Metrics()
+		if mClosed.ReclaimErrorActive || mClosed.ReclaimFailures != mHealed.ReclaimFailures || !errors.Is(mClosed.LastReclaimError, errInjected) {
+			t.Fatalf("Metrics after Close = %+v", mClosed)
+		}
+	})
+
+	t.Run("deferred-pass-with-non-deletable-head-preserves-active-reclaim-error", func(t *testing.T) {
+		dir := testStoreDir(t)
+		ffs := newFaultFS()
+		var armed atomic.Bool
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		gfs := &gatedSegReadFS{
+			FS:           ffs,
+			targetSuffix: "0000000000000002.seg",
+			armed:        &armed,
+			entered:      entered,
+			release:      release,
+		}
+		st, err := Open(context.Background(), dir, Options{
+			SegmentSize: 1024,
+			CacheBytes:  -1,
+			PoolDepth:   4,
+			FS:          gfs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Seg 1: stream 1 entries 1..4 (seg1.maxIdx = 4).
+		for i := uint64(1); i <= 4; i++ {
+			if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 180))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Seg 2: stream 2 entries 1..2 (rotates to Seg 3).
+		for i := uint64(1); i <= 2; i++ {
+			if err := st.Append(2, []Entry{ent(i, 1, bytes.Repeat([]byte{0x20 + byte(i)}, 360))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Seg 3 (active): shrinking rewind on stream 1 down to 1..2, and stream 2
+		// compacts entry 1 (leaving entry 2 live in Seg 2 so a cold reader can pin Seg 2!).
+		if err := st.Append(1, []Entry{ent(1, 2, []byte("rw1")), ent(2, 2, []byte("rw2"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetFloor(2, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pin Seg 2 inside a cold Entries read on stream 2 [2, 3), then compact
+		// stream 2 to 2 so both Seg 1 and Seg 2 become deletable once stream 1
+		// raises its floor to 2!
+		armed.Store(true)
+		readDone := make(chan error, 1)
+		go func() {
+			_, rerr := st.Entries(2, 2, 3, math.MaxInt64)
+			readDone <- rerr
+		}()
+		<-entered
+		if err := st.SetFloor(2, 2, nil); err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+
+		// Fail .pool renames persistently and call SetFloor(1, 2): Seg 1 fails
+		// Rename (ReclaimErrorActive = true) while Seg 2 is deferred behind pin!
+		ffs.arm("rename", func(name string) error {
+			if strings.HasSuffix(name, ".pool") {
+				return errInjected
+			}
+			return nil
+		})
+		if err := st.SetFloor(1, 2, nil); err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+		if m := st.Metrics(); m.ReclaimFailures != 1 || !m.ReclaimErrorActive {
+			close(release)
+			t.Fatalf("expected active reclaim error after failed Seg 1 rename, got %+v", m)
+		}
+
+		// Grow stream 1's lastIdx back to 5 in Seg 3 so effectiveMaxIdx(1, 4, cur)
+		// becomes min(4, 5) == 4 > floor(2), making Seg 1 non-deletable when the
+		// deferred background pass wakes on Seg 2's pin release.
+		for i := uint64(3); i <= 5; i++ {
+			if err := st.Append(1, []Entry{ent(i, 2, []byte("grow"))}, nil, Durable); err != nil {
+				close(release)
+				t.Fatal(err)
+			}
+		}
+
+		deferPassDone := make(chan struct{}, 1)
+		st.seg.deferReclaimHook = func() {
+			select {
+			case deferPassDone <- struct{}{}:
+			default:
+			}
+		}
+		armed.Store(false)
+		close(release)
+		if rerr := <-readDone; rerr != nil {
+			t.Fatalf("cold read seg 2: %v", rerr)
+		}
+		<-deferPassDone
+		st.seg.deferReclaimHook = nil
+
+		// Because Seg 1 and Seg 2 remain unreclaimed under the persistent fault,
+		// the no-work deferred pass MUST NOT clear ReclaimErrorActive!
+		if m := st.Metrics(); !m.ReclaimErrorActive || m.ReclaimFailures != 1 || !errors.Is(m.LastReclaimError, errInjected) {
+			t.Fatalf("no-work deferred pass cleared ReclaimErrorActive while fault remained unresolved: %+v", m)
+		}
+
+		// Disarm fault and compact stream 1 to 5: now cleanup actually resolves
+		// and ReclaimErrorActive clears while retaining ReclaimFailures == 1.
+		ffs.arm("rename", nil)
+		if err := st.SetFloor(1, 5, nil); err != nil {
+			t.Fatal(err)
+		}
+		waitForSealedCount(t, st, 0)
+		if m := st.Metrics(); m.ReclaimErrorActive || m.ReclaimFailures != 1 || !errors.Is(m.LastReclaimError, errInjected) {
+			t.Fatalf("Metrics after resolving cleanup = %+v", m)
+		}
+	})
+}
+
+// REQ-wal-pin-refresh & REQ-wal-reclaim-safety: (1) stacked idle metadata pins
+// across 4 consecutive sealed segments (cell, SetFloor, Install, Seal) are all
+// refreshed and reclaimed in a SINGLE SetFloor trigger; and (2) the unified
+// index-gated floor/install summary pin prevents orphan pins and wrong-kind
+// re-emissions across SetFloor -> Install, Install -> SetFloor, and
+// SetFloor -> Remove -> Install -> newer Install with a racing stale refresh.
+func TestStackedIdlePinsSingleTriggerAndUnifiedFloorInstallPin(t *testing.T) {
+	t.Run("four-stacked-idle-pinned-segments-cleared-by-one-trigger", func(t *testing.T) {
+		dir := testStoreDir(t)
+		opts := testOptions(Options{SegmentSize: 1024})
+		st, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		next1 := uint64(1)
+		rotateSeg := func() {
+			for i := 0; i < 3; i++ {
+				if err := st.Append(1, []Entry{ent(next1, 1, bytes.Repeat([]byte{0x11}, 280))}, nil, Durable); err != nil {
+					t.Fatal(err)
+				}
+				next1++
+			}
+		}
+
+		// Seg 1: idle cell stream 10, then rotate to Seg 2.
+		if err := st.Append(10, nil, cellOf(10, 1, 1), Durable); err != nil {
+			t.Fatal(err)
+		}
+		rotateSeg()
+		// Seg 2: idle SetFloor stream 20, then rotate to Seg 3.
+		if err := st.Append(20, []Entry{ent(1, 2, []byte("v20"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetFloor(20, 1, []byte("m20")); err != nil {
+			t.Fatal(err)
+		}
+		rotateSeg()
+		// Seg 3: idle Install stream 30, then rotate to Seg 4.
+		if err := st.Install(30, 15, 4, []byte("m30")); err != nil {
+			t.Fatal(err)
+		}
+		rotateSeg()
+		// Seg 4: idle Seal stream 40, then rotate to Seg 5.
+		if err := st.Seal(40); err != nil {
+			t.Fatal(err)
+		}
+		rotateSeg()
+
+		if _, sealedBefore, err := st.ReclaimBlockers(nil); err != nil || sealedBefore < 4 {
+			t.Fatalf("sealedBefore = (%d, %v), want >= 4", sealedBefore, err)
+		}
+
+		// ONE SetFloor call on stream 1 must clear all 4 stacked idle-pinned segments!
+		if err := st.SetFloor(1, next1-1, []byte("m1")); err != nil {
+			t.Fatalf("single-trigger SetFloor: %v", err)
+		}
+		if blockers, sealedAfter, err := st.ReclaimBlockers(nil); err != nil || sealedAfter != 0 || len(blockers) != 0 {
+			t.Fatalf("after single-trigger SetFloor: blockers=%v sealed=%d err=%v, want ([], 0, nil)", blockers, sealedAfter, err)
+		}
+
+		if err := st.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		st2, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+		if c, ok, err := st2.CellOf(10); err != nil || !ok || c != *cellOf(10, 1, 1) {
+			t.Fatalf("reopened CellOf(10) = (%+v, %v, %v)", c, ok, err)
+		}
+		if f20, _ := st2.First(20); f20 != 2 {
+			t.Fatalf("reopened First(20) = %d, want 2", f20)
+		}
+		if m20, ok, _ := st2.FloorMeta(20); !ok || string(m20) != "m20" {
+			t.Fatalf("reopened FloorMeta(20) = (%q, %v)", m20, ok)
+		}
+		if _, _, _, isInst20, ok := st2.ix.floorMeta(20); !ok || isInst20 {
+			t.Fatalf("reopened floorMeta(20) kind = (isInstall=%v, ok=%v), want (false, true)", isInst20, ok)
+		}
+		// Crucial: stream 30's Install(15, 4, "m30") must have been re-emitted
+		// as an install record (preserving wire kind recInstall, First=16, Last=15,
+		// Epoch(15)=4, Meta="m30").
+		if f30, _ := st2.First(30); f30 != 16 {
+			t.Fatalf("reopened First(30) = %d, want 16", f30)
+		}
+		if l30, _ := st2.Last(30); l30 != 15 {
+			t.Fatalf("reopened Last(30) = %d, want 15", l30)
+		}
+		if e30, err := st2.Epoch(30, 15); err != nil || e30 != 4 {
+			t.Fatalf("reopened Epoch(30, 15) = (%d, %v), want 4", e30, err)
+		}
+		if m30, ok, _ := st2.FloorMeta(30); !ok || string(m30) != "m30" {
+			t.Fatalf("reopened FloorMeta(30) = (%q, %v)", m30, ok)
+		}
+		if _, _, _, isInst30, ok := st2.ix.floorMeta(30); !ok || !isInst30 {
+			t.Fatalf("reopened floorMeta(30) kind = (isInstall=%v, ok=%v), want (true, true)", isInst30, ok)
+		}
+		if s40, _ := st2.Sealed(40); !s40 {
+			t.Fatal("reopened Sealed(40) = false, want true")
+		}
+	})
+
+	t.Run("remove-install-newer-install-with-stale-floor-report-and-cross-kind-supersession", func(t *testing.T) {
+		const segSize = 4 << 10
+		dir := testStoreDir(t)
+		opts := testOptions(Options{SegmentSize: segSize})
+		st, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Also seed cross-kind streams 11 (SetFloor -> Install) and 12
+		// (Install -> Append -> SetFloor) across rotations to prove unified
+		// pin supersession leaves zero stale pins in either direction.
+		if err := st.Append(11, []Entry{ent(1, 1, []byte("a"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetFloor(11, 1, []byte("f11")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Install(12, 3, 2, []byte("i12")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Stream 7 starts with SetFloor(7, 2) in Seg 1 (imagining a stale
+		// pinReport{floorStreams: [7]} captured before Remove(7)).
+		if err := st.Append(7, []Entry{ent(1, 1, []byte("x")), ent(2, 1, []byte("y"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetFloor(7, 2, []byte("pre-remove")); err != nil {
+			t.Fatal(err)
+		}
+		last8 := fillRotate(t, st, 8, 0, segSize)
+
+		// Supersede stream 11 with Install and stream 12 with SetFloor in Seg 2.
+		if err := st.Install(11, 9, 3, []byte("i11-acked")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(12, []Entry{ent(4, 2, []byte("b")), ent(5, 2, []byte("c"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetFloor(12, 5, []byte("f12-acked")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Stream 7: Remove -> Install(5) BEFORE stale refreshPins enters refreshMu!
+		if err := st.Remove(7); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Install(7, 5, 2, []byte("i5-stale")); err != nil {
+			t.Fatal(err)
+		}
+
+		entered, release := parkRefresh(st)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if rerr := st.refreshPins(pinReport{floorStreams: []uint64{7}}); rerr != nil {
+				t.Errorf("refreshPins: %v", rerr)
+			}
+		}()
+		<-entered // refreshPins snapshotted (5, 2, "i5-stale") and parked
+
+		// Newer Install(10) lands in Seg 2, then filler rotates to Seg 3 so the
+		// parked stale refresh lands in Seg 3 AFTER Install(10).
+		if err := st.Install(7, 10, 4, []byte("i10-acked")); err != nil {
+			t.Fatal(err)
+		}
+		last8 = fillRotate(t, st, 8, last8, segSize)
+		close(release)
+		wg.Wait()
+
+		// Stage 1 squeeze (while Seg 3 — holding the stale refresh record — is
+		// still ACTIVE): compacting filler stream 8 reclaims Seg 1 while Seg 2
+		// (holding the authoritative Install(10, "i10-acked")) MUST remain pinned!
+		// If the stale refresh in active Seg 3 stole floorSeg, Seg 2 would be
+		// reclaimed here without any refresh into Seg 3, losing Install(10) on reopen.
+		if err := st.SetFloor(8, last8, nil); err != nil {
+			t.Fatal(err)
+		}
+		verify := func(stage string, s *Store) {
+			t.Helper()
+			if f7, _ := s.First(7); f7 != 11 {
+				t.Fatalf("%s: First(7) = %d, want 11", stage, f7)
+			}
+			if l7, _ := s.Last(7); l7 != 10 {
+				t.Fatalf("%s: Last(7) = %d, want 10", stage, l7)
+			}
+			if m7, ok, _ := s.FloorMeta(7); !ok || string(m7) != "i10-acked" {
+				t.Fatalf("%s: FloorMeta(7) = (%q, %v), want i10-acked", stage, m7, ok)
+			}
+			if f11, _ := s.First(11); f11 != 10 {
+				t.Fatalf("%s: First(11) = %d, want 10", stage, f11)
+			}
+			if m11, ok, _ := s.FloorMeta(11); !ok || string(m11) != "i11-acked" {
+				t.Fatalf("%s: FloorMeta(11) = (%q, %v), want i11-acked", stage, m11, ok)
+			}
+			if f12, _ := s.First(12); f12 != 6 {
+				t.Fatalf("%s: First(12) = %d, want 6", stage, f12)
+			}
+			if m12, ok, _ := s.FloorMeta(12); !ok || string(m12) != "f12-acked" {
+				t.Fatalf("%s: FloorMeta(12) = (%q, %v), want f12-acked", stage, m12, ok)
+			}
+		}
+		verify("live-stage1", st)
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen after Stage 1 proves Seg 2 survived on disk with "i10-acked".
+		st2, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatalf("reopen stage1: %v", err)
+		}
+		verify("reopened-stage1", st2)
+
+		// Stage 2 squeeze: rotate past Seg 3 into Seg 4 and compact filler
+		// stream 8 completely — ALL sealed segments (including Seg 3 holding the
+		// stale refresh record) MUST reclaim cleanly down to 0 sealed segments!
+		last8 = fillRotate(t, st2, 8, last8, segSize)
+		if err := st2.SetFloor(8, last8, nil); err != nil {
+			_ = st2.Close()
+			t.Fatal(err)
+		}
+		if blockers, sealedN, err := st2.ReclaimBlockers(nil); err != nil || sealedN != 0 || len(blockers) != 0 {
+			_ = st2.Close()
+			t.Fatalf("stale refresh stranded sealed segments: blockers=%v sealed=%d err=%v", blockers, sealedN, err)
+		}
+		if err := st2.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		st3, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			t.Fatalf("reopen stage2: %v", err)
+		}
+		defer func() { _ = st3.Close() }()
+		verify("reopened-stage2", st3)
+	})
+
+	t.Run("concurrent-unpinning-append-between-reclaim-phases-does-not-strand", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			class Class
+		}{
+			{"durable-cell", Durable},
+			{"lazy-cell", Lazy},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := testStoreDir(t)
+				opts := testOptions(Options{SegmentSize: 1024})
+				st, err := Open(context.Background(), dir, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = st.Close() }()
+
+				// Seg 1: stream 10's idle cell + stream 1 entries 1..3 (rotates to Seg 2).
+				if err := st.Append(10, nil, cellOf(10, 1, 1), Durable); err != nil {
+					t.Fatal(err)
+				}
+				for i := uint64(1); i <= 4; i++ {
+					if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 260))}, nil, Durable); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, sealedBefore, err := st.ReclaimBlockers(nil); err != nil || sealedBefore == 0 {
+					t.Fatalf("sealedBefore = (%d, %v), want >= 1", sealedBefore, err)
+				}
+
+				// Park SetFloor(1, 4) at reclaimGate (AFTER Phase 1 evaluated
+				// Seg 1 as pinned by stream 10 and synced target), and advance
+				// stream 10's cell into active Seg 2 via Append (which does not
+				// call reclaim itself). Phase 2 MUST catch up and reclaim Seg 1
+				// rather than stranding Seg 1 with an empty pinReport!
+				newCell := cellOf(10, 2, 2)
+				st.seg.reclaimGate = sync.OnceFunc(func() {
+					if aerr := st.Append(10, nil, newCell, tc.class); aerr != nil {
+						t.Errorf("concurrent Append(10, %v): %v", tc.class, aerr)
+					}
+				})
+				if err := st.SetFloor(1, 4, []byte("f4")); err != nil {
+					t.Fatalf("SetFloor(1, 4): %v", err)
+				}
+				st.seg.reclaimGate = nil
+
+				if blockers, sealedAfter, err := st.ReclaimBlockers(nil); err != nil || sealedAfter != 0 || len(blockers) != 0 {
+					t.Fatalf("Seg 1 stranded after concurrent %s unpin: blockers=%v sealed=%d err=%v", tc.name, blockers, sealedAfter, err)
+				}
+				if err := st.Close(); err != nil {
+					t.Fatal(err)
+				}
+				st2, err := Open(context.Background(), dir, opts)
+				if err != nil {
+					t.Fatalf("reopen: %v", err)
+				}
+				defer func() { _ = st2.Close() }()
+				if gotC, ok, err := st2.CellOf(10); err != nil || !ok || gotC != *newCell {
+					t.Fatalf("reopened CellOf(10) = (%+v, %v, %v), want %+v", gotC, ok, err, *newCell)
+				}
+				if f1, _ := st2.First(1); f1 != 5 {
+					t.Fatalf("reopened First(1) = %d, want 5", f1)
+				}
+			})
+		}
+	})
+}
+
+// REQ-wal-reads, REQ-wal-reclaim-safety, REQ-wal-pin-refresh, REQ-wal-metrics:
+// randomized multi-stream property test exercising ScanLive callback writes
+// (same-stream SetFloor, cross-stream Install/Remove/Append, early callback
+// abort), stacked idle pins, pool vs unlink reclamation, and transient
+// post-commit cleanup faults against an independent in-memory reference model.
+func TestScanLiveCallbackAndDeferredReclaimProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		dir := testStoreDir(t)
+		defer func() { _ = removeAllRetry(dir) }()
+
+		segSize := int64(rapid.IntRange(384, 768).Draw(rt, "segSize"))
+		poolDepth := rapid.SampledFrom([]int{-1, 0, 2}).Draw(rt, "poolDepth")
+		injectCleanupFault := rapid.Bool().Draw(rt, "injectCleanupFault")
+
+		ffs := newFaultFS()
+		ffs.FS = NoSyncFS(OSFS())
+		var faultRemaining atomic.Int32
+		if injectCleanupFault {
+			faultRemaining.Store(int32(rapid.IntRange(1, 2).Draw(rt, "faultCount")))
+			ffs.arm("rename", func(name string) error {
+				if strings.HasSuffix(name, ".pool") && faultRemaining.Add(-1) >= 0 {
+					return errInjected
+				}
+				return nil
+			})
+			ffs.arm("remove", func(name string) error {
+				if strings.HasSuffix(name, ".seg") && faultRemaining.Add(-1) >= 0 {
+					return errInjected
+				}
+				return nil
+			})
+		}
+
+		opts := Options{
+			SegmentSize: segSize,
+			PoolDepth:   poolDepth,
+			CacheBytes:  -1,
+			FS:          ffs,
+		}
+		st, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			rt.Fatalf("open: %v", err)
+		}
+		defer func() {
+			if st != nil {
+				_ = st.Close()
+			}
+		}()
+
+		type streamModel struct {
+			floor  uint64
+			last   uint64
+			meta   []byte
+			hasM   bool
+			cell   Cell
+			hasC   bool
+			sealed bool
+			ents   map[uint64][]byte
+		}
+		model := map[uint64]*streamModel{}
+		getM := func(g uint64) *streamModel {
+			m := model[g]
+			if m == nil {
+				m = &streamModel{ents: map[uint64][]byte{}}
+				model[g] = m
+			}
+			return m
+		}
+
+		steps := rapid.IntRange(8, 22).Draw(rt, "steps")
+		for step := 0; step < steps; step++ {
+			g := uint64(rapid.IntRange(1, 5).Draw(rt, fmt.Sprintf("g%d", step)))
+			op := rapid.IntRange(0, 5).Draw(rt, fmt.Sprintf("op%d", step))
+			switch op {
+			case 0, 1: // Append entry (with optional Cell) or Cell-only
+				if cur := model[g]; cur != nil && cur.sealed {
+					continue
+				}
+				sm := getM(g)
+				var cellPtr *Cell
+				if rapid.Bool().Draw(rt, fmt.Sprintf("withCell%d", step)) {
+					c := Cell{Words: [5]uint64{g, uint64(step + 1), sm.last + 1}}
+					cellPtr = &c
+				}
+				if cellPtr != nil && rapid.IntRange(0, 3).Draw(rt, fmt.Sprintf("cellOnly%d", step)) == 0 {
+					if err := st.Append(g, nil, cellPtr, Durable); err != nil {
+						rt.Fatalf("step %d cell-only Append(%d): %v", step, g, err)
+					}
+					sm.cell = *cellPtr
+					sm.hasC = true
+					continue
+				}
+				idx := sm.last + 1
+				if idx == 0 {
+					idx = 1
+				}
+				maxPay := int(segSize) - int(headerLen) - 112
+				pay := bytes.Repeat([]byte{byte(step+1) ^ byte(g)}, rapid.IntRange(16, maxPay).Draw(rt, fmt.Sprintf("plen%d", step)))
+				if err := st.Append(g, []Entry{ent(idx, uint64(step+1), pay)}, cellPtr, Durable); err != nil {
+					rt.Fatalf("step %d Append(%d, %d): %v", step, g, idx, err)
+				}
+				sm.last = idx
+				sm.ents[idx] = pay
+				if cellPtr != nil {
+					sm.cell = *cellPtr
+					sm.hasC = true
+				}
+			case 2: // SetFloor or Install
+				sm := getM(g)
+				if sm.last > sm.floor {
+					newF := sm.floor + 1
+					meta := []byte(fmt.Sprintf("f-%d-%d", step, newF))
+					if err := st.SetFloor(g, newF, meta); err != nil {
+						rt.Fatalf("step %d SetFloor(%d, %d): %v", step, g, newF, err)
+					}
+					for k := sm.floor + 1; k <= newF; k++ {
+						delete(sm.ents, k)
+					}
+					sm.floor = newF
+					sm.meta = meta
+					sm.hasM = true
+				} else if !sm.sealed {
+					newF := sm.last + uint64(rapid.IntRange(1, 3).Draw(rt, fmt.Sprintf("instJump%d", step)))
+					meta := []byte(fmt.Sprintf("i-%d-%d", step, newF))
+					if err := st.Install(g, newF, uint64(step+1), meta); err != nil {
+						rt.Fatalf("step %d Install(%d, %d): %v", step, g, newF, err)
+					}
+					clear(sm.ents)
+					sm.floor = newF
+					sm.last = newF
+					sm.meta = meta
+					sm.hasM = true
+				}
+			case 3: // Remove
+				if err := st.Remove(g); err != nil {
+					rt.Fatalf("step %d Remove(%d): %v", step, g, err)
+				}
+				delete(model, g)
+			case 4: // Seal
+				sm := getM(g)
+				if err := st.Seal(g); err != nil {
+					rt.Fatalf("step %d Seal(%d): %v", step, g, err)
+				}
+				sm.sealed = true
+			case 5: // ScanLive with in-callback same-stream and cross-stream writes!
+				snapWant := map[uint64][]uint64{}
+				snapPay := map[uint64]map[uint64][]byte{}
+				for sg, sm := range model {
+					if sm.last > sm.floor {
+						snapPay[sg] = map[uint64][]byte{}
+						for k := sm.floor + 1; k <= sm.last; k++ {
+							snapWant[sg] = append(snapWant[sg], k)
+							snapPay[sg][k] = sm.ents[k]
+						}
+					}
+				}
+				abortEarly := rapid.IntRange(0, 4).Draw(rt, fmt.Sprintf("abort%d", step)) == 0
+				cbKind := rapid.IntRange(0, 3).Draw(rt, fmt.Sprintf("cbKind%d", step))
+				otherG := (g % 5) + 1
+				errStop := errors.New("prop-early-stop")
+				didCallbackWrite := false
+				gotSnap := map[uint64][]uint64{}
+				serr := st.ScanLive(context.Background(), func(sg uint64, ents []Entry) error {
+					for _, e := range ents {
+						if !bytes.Equal(e.Payload, snapPay[sg][e.Index]) {
+							return fmt.Errorf("snapshot payload mismatch stream %d idx %d", sg, e.Index)
+						}
+						gotSnap[sg] = append(gotSnap[sg], e.Index)
+					}
+					if !didCallbackWrite {
+						didCallbackWrite = true
+						switch cbKind {
+						case 0: // same-stream SetFloor
+							sm := getM(sg)
+							newF := ents[0].Index
+							if newF > sm.floor && newF <= sm.last {
+								meta := []byte(fmt.Sprintf("cb-%d-%d", step, newF))
+								if ferr := st.SetFloor(sg, newF, meta); ferr != nil {
+									return ferr
+								}
+								for k := sm.floor + 1; k <= newF; k++ {
+									delete(sm.ents, k)
+								}
+								sm.floor = newF
+								sm.meta = meta
+								sm.hasM = true
+							}
+						case 1: // cross-stream Install
+							tg := otherG
+							if tg == sg {
+								tg = (sg % 5) + 1
+							}
+							tsm := getM(tg)
+							if !tsm.sealed {
+								newF := tsm.last + 2
+								meta := []byte(fmt.Sprintf("cb-i-%d-%d", step, newF))
+								if ierr := st.Install(tg, newF, uint64(step+1), meta); ierr != nil {
+									return ierr
+								}
+								clear(tsm.ents)
+								tsm.floor = newF
+								tsm.last = newF
+								tsm.meta = meta
+								tsm.hasM = true
+							}
+						case 2: // cross-stream Remove
+							tg := otherG
+							if tg == sg {
+								tg = (sg % 5) + 1
+							}
+							if _, hasSnap := snapWant[tg]; !hasSnap {
+								if rerr := st.Remove(tg); rerr != nil {
+									return rerr
+								}
+								delete(model, tg)
+							}
+						case 3: // cross-stream Append
+							tg := otherG
+							if tg == sg {
+								tg = (sg % 5) + 1
+							}
+							if cur := model[tg]; cur == nil || !cur.sealed {
+								tsm := getM(tg)
+								idx := tsm.last + 1
+								if idx == 0 {
+									idx = 1
+								}
+								pay := []byte(fmt.Sprintf("cb-app-%d-%d", step, idx))
+								if aerr := st.Append(tg, []Entry{ent(idx, uint64(step+1), pay)}, nil, Durable); aerr != nil {
+									return aerr
+								}
+								tsm.last = idx
+								tsm.ents[idx] = pay
+							}
+						}
+						if abortEarly {
+							return errStop
+						}
+					}
+					return nil
+				})
+				if abortEarly && didCallbackWrite {
+					if !errors.Is(serr, errStop) {
+						rt.Fatalf("step %d ScanLive early abort = %v, want %v", step, serr, errStop)
+					}
+				} else if serr != nil {
+					rt.Fatalf("step %d ScanLive: %v", step, serr)
+				} else {
+					for sg, wantIdx := range snapWant {
+						if !slices.Equal(gotSnap[sg], wantIdx) {
+							rt.Fatalf("step %d ScanLive(%d) = %v, want %v", step, sg, gotSnap[sg], wantIdx)
+						}
+					}
+				}
+			}
+		}
+
+		// Disarm faults and compact all remaining streams completely: every
+		// sealed segment must drain to 0 and ReclaimErrorActive must clear.
+		ffs.arm("rename", nil)
+		ffs.arm("remove", nil)
+		for sg, sm := range model {
+			if sm.last > sm.floor {
+				meta := []byte("final-compact")
+				if err := st.SetFloor(sg, sm.last, meta); err != nil {
+					rt.Fatalf("final SetFloor(%d, %d): %v", sg, sm.last, err)
+				}
+				clear(sm.ents)
+				sm.floor = sm.last
+				sm.meta = meta
+				sm.hasM = true
+			}
+		}
+		// Trigger one guaranteed reclamation pass after disarming faults in case
+		// all streams already had floor == last while an injected fault was active.
+		// On tiny segments (for example, 384B), 5 streams' live cell+floor+seal
+		// pin records (~770B) can legitimately span multiple segments without any
+		// entry blockers (testing that reclaimLoop's initMaxSealedSeq bound never
+		// livelocks when total pin records exceed one segment).
+		if err := st.Remove(999); err != nil {
+			rt.Fatalf("final cleanup trigger Remove(999): %v", err)
+		}
+		maxPinSealed := int((900+(segSize-headerLen)-1)/(segSize-headerLen)) + 1
+		blockers, sealedAfterCompact, berr := st.ReclaimBlockers(nil)
+		if berr != nil || len(blockers) != 0 || sealedAfterCompact > maxPinSealed {
+			rt.Fatalf("after entry compaction: blockers=%v sealed=%d (maxPinSealed=%d) err=%v",
+				blockers, sealedAfterCompact, maxPinSealed, berr)
+		}
+
+		m := st.Metrics()
+		if m.Poisoned || m.ReclaimErrorActive {
+			rt.Fatalf("final Metrics = %+v, want unpoisoned and ReclaimErrorActive=false", m)
+		}
+		if m.Rotations != m.Recycles+m.PrewarmServed+m.WarmStalls {
+			rt.Fatalf("rotation accounting identity broken: %+v", m)
+		}
+		if m.ReclaimFailures > 0 && !errors.Is(m.LastReclaimError, errInjected) {
+			rt.Fatalf("unexpected LastReclaimError: %+v", m)
+		}
+
+		checkModel := func(stage string, s *Store) {
+			for g := uint64(1); g <= 5; g++ {
+				sm := model[g]
+				f, ferr := s.First(g)
+				l, lerr := s.Last(g)
+				if ferr != nil || lerr != nil {
+					rt.Fatalf("%s bounds(%d) err: %v / %v", stage, g, ferr, lerr)
+				}
+				if sm == nil || (sm.last == 0 && !sm.hasM && !sm.hasC && !sm.sealed) {
+					if f != 1 || l != 0 {
+						rt.Fatalf("%s removed stream %d bounds = (%d, %d), want (1, 0)", stage, g, f, l)
+					}
+					if c, ok, cerr := s.CellOf(g); cerr != nil || ok {
+						rt.Fatalf("%s removed stream %d CellOf = (%+v, %v, %v)", stage, g, c, ok, cerr)
+					}
+					if sealed, serr := s.Sealed(g); serr != nil || sealed {
+						rt.Fatalf("%s removed stream %d Sealed = (%v, %v)", stage, g, sealed, serr)
+					}
+					continue
+				}
+				if f != sm.floor+1 || l != sm.last {
+					rt.Fatalf("%s stream %d bounds = (%d, %d), want (%d, %d)", stage, g, f, l, sm.floor+1, sm.last)
+				}
+				gm, ok, merr := s.FloorMeta(g)
+				if merr != nil || ok != sm.hasM || (ok && !bytes.Equal(gm, sm.meta)) {
+					rt.Fatalf("%s stream %d FloorMeta = (%q, %v, %v), want (%q, %v)", stage, g, gm, ok, merr, sm.meta, sm.hasM)
+				}
+				gc, cok, cerr := s.CellOf(g)
+				if cerr != nil || cok != sm.hasC || (cok && gc != sm.cell) {
+					rt.Fatalf("%s stream %d CellOf = (%+v, %v, %v), want (%+v, %v)", stage, g, gc, cok, cerr, sm.cell, sm.hasC)
+				}
+				gs, serr := s.Sealed(g)
+				if serr != nil || gs != sm.sealed {
+					rt.Fatalf("%s stream %d Sealed = (%v, %v), want %v", stage, g, gs, serr, sm.sealed)
+				}
+			}
+		}
+		checkModel("live", st)
+		if rep, serr := st.Scrub(context.Background()); serr != nil || len(rep.Findings) != 0 {
+			rt.Fatalf("Scrub: rep=%+v err=%v", rep, serr)
+		}
+		if err := st.Close(); err != nil {
+			rt.Fatalf("close: %v", err)
+		}
+		mClosed := st.Metrics()
+		if mClosed.ReclaimFailures != m.ReclaimFailures || mClosed.ReclaimErrorActive {
+			rt.Fatalf("closed Metrics mismatch: before=%+v after=%+v", m, mClosed)
+		}
+		st = nil
+
+		st2, err := Open(context.Background(), dir, opts)
+		if err != nil {
+			rt.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+		checkModel("reopen", st2)
+
+		// Once all remaining live streams are removed, every metadata pin is
+		// tombstoned and sealed segments must drain all the way to 0.
+		for g := uint64(1); g <= 5; g++ {
+			if err := st2.Remove(g); err != nil {
+				rt.Fatalf("post-reopen Remove(%d): %v", g, err)
+			}
+		}
+		waitForSealedCount(t, st2, 0)
 	})
 }

@@ -121,10 +121,16 @@ func TestInstallReplayOrderRobust(t *testing.T) {
 func TestFloorMetaFoldIsIndexGated(t *testing.T) {
 	ix := newIndex(testStoreDir(t), 0, OSFS())
 	ix.noteFloor(1, 10, 2, []byte("new"))
-	ix.noteFloor(1, 1, 1, []byte("stale")) // file-order-later, index-older
-	idx, epoch, meta, ok := ix.floorMeta(1)
-	if !ok || idx != 10 || epoch != 2 || string(meta) != "new" {
-		t.Fatalf("fold served (%d, %d, %q, %v), want the index-newest (10, 2, new)", idx, epoch, meta, ok)
+	ix.noteInstall(1, 1, 1, []byte("stale")) // file-order-later, index-older (even opposite kind)
+	idx, epoch, meta, isInstall, ok := ix.floorMeta(1)
+	if !ok || idx != 10 || epoch != 2 || string(meta) != "new" || isInstall {
+		t.Fatalf("fold served (%d, %d, %q, isInstall=%v, ok=%v), want (10, 2, new, false, true)", idx, epoch, meta, isInstall, ok)
+	}
+	ix.noteInstall(2, 10, 2, []byte("new-inst"))
+	ix.noteFloor(2, 1, 1, []byte("stale-floor"))
+	idx2, epoch2, meta2, isInstall2, ok2 := ix.floorMeta(2)
+	if !ok2 || idx2 != 10 || epoch2 != 2 || string(meta2) != "new-inst" || !isInstall2 {
+		t.Fatalf("install fold served (%d, %d, %q, isInstall=%v, ok=%v), want (10, 2, new-inst, true, true)", idx2, epoch2, meta2, isInstall2, ok2)
 	}
 }
 

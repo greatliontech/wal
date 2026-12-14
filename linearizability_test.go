@@ -247,50 +247,48 @@ func TestColdReadPinnedAcrossConcurrentReclaimAndRecycle(t *testing.T) {
 	}()
 	<-readEntered
 
-	// Start SetFloor(1, 3): segment 1 is now deletable, so removeDeletable
-	// fences segment 1 and waits on readPins without holding s.mu.
-	floorDone := make(chan error, 1)
-	go func() {
-		floorDone <- st.SetFloor(1, 3, []byte("f3"))
-	}()
-
-	// Wait until segment 1 is fenced in readPins, proving SetFloor reached
-	// fenceAndCheckDrained and parked in waitDrained.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		st.seg.readPins.mu.Lock()
-		fenced := st.seg.readPins.minLiveSeq > 1
-		st.seg.readPins.mu.Unlock()
-		if fenced {
-			break
-		}
-		if time.Now().After(deadline) {
-			close(readRelease)
-			t.Fatal("SetFloor did not fence segment 1")
-		}
-		time.Sleep(time.Millisecond)
+	// SetFloor(1, 3) makes segment 1 deletable: because r1 holds a cold-read
+	// pin on segment 1, SetFloor fences segment 1 against new cold pins,
+	// defers physical reclamation behind r1's pin, and returns immediately
+	// without blocking on r1.
+	if ferr := st.SetFloor(1, 3, []byte("f3")); ferr != nil {
+		close(readRelease)
+		t.Fatalf("SetFloor failed: %v", ferr)
 	}
 
-	// Segment 1 MUST still exist on disk while r1 holds its pin.
+	st.seg.readPins.mu.Lock()
+	fenced := st.seg.readPins.minLiveSeq > 1
+	st.seg.readPins.mu.Unlock()
+	if !fenced {
+		close(readRelease)
+		t.Fatal("SetFloor did not fence segment 1")
+	}
+
+	// Segment 1 MUST still exist on disk while r1 holds its pin, and a reader
+	// pin deferral is NOT a reclamation failure.
 	if _, serr := os.Stat(segsBefore[0]); serr != nil {
 		close(readRelease)
 		t.Fatalf("segment 1 was renamed/removed while cold reader held pin: %v", serr)
 	}
-
-	// Live appends on stream 2 MUST NOT stall while removeDeletable drains r1.
-	if err := st.Append(2, []Entry{ent(7, 1, []byte("unblocked"))}, nil, Durable); err != nil {
+	if m := st.Metrics(); m.ReclaimFailures != 0 || m.ReclaimErrorActive || m.LastReclaimError != nil {
 		close(readRelease)
-		t.Fatalf("concurrent append blocked or failed during cold-read drain: %v", err)
+		t.Fatalf("reader-pin deferral falsely reported as failure: %+v", m)
 	}
 
-	// A new cold reader arriving after the fence gets ErrCompacted cleanly.
+	// Live appends on stream 2 MUST NOT stall while segment 1 is pinned.
+	if err := st.Append(2, []Entry{ent(7, 1, []byte("unblocked"))}, nil, Durable); err != nil {
+		close(readRelease)
+		t.Fatalf("concurrent append blocked or failed during pinned read: %v", err)
+	}
+
+	// A new cold reader arriving after the floor advance gets ErrCompacted cleanly.
 	if _, err := st.Entries(1, 1, 4, math.MaxInt64); !errors.Is(err, ErrCompacted) {
 		close(readRelease)
 		t.Fatalf("post-fence cold reader got %v, want ErrCompacted", err)
 	}
 
-	// Release r1: it completes with the intact pre-floor entries, and
-	// SetFloor immediately finishes reclaiming segment 1 into the pool.
+	// Release r1: it completes with the intact pre-floor entries, and automatic
+	// background retry reclaims segment 1 into the pool with zero new SetFloors.
 	hfs.setOnRead(nil)
 	close(readRelease)
 
@@ -303,8 +301,16 @@ func TestColdReadPinnedAcrossConcurrentReclaimAndRecycle(t *testing.T) {
 			t.Fatalf("pinned cold entry %d corrupted: %+v", k, e)
 		}
 	}
-	if ferr := <-floorDone; ferr != nil {
-		t.Fatalf("SetFloor failed: %v", ferr)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if st.Metrics().PoolDepth >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deferred reclamation did not automatically move drained segment 1 to pool")
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	// Force rotations so the pooled segment 1 file is recycled and overwritten

@@ -132,6 +132,7 @@ func Open(ctx context.Context, dir string, o Options) (*Store, error) {
 		ix:       ix,
 		scrubSem: make(chan struct{}, 1),
 	}
+	seg.deferReclaimFn = w.reclaimDeferred
 	if o.ScrubEvery > 0 {
 		scrubCtx, scrubCancel := context.WithCancel(context.Background())
 		w.scrubCancel = scrubCancel
@@ -307,7 +308,7 @@ func (w *Store) Install(stream, index, epoch uint64, meta []byte) error {
 	}
 	seq, _, err := w.seg.writeSized(int(wireLen), func(buf []byte) []byte {
 		return installPayload(buf, stream, index, epoch, meta)
-	}, writeTouch{stream: stream, instIdx: index})
+	}, writeTouch{stream: stream, floorIdx: index})
 	if err != nil {
 		return err
 	}
@@ -329,7 +330,7 @@ func (w *Store) FloorMeta(stream uint64) (meta []byte, ok bool, err error) {
 	if err := w.seg.readErr(); err != nil {
 		return nil, false, err
 	}
-	_, _, meta, ok = w.ix.floorMeta(stream)
+	_, _, meta, _, ok = w.ix.floorMeta(stream)
 	return meta, ok, nil
 }
 
@@ -373,10 +374,19 @@ func (w *Store) SetFloor(stream uint64, index uint64, meta []byte) error {
 }
 
 // reclaim runs prefix segment reclamation (force-syncing pending metadata
-// first). If the oldest sealed segment's entry floors are satisfied and only
-// stale metadata pins block reclamation, fresh pin records are re-emitted
-// into the active segment and reclamation retries once.
+// first). If the oldest non-deletable sealed segment's entry floors are
+// satisfied and only stale metadata pins block reclamation, fresh pin records
+// are re-emitted into the active segment and reclamation continues across any
+// stacked idle-pinned prefix segments that were already sealed at entry.
 func (w *Store) reclaim() error {
+	return w.reclaimLoop(true)
+}
+
+func (w *Store) reclaimDeferred() {
+	_ = w.reclaimLoop(false)
+}
+
+func (w *Store) reclaimLoop(mustSync bool) error {
 	var rep *pinReport
 	if v := w.pinReportPool.Get(); v != nil {
 		rep = v.(*pinReport)
@@ -387,23 +397,30 @@ func (w *Store) reclaim() error {
 		rep.resetForPool()
 		w.pinReportPool.Put(rep)
 	}()
+	initMaxSealedSeq := 0
+	prevBlockerSeq := 0
 	for attempt := 0; ; attempt++ {
-		reclaimed, err := w.seg.removeDeletable(rep)
+		reclaimed, maxSealedSeq, err := w.seg.removeDeletable(rep, mustSync)
+		if attempt == 0 {
+			initMaxSealedSeq = maxSealedSeq
+		}
 		if reclaimed > 0 {
 			w.ix.pruneTombSegs(w.seg.minInServiceSeq() - 1)
 		}
 		if err != nil {
 			return err
 		}
-		if attempt > 0 || (len(rep.cellStreams) == 0 && len(rep.floorStreams) == 0 && len(rep.sealStreams) == 0 && len(rep.instStreams) == 0) {
+		if rep.empty() || rep.blockerSeq <= prevBlockerSeq || rep.blockerSeq > initMaxSealedSeq {
 			return nil
 		}
+		prevBlockerSeq = rep.blockerSeq
 		if err := w.refreshPins(*rep); err != nil {
 			if errors.Is(err, ErrSequenceExhausted) {
 				return nil
 			}
 			return err
 		}
+		mustSync = true
 	}
 }
 
@@ -416,7 +433,7 @@ func (w *Store) reclaim() error {
 func (w *Store) refreshPins(rep pinReport) error {
 	w.refreshMu.Lock()
 	defer w.refreshMu.Unlock()
-	nTotal := len(rep.cellStreams) + len(rep.floorStreams) + len(rep.instStreams) + len(rep.sealStreams)
+	nTotal := len(rep.cellStreams) + len(rep.floorStreams) + len(rep.sealStreams)
 	if nTotal == 0 {
 		return nil
 	}
@@ -464,10 +481,10 @@ func (w *Store) refreshPins(rep pinReport) error {
 		})
 	}
 	for _, rg := range rep.floorStreams {
-		// The atomic summary triple, never a torn pairing of a fresh
-		// bounds read with older metadata — absent means removed since
+		// The atomic summary snapshot, preserving whether the authoritative
+		// summary came from Install or SetFloor — absent means removed since
 		// the report (a tombstoned stream reads as never-written).
-		idx, epoch, meta, ok := w.ix.floorMeta(rg)
+		idx, epoch, meta, isInstall, ok := w.ix.floorMeta(rg)
 		if !ok {
 			continue
 		}
@@ -475,27 +492,15 @@ func (w *Store) refreshPins(rep pinReport) error {
 			w.refreshGate()
 		}
 		off := len(rawSlab)
-		rawSlab = floorPayload(rawSlab, rg, idx, epoch, meta)
+		if isInstall {
+			rawSlab = installPayload(rawSlab, rg, idx, epoch, meta)
+		} else {
+			rawSlab = floorPayload(rawSlab, rg, idx, epoch, meta)
+		}
 		items = append(items, batchRecord{
 			off: off,
 			end: len(rawSlab),
 			t:   writeTouch{stream: rg, floorIdx: idx},
-		})
-	}
-	for _, rg := range rep.instStreams {
-		idx, epoch, meta, ok := w.ix.floorMeta(rg)
-		if !ok {
-			continue
-		}
-		if w.refreshGate != nil {
-			w.refreshGate()
-		}
-		off := len(rawSlab)
-		rawSlab = installPayload(rawSlab, rg, idx, epoch, meta)
-		items = append(items, batchRecord{
-			off: off,
-			end: len(rawSlab),
-			t:   writeTouch{stream: rg, instIdx: idx},
 		})
 	}
 	for _, rg := range rep.sealStreams {
@@ -696,7 +701,10 @@ func (w *Store) Stats() Stats {
 // resolves pending completions with the original flush error.
 func (w *Store) Close() error {
 	w.checkInit()
-	driver := w.seg.beginClose()
+	driver, deferReclaim := w.seg.beginClose()
+	if deferReclaim {
+		<-w.seg.deferReclaimDone
+	}
 	if w.scrubCancel != nil {
 		w.scrubCancel()
 		<-w.scrubDone

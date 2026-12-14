@@ -182,8 +182,11 @@ or appends to other streams:
   in a single sequential pass across the referenced segments (emitting
   no compacted, tombstoned, or rewind-superseded entries), detaching
   entry payloads from internal scan buffers, honoring `ctx` cancellation
-  between reads without latching the store, and stopping early with
-  `fn`'s error if `fn` returns non-nil.
+  between reads without latching the store, stopping early with `fn`'s
+  error if `fn` returns non-nil, and permitting `fn` to invoke store
+  write operations (or wait on concurrent writers) under §7's
+  same-stream serialization and `Close` rules without deadlocking
+  against the scan's held snapshot pins (§6.1).
 
 **REQ-wal-close** (behavior): `Close` MUST flush any not-yet-flushed
 records — draining all accepted `AppendAsync` completions in per-stream
@@ -747,19 +750,25 @@ interference axis is the write grid under a concurrent pass).
 **REQ-wal-reclaim-safety** (invariant): deletion MUST be prefix-only —
 a segment is reclaimable only when every stream's live data has moved
 past it — with pending metadata records that justify the
-reclamation force-flushed before any file is reclaimed, and the
-directory fsync that persists the batch of renames/removes as the
-reclamation barrier:
+reclamation force-flushed before any file is reclaimed, the directory
+fsync that persists each completed prefix or full batch of
+renames/removes as the reclamation barrier, and any reclaimable suffix
+blocked at or behind an active cold-read or `ScanLive` segment pin
+deferred without blocking the writer (reclaiming only the unpinned
+prefix strictly ahead of the lowest pinned segment so bytes still
+referenced by an active reader are never recycled or unlinked, then
+automatically retrying deferred physical reclamation as blocking pins
+drain even if no later writes arrive):
 
 - every non-superseded entry it holds for a live stream (up to
   `min(maxIdx, last)`, where `maxIdx` is the highest index of the
   stream's final entry-carrying append in that segment) is at or below
   that stream's floor;
 - it is not the newest holder of any live stream's state cell record,
-  floor record, install record, or seal record (the pins) — where
-  "newest" for floor and install records is by the record's own
-  index, never by file order (a stale re-emission landing later in a
-  later segment holds no pin);
+  floor-or-install summary record, or seal record (the pins) — where
+  "newest" for the unified floor-or-install summary pin is by the
+  record's own index, never by file order (a stale re-emission landing
+  later in a later segment holds no pin);
 - streams dead by tombstone pin nothing (their newest tombstone must
   itself be durable, which Remove guarantees).
 
@@ -782,16 +791,18 @@ solely via stale cell, floor, install, or seal pins.
 pins (a stream whose state cell, floor, install, or seal record
 simply hasn't been rewritten in a long time) MUST be unblocked by the
 store re-emitting the current state cell (at its current revision,
-REQ-wal-revision-order), floor, install summary, or seal into the
-active segment, then retrying — where refresh,
-the one writer of another stream's records, is internally excluded
-from racing that stream's Remove (a refresh landing after a tombstone
-would resurrect the stream, REQ-wal-tombstone-final). A refresh
-racing the pinned stream's own floor raise may re-emit a superseded
-record into a later segment; the pins and the metadata fold gate on
-the record's own index, so a stale re-emission neither steals the pin
-from the authoritative record's segment nor regresses the served
-floor or its metadata (enforced by
+REQ-wal-revision-order), authoritative floor or install summary, or seal
+into the active segment, then retrying across consecutive stacked
+idle-pinned sealed segments in a single reclamation trigger — where
+refresh, the one writer of another stream's records, is internally
+excluded from racing that stream's Remove (a refresh landing after a
+tombstone would resurrect the stream, REQ-wal-tombstone-final). A
+refresh racing the pinned stream's own floor raise or installation may
+re-emit a superseded record into a later segment; the unified
+floor-summary pin and metadata fold gate on the record's own index, so a
+stale re-emission neither steals the pin from the authoritative record's
+segment nor leaves an orphan pin on the later segment nor regresses the
+served floor or its metadata (enforced by
 TestStaleFloorRefreshKeepsAuthoritativePin,
 TestStaleInstallRefreshKeepsAuthoritativePin, and — for the cell pin,
 the variant the public reclamation path itself drives —
@@ -868,15 +879,18 @@ concurrency contract:
 - Reads (`First`, `Last`, `Epoch`, `Entries`, `CellOf`, `FloorMeta`,
   `Sealed`, `Streams`, `ScanLive`, `ReclaimBlockers`) are fully
   concurrent with all operations on the same stream and on other
-  streams, and are linearizable: a read concurrent with `Append` (including rewinds), `SetFloor` (including
-  segment reclamation and pool recycling), `Install`, `Seal`, or
-  `Remove` observes a single consistent stream state — never
-  panicking when a concurrent rewind or `Remove` shrinks `last`
-  below a prior `Last()` snapshot, never surfacing raw provider or
-  file-reclamation errors in place of `ErrCompacted` or
-  `ErrUnavailable`, never splicing entries across a rewind or stream
-  recreation boundary (REQ-wal-rewind-authority), and never exposing
-  an unpersisted `Cell` from a rejected or failed write.
+  streams (including writes invoked directly from a `ScanLive` callback
+  or waited on by one, subject to the same-stream write-serialization
+  and `Close` rules), and are linearizable: a read concurrent with
+  `Append` (including rewinds), `SetFloor` (including segment
+  reclamation and pool recycling), `Install`, `Seal`, or `Remove`
+  observes a single consistent stream state — never panicking when a
+  concurrent rewind or `Remove` shrinks `last` below a prior `Last()`
+  snapshot, never surfacing raw provider or file-reclamation errors in
+  place of `ErrCompacted` or `ErrUnavailable`, never splicing entries
+  across a rewind or stream recreation boundary
+  (REQ-wal-rewind-authority), and never exposing an unpersisted `Cell`
+  from a rejected or failed write.
 - `Close` is an operation under the same contract: callers finish
   active operational method calls before calling `Close`, though
   callers need not wait for or read `done` channels from already-accepted
@@ -919,16 +933,20 @@ reopen-and-replay as the recovery:
 - Not on the path: upfront caller-input, `ErrRecordTooLarge`
   (REQ-wal-record-size), and `ErrSequenceExhausted`
   (REQ-wal-seq-no-reuse) refusals; a failed warmed-spare rename
-  (rotation falls back to inline creation); reclamation renames and
-  removes (their errors are returned and the pass retried later,
-  latching nothing — no acked durability rides a deferred
-  reclamation); read-path corruption, which errors only the read
-  (REQ-wal-cold-read); a scrub finding against a fully-dead segment,
-  and the scrub's own I/O errors (read errors never latch —
-  REQ-wal-cold-read's discipline; an unreadable segment proves
-  nothing about its content, only a VERIFIED refutation latches, and
-  a genuinely dying device latches through the append path's own
-  writes).
+  (rotation falls back to inline creation); post-commit reclamation
+  renames into the pool and segment removes (neither immediate nor
+  deferred cleanup failures latch the store or turn a committed
+  `SetFloor`, `Install`, or `Remove` into an error — any completed
+  prefix of directory changes in an interrupted batch is still
+  directory-synced, remaining obsolete segments stay queued for retry on
+  the next reclamation pass, and failures are reported via `Metrics`
+  under §9 while directory `fsync`s and pool-to-active rotation renames
+  remain fatal under the first clause); read-path corruption, which
+  errors only the read (REQ-wal-cold-read); a scrub finding against a
+  fully-dead segment, and the scrub's own I/O errors (read errors never
+  latch — REQ-wal-cold-read's discipline; an unreadable segment proves
+  nothing about its content, only a VERIFIED refutation latches, and a
+  genuinely dying device latches through the append path's own writes).
 - Only real device faults latch: the store never manufactures one
   from its own teardown — closing the active file waits out in-flight
   flushes (the fd fence), so a flush error can never be a
@@ -959,10 +977,14 @@ prewarm_served + warm_stalls`:
 - `flushes`, `appends`, `bytes_written`, `live_bytes`, `segments`,
   `pool_depth`, `rotations`, `recycles`, `prewarm_served`,
   `warm_stalls`, `flush_duration_ema`, `flush_in_flight_age`,
-  `last_wave`, `cold_scans`,
-  `cache_bytes`, `cache_budget`, `scrubs`, `scrub_bytes`,
-  `scrub_findings`, and `poisoned` (with the latched
-  cause).
+  `last_wave`, `cold_scans`, `cache_bytes`, `cache_budget`, `scrubs`,
+  `scrub_bytes`, `scrub_findings`, `reclaim_failures` and
+  `reclaim_error_active` (with the most recent original post-commit
+  reclamation cleanup error cause retained alongside the monotone
+  store-lifetime failure count across later successful retries and after
+  `Close`, `reclaim_error_active` clearing once a subsequent pass
+  resolves the blocked cleanup, and reader-pin deferral treated as
+  healthy non-failure), and `poisoned` (with the latched cause).
 
 **REQ-wal-config-scale-free** (behavior): every configuration knob
 MUST be a measured-tradeoff-curve choice with safe zero-value defaults:

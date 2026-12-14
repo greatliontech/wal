@@ -264,17 +264,21 @@ type segments struct {
 		// protocol is waiter-driven and an async append has no
 		// waiter — the driver is that waiter so a pending durable op makes
 		// progress without future work.
-		compDriverOn bool
+		compDriverOn   bool
+		deferReclaimOn bool
 	}
 	// syncedMirror mirrors sy.synced for lock-free fast-path reads
 	// (Store.DurableSeq inline completion checks). It stores INSIDE the
 	// sy.mu section that advances synced, so a reader that observes
 	// a covering value is ordered after the publish.
-	syncedMirror   atomic.Uint64
-	flushEMA       atomic.Int64  // successful wave flush latency in ns (EMA, alpha=1/8)
-	lastBatch      atomic.Uint64 // records newly covered by the most recent flush wave
-	flusherDone    chan struct{}
-	compDriverDone chan struct{}
+	syncedMirror     atomic.Uint64
+	flushEMA         atomic.Int64  // successful wave flush latency in ns (EMA, alpha=1/8)
+	lastBatch        atomic.Uint64 // records newly covered by the most recent flush wave
+	flusherDone      chan struct{}
+	compDriverDone   chan struct{}
+	deferReclaimStop chan struct{}
+	deferReclaimDone chan struct{}
+	deferReclaimFn   func()
 	// flushRefs spans active fd capture through publication of the flush
 	// result. Rotation and Close must see that result before issuing another
 	// flush: a writeback error may be reported only once.
@@ -288,6 +292,15 @@ type segments struct {
 	// reclaimGate is a test seam: called (when non-nil) in removeDeletable
 	// between Phase 1's sync(target) and Phase 2's reclaimMu acquisition.
 	reclaimGate func()
+
+	// deferReclaimHook is a test seam: called (when non-nil) after each
+	// background deferred-reclamation retry pass completes.
+	deferReclaimHook func()
+
+	reclaimErrMu     sync.Mutex
+	reclaimFailures  int64
+	reclaimErrActive bool
+	lastReclaimErr   error
 
 	fsyncs    atomic.Int64
 	bytes     atomic.Int64
@@ -324,13 +337,16 @@ type segments struct {
 // (removeDeletable) and Close. Lock order: {segments.mu, index.mu} ->
 // segReadPins.mu (segReadPins is a leaf).
 type segReadPins struct {
-	mu         sync.Mutex
-	cond       *sync.Cond
-	refs       map[int]int
-	files      map[int]File
-	closing    bool
-	minLiveSeq int
-	waiters    int
+	mu             sync.Mutex
+	cond           *sync.Cond
+	refs           map[int]int
+	files          map[int]File
+	closing        bool
+	minLiveSeq     int
+	waiters        int
+	minDeferredSeq int
+	deferFenceSeq  int
+	reclaimWake    chan struct{}
 }
 
 func (p *segReadPins) init() {
@@ -364,6 +380,21 @@ func (p *segReadPins) release(seg int) {
 		delete(p.refs, seg)
 		if p.waiters > 0 {
 			p.cond.Broadcast()
+		}
+		if p.deferFenceSeq > 0 && !p.closing && seg < p.deferFenceSeq {
+			minPin := p.minPinnedBeforeLocked(p.deferFenceSeq)
+			if minPin == 0 || minPin > p.minDeferredSeq {
+				p.minDeferredSeq = minPin
+				if minPin == 0 {
+					p.deferFenceSeq = 0
+				}
+				if p.reclaimWake != nil {
+					select {
+					case p.reclaimWake <- struct{}{}:
+					default:
+					}
+				}
+			}
 		}
 	} else {
 		p.refs[seg] = n
@@ -404,22 +435,11 @@ func (p *segReadPins) openCachedRead(fsys FS, dir string, seg int) (f File, ownC
 	return f, false, nil
 }
 
-func (p *segReadPins) takeFilesBefore(minSeq int) []File {
-	p.mu.Lock()
-	var out []File
-	for seg, f := range p.files {
-		if seg < minSeq {
-			out = append(out, f)
-			delete(p.files, seg)
-		}
-	}
-	p.mu.Unlock()
-	return out
-}
-
 func (p *segReadPins) closeAll() {
 	p.mu.Lock()
 	p.closing = true
+	p.minDeferredSeq = 0
+	p.deferFenceSeq = 0
 	for len(p.refs) > 0 {
 		p.waiters++
 		p.cond.Wait()
@@ -436,48 +456,91 @@ func (p *segReadPins) closeAll() {
 	}
 }
 
-func (p *segReadPins) hasPinnedBeforeLocked(minSeq int) bool {
+func (p *segReadPins) minPinnedBeforeLocked(limitSeq int) int {
+	minPin := 0
 	for seg, c := range p.refs {
-		if seg < minSeq && c > 0 {
-			return true
+		if c > 0 && seg < limitSeq && (minPin == 0 || seg < minPin) {
+			minPin = seg
 		}
 	}
-	return false
+	return minPin
 }
 
-// fenceAndCheckDrained advances minLiveSeq to at least minSeq (blocking any
-// new cold reader from pinning segments < minSeq) and reports whether zero
-// active pins remain below minSeq.
-func (p *segReadPins) fenceAndCheckDrained(minSeq int) bool {
-	p.mu.Lock()
-	if minSeq > p.minLiveSeq {
-		p.minLiveSeq = minSeq
+func (p *segReadPins) takeFilesBeforeLocked(limitSeq int) []File {
+	var out []File
+	for seg, f := range p.files {
+		if seg < limitSeq {
+			out = append(out, f)
+			delete(p.files, seg)
+		}
 	}
-	drained := !p.hasPinnedBeforeLocked(minSeq)
-	p.mu.Unlock()
-	return drained
+	return out
 }
 
-func (p *segReadPins) waitDrained(minSeq int) {
+// fenceUnpinnedPrefix fences all candidate deletable victims against new cold
+// pins (preventing reader starvation), computes the leading prefix strictly
+// ahead of any active reader pin so prefix-only deletion never recycles bytes
+// an active reader still references, detaches cached read handles for that
+// unpinned prefix, and arms deferred retry wakeup when any victim remains
+// pinned.
+func (p *segReadPins) fenceUnpinnedPrefix(victims []*segMeta) (unpinnedCount int, deferred bool, wakeCh chan struct{}, filesToClose []File) {
+	fullFenceSeq := victims[len(victims)-1].seq + 1
 	p.mu.Lock()
-	for p.hasPinnedBeforeLocked(minSeq) {
-		p.waiters++
-		p.cond.Wait()
-		p.waiters--
+	if fullFenceSeq > p.minLiveSeq {
+		p.minLiveSeq = fullFenceSeq
+	}
+	minPin := p.minPinnedBeforeLocked(fullFenceSeq)
+	if minPin == 0 {
+		unpinnedCount = len(victims)
+		if p.deferFenceSeq <= fullFenceSeq {
+			p.minDeferredSeq = 0
+			p.deferFenceSeq = 0
+		} else {
+			p.minDeferredSeq = p.minPinnedBeforeLocked(p.deferFenceSeq)
+			if p.minDeferredSeq == 0 {
+				p.deferFenceSeq = 0
+				if p.reclaimWake != nil && !p.closing {
+					select {
+					case p.reclaimWake <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+		filesToClose = p.takeFilesBeforeLocked(fullFenceSeq)
+		p.mu.Unlock()
+		return unpinnedCount, false, nil, filesToClose
+	}
+	for unpinnedCount < len(victims) && victims[unpinnedCount].seq < minPin {
+		unpinnedCount++
+	}
+	if fullFenceSeq > p.deferFenceSeq {
+		p.deferFenceSeq = fullFenceSeq
+	}
+	p.minDeferredSeq = p.minPinnedBeforeLocked(p.deferFenceSeq)
+	if !p.closing {
+		if p.reclaimWake == nil {
+			p.reclaimWake = make(chan struct{}, 1)
+		}
+		deferred = true
+		wakeCh = p.reclaimWake
+	}
+	if unpinnedCount > 0 {
+		filesToClose = p.takeFilesBeforeLocked(victims[unpinnedCount-1].seq + 1)
 	}
 	p.mu.Unlock()
+	return unpinnedCount, deferred, wakeCh, filesToClose
 }
 
 // segStream is one stream's footprint inside one segment — a single
 // lookup per record touch on the append hot path (the previous
 // one-map-per-field shape cost several).
 type segStream struct {
-	maxIdx  uint64 // highest entry index the segment holds (0 = no entries)
-	cell    bool   // segment holds a cell record for the stream
-	floor   bool   // segment holds a floor record for the stream
-	tomb    bool   // segment holds the stream's tombstone
-	seal    bool   // segment holds a seal record for the stream
-	install bool   // segment holds an install record for the stream
+	maxIdx uint64 // highest entry index the segment holds (0 = no entries)
+	cell   bool   // segment holds an authoritative-at-write cell record for the stream
+	floor  bool   // segment holds an authoritative-at-write floor or install record for the stream
+	tomb   bool   // segment holds the stream's tombstone
+	seal   bool   // segment holds a seal record for the stream
 }
 
 type segMeta struct {
@@ -497,8 +560,7 @@ type writeTouch struct {
 	lastIdx   uint64 // 0 = no entries
 	hasCell   bool
 	cellRev   uint64 // the cell record's revision (meaningful iff hasCell)
-	floorIdx  uint64 // 0 = not a floor record
-	instIdx   uint64 // 0 = not an install record (install indexes are nonzero)
+	floorIdx  uint64 // 0 = not a floor or install record
 	tombstone bool
 	seal      bool
 }
@@ -506,14 +568,12 @@ type writeTouch struct {
 // coreStreamState is one point-in-time snapshot of a stream's reclamation
 // pins and live entry bounds.
 type coreStreamState struct {
-	floor    uint64 // live floor (0 = none)
+	floor    uint64 // live floor (0 = none), also gating the unified floor/install summary pin
 	lastIdx  uint64 // current live last index (0 = none): shrinking rewinds in later segments supersede entries > lastIdx
 	lastSeg  int    // seq of the segment that set lastIdx
 	cellSeg  int    // seq of the segment holding the AUTHORITATIVE cell record (0 = none) — pins its segment
 	cellRev  uint64 // that record's revision: the pin advances only for records at or above it
-	floorSeg int    // seq of the segment holding the latest floor record (0 = none)
-	instSeg  int    // seq of the segment holding the AUTHORITATIVE install record (0 = none) — pins its metadata
-	instIdx  uint64 // that record's install index: the pin advances only for records at or above it
+	floorSeg int    // seq of the segment holding the AUTHORITATIVE floor or install record (0 = none)
 	tombSeg  int    // seq of the newest tombstone record (0 = none/spent)
 	sealSeg  int    // seq of the segment holding the latest seal record (0 = unsealed)
 }
@@ -543,7 +603,6 @@ func sameBlockingState(a, b coreStreamState) bool {
 		a.lastSeg == b.lastSeg &&
 		a.cellSeg == b.cellSeg &&
 		a.floorSeg == b.floorSeg &&
-		a.instSeg == b.instSeg &&
 		a.tombSeg == b.tombSeg &&
 		a.sealSeg == b.sealSeg
 }
@@ -1562,7 +1621,7 @@ func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMet
 		applyCoreTouch(meta, &s.stream(op.stream).cur, writeTouch{stream: op.stream, seal: true})
 	case 'i': // install: floor past last with metadata
 		ix.noteInstall(op.stream, op.seed, op.recSeq, op.meta)
-		applyCoreTouch(meta, &s.stream(op.stream).cur, writeTouch{stream: op.stream, instIdx: op.seed})
+		applyCoreTouch(meta, &s.stream(op.stream).cur, writeTouch{stream: op.stream, floorIdx: op.seed})
 	}
 }
 
@@ -3119,36 +3178,20 @@ func applyCoreTouch(m *segMeta, cur *coreStreamState, t writeTouch) {
 		cur.lastIdx = t.lastIdx
 		cur.lastSeg = m.seq
 	}
-	if t.hasCell {
+	if t.hasCell && t.cellRev >= cur.cellRev {
 		ss.cell = true
-		if t.cellRev >= cur.cellRev {
-			cur.cellRev = t.cellRev
-			cur.cellSeg = m.seq
-		}
+		cur.cellRev = t.cellRev
+		cur.cellSeg = m.seq
 	}
 	if t.floorIdx > 0 {
 		if t.floorIdx > cur.lastIdx {
 			cur.lastIdx = t.floorIdx
 			cur.lastSeg = m.seq
 		}
-		ss.floor = true
 		if t.floorIdx >= cur.floor {
+			ss.floor = true
 			cur.floor = t.floorIdx
 			cur.floorSeg = m.seq
-		}
-	}
-	if t.instIdx > 0 {
-		if t.instIdx > cur.floor {
-			cur.floor = t.instIdx
-		}
-		if t.instIdx > cur.lastIdx {
-			cur.lastIdx = t.instIdx
-			cur.lastSeg = m.seq
-		}
-		ss.install = true
-		if t.instIdx >= cur.instIdx {
-			cur.instIdx = t.instIdx
-			cur.instSeg = m.seq
 		}
 	}
 	if t.tombstone {
@@ -3167,7 +3210,7 @@ func applyCoreTouch(m *segMeta, cur *coreStreamState, t writeTouch) {
 }
 
 func (s *segments) applyWriteTouchLocked(m *segMeta, t writeTouch, wseq uint64) {
-	if t.lastIdx == 0 && !t.hasCell && t.floorIdx == 0 && t.instIdx == 0 && !t.tombstone && !t.seal {
+	if t.lastIdx == 0 && !t.hasCell && t.floorIdx == 0 && !t.tombstone && !t.seal {
 		return
 	}
 	st := s.stream(t.stream)
@@ -3625,22 +3668,27 @@ func shouldWaitWindow(pending, lastBatch uint64, w time.Duration) bool {
 // stream pins its last segment forever and the prefix rule then halts ALL
 // reclamation behind it.
 type pinReport struct {
+	blockerSeq   int
 	cellStreams  []uint64
 	floorStreams []uint64
 	sealStreams  []uint64
-	instStreams  []uint64
+}
+
+func (r *pinReport) empty() bool {
+	return len(r.cellStreams) == 0 && len(r.floorStreams) == 0 && len(r.sealStreams) == 0
 }
 
 func (r *pinReport) reset() {
+	r.blockerSeq = 0
 	r.cellStreams = r.cellStreams[:0]
 	r.floorStreams = r.floorStreams[:0]
 	r.sealStreams = r.sealStreams[:0]
-	r.instStreams = r.instStreams[:0]
 }
 
 const maxRetainedPinReportCap = 8192
 
 func (r *pinReport) resetForPool() {
+	r.blockerSeq = 0
 	if cap(r.cellStreams) > maxRetainedPinReportCap {
 		r.cellStreams = nil
 	} else {
@@ -3655,11 +3703,6 @@ func (r *pinReport) resetForPool() {
 		r.sealStreams = nil
 	} else {
 		r.sealStreams = r.sealStreams[:0]
-	}
-	if cap(r.instStreams) > maxRetainedPinReportCap {
-		r.instStreams = nil
-	} else {
-		r.instStreams = r.instStreams[:0]
 	}
 }
 
@@ -3684,47 +3727,128 @@ func parseCanonicalSeqFile(path, suffix string) (int, error) {
 	return int(u), nil
 }
 
-// removeDeletable reclaims the deletable prefix: evaluate the deletable
-// sealed prefix at target, force-flush pending metadata up to target, then
-// rename reclaimed files into the bounded recycle pool (overflow is removed)
-// behind one directory fsync. When the prefix scan stops at a segment whose
-// floors are satisfied and only stale metadata pins remain, the report names
-// the streams to refresh.
-func (s *segments) removeDeletable(report *pinReport) (int64, error) {
+func (s *segments) recordReclaimFailure(err error) {
+	s.reclaimErrMu.Lock()
+	s.reclaimFailures++
+	s.reclaimErrActive = true
+	s.lastReclaimErr = err
+	s.reclaimErrMu.Unlock()
+}
+
+func (s *segments) clearReclaimError() {
+	s.reclaimErrMu.Lock()
+	s.reclaimErrActive = false
+	s.reclaimErrMu.Unlock()
+}
+
+func (s *segments) reclaimMetricsInto(m *Metrics) {
+	s.reclaimErrMu.Lock()
+	m.ReclaimFailures = s.reclaimFailures
+	m.ReclaimErrorActive = s.reclaimErrActive
+	m.LastReclaimError = s.lastReclaimErr
+	s.reclaimErrMu.Unlock()
+}
+
+func (s *segments) ensureDeferredReclaim(wakeCh chan struct{}) {
+	if wakeCh == nil {
+		return
+	}
+	s.sy.mu.Lock()
+	if s.sy.closing || s.sy.err != nil || s.sy.deferReclaimOn {
+		s.sy.mu.Unlock()
+		return
+	}
+	s.sy.deferReclaimOn = true
+	s.deferReclaimStop = make(chan struct{})
+	s.deferReclaimDone = make(chan struct{})
+	s.sy.mu.Unlock()
+	go s.deferredReclaimLoop(wakeCh)
+}
+
+func (s *segments) deferredReclaimLoop(wake <-chan struct{}) {
+	defer close(s.deferReclaimDone)
+	for {
+		select {
+		case <-s.deferReclaimStop:
+			return
+		case <-wake:
+		}
+		if s.closed.Load() || s.sy.poisoned.Load() {
+			return
+		}
+		if s.deferReclaimFn != nil {
+			s.deferReclaimFn()
+		}
+		if s.deferReclaimHook != nil {
+			s.deferReclaimHook()
+		}
+	}
+}
+
+// removeDeletable reclaims the deletable unpinned prefix: evaluate the
+// deletable sealed prefix (force-flushing pending metadata up to target when
+// mustSync is true, or judging strictly against already flush-covered state on
+// an unsolicited deferred-pin retry), defer any suffix blocked behind an active
+// cold-read or ScanLive pin to automatic background retry as pins drain, and
+// rename unpinned victims into the bounded recycle pool (overflow is removed)
+// behind one directory fsync. Post-commit rename/remove failures sync any
+// completed prefix of directory mutations and report through Metrics rather
+// than failing a committed write.
+func (s *segments) removeDeletable(report *pinReport, mustSync bool) (int64, int, error) {
 	report.reset()
 	s.mu.Lock()
+	if !mustSync {
+		if err := s.poisonErr(); err != nil {
+			s.mu.Unlock()
+			return 0, 0, err
+		}
+		if s.f == nil || s.closed.Load() {
+			s.mu.Unlock()
+			return 0, 0, ErrClosed
+		}
+	}
 	target := s.writeSeq.Load()
-	// Evaluate the deletable prefix directly against s.streams at target
-	// before releasing s.mu for the durability flush: sealed segMetas are
-	// immutable and every record justifying deletability at target is made
-	// durable by s.sync(target), eliminating per-pass O(streams) map cloning.
 	hasWork := false
-	maxDelSeq := -1
+	maxSealedSeq := 0
 	if len(s.sealed) > 0 {
-		hasWork = true
-		for i := 0; i < len(s.sealed) && deletableLive(s.sealed[i], s.streams); i++ {
-			maxDelSeq = s.sealed[i].seq
+		maxSealedSeq = s.sealed[len(s.sealed)-1].seq
+		if mustSync {
+			hasWork = true
+		} else {
+			hasWork = s.deletableDurableLocked(s.sealed[0]) || floorsSatisfied(s.sealed[0], s.streams)
 		}
 	}
 	s.mu.Unlock()
 
-	// The pre-judgment flush is NOT reclamation-only cover: it is the
-	// acked SetFloor's own durability (the floor record is
-	// durable-class — a crash after the ack must not regress the
-	// floor), which the reclamation's never-die-before-the-record
-	// rule also rides. A judge-first reordering that skips this
-	// flush on non-reclaiming passes was tried and REFUTED by the
-	// crash-schedule suite (an acked floor regressed across a crash), so
-	// the per-advance flush is the durable ack's price, not overhead.
-	if err := s.sync(target); err != nil {
-		return 0, err
-	}
-	if !hasWork {
-		return 0, nil
+	if mustSync {
+		// The pre-judgment flush is NOT reclamation-only cover: it is the
+		// acked SetFloor's own durability (the floor record is
+		// durable-class — a crash after the ack must not regress the
+		// floor), which the reclamation's never-die-before-the-record
+		// rule also rides. A judge-first reordering that skips this
+		// flush on non-reclaiming passes was tried and REFUTED by the
+		// crash-schedule suite (an acked floor regressed across a crash), so
+		// the per-advance flush is the durable ack's price, not overhead.
+		if err := s.sync(target); err != nil {
+			return 0, 0, err
+		}
 	}
 	if s.reclaimGate != nil {
 		s.reclaimGate()
 	}
+	if !hasWork {
+		return 0, 0, nil
+	}
+
+	var (
+		deferred bool
+		wakeCh   chan struct{}
+	)
+	defer func() {
+		if deferred {
+			s.ensureDeferredReclaim(wakeCh)
+		}
+	}()
 
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
@@ -3732,24 +3856,66 @@ func (s *segments) removeDeletable(report *pinReport) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.poisonErr(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	if s.f == nil {
-		return 0, ErrClosed
+	if s.f == nil || s.closed.Load() {
+		return 0, 0, ErrClosed
+	}
+	if len(s.sealed) == 0 {
+		s.clearReclaimError()
+		return 0, maxSealedSeq, nil
+	}
+	if mustSync {
+		// If a concurrent Append/AppendAsync moved a blocking metadata pin past a
+		// sealed prefix segment while Phase 1 was syncing (for example, a Lazy
+		// cell write or in-flight AppendAsync that does not run reclaim itself),
+		// flush up to the current writeSeq so Phase 2 reclaims that newly
+		// unblocked segment rather than stranding it with an empty pinReport.
+		for {
+			needCatchupSync := false
+			for _, m := range s.sealed {
+				if m.seq > maxSealedSeq || !deletableLive(m, s.streams) {
+					break
+				}
+				if !s.deletableDurableLocked(m) {
+					needCatchupSync = true
+				}
+			}
+			if !needCatchupSync {
+				break
+			}
+			catchupTarget := s.writeSeq.Load()
+			s.mu.Unlock()
+			err := s.sync(catchupTarget)
+			s.mu.Lock()
+			if err != nil {
+				return 0, 0, err
+			}
+			if perr := s.poisonErr(); perr != nil {
+				return 0, 0, perr
+			}
+			if s.f == nil || s.closed.Load() {
+				return 0, 0, ErrClosed
+			}
+			if len(s.sealed) == 0 {
+				s.clearReclaimError()
+				return 0, maxSealedSeq, nil
+			}
+		}
 	}
 	victimCount := 0
 	for _, m := range s.sealed {
-		if m.seq <= maxDelSeq {
+		if s.deletableDurableLocked(m) {
 			victimCount++
 			continue
 		}
 		// Pin-refresh report: only when floors are satisfied (entries dead)
-		// and pins are the sole blockers on the current head blocker past
-		// maxDelSeq, judged against LIVE state (a refresh never deletes m
-		// directly, and the retry pass loads and syncs its own fresh target).
+		// and pins are the sole blockers on the current head blocker past the
+		// durably deletable prefix, judged against LIVE state (a refresh never
+		// deletes m directly, and the retry pass syncs its own fresh target).
 		if floorsSatisfied(m, s.streams) {
 			for g, ss := range m.streams {
-				if !ss.cell && !ss.floor && !ss.seal && !ss.install {
+				if !ss.cell && !ss.floor && !ss.seal {
 					continue
 				}
 				live := s.streams[g]
@@ -3765,40 +3931,34 @@ func (s *segments) removeDeletable(report *pinReport) (int64, error) {
 				if ss.seal && live.cur.sealSeg == m.seq {
 					report.sealStreams = append(report.sealStreams, g)
 				}
-				if ss.install && live.cur.instSeg == m.seq {
-					report.instStreams = append(report.instStreams, g)
-				}
+			}
+			if !report.empty() {
+				report.blockerSeq = m.seq
 			}
 		}
 		break
 	}
 	if victimCount == 0 {
-		return 0, nil
+		return 0, maxSealedSeq, nil
 	}
-	fenceSeq := s.sealed[victimCount-1].seq + 1
-	if !s.readPins.fenceAndCheckDrained(fenceSeq) {
-		// Wait for in-flight cold readers on the fenced prefix outside s.mu
-		// so concurrent appends are never blocked behind cold-read I/O, while
-		// reclaimMu keeps s.sealed's prefix stable across the unlock window.
-		s.mu.Unlock()
-		s.readPins.waitDrained(fenceSeq)
-		s.mu.Lock()
-		if err := s.poisonErr(); err != nil {
-			report.reset()
-			return 0, err
-		}
-		if s.f == nil {
-			report.reset()
-			return 0, ErrClosed
-		}
-	}
-	for _, rf := range s.readPins.takeFilesBefore(fenceSeq) {
+	var (
+		unpinnedCount int
+		filesToClose  []File
+	)
+	unpinnedCount, deferred, wakeCh, filesToClose = s.readPins.fenceUnpinnedPrefix(s.sealed[:victimCount])
+	for _, rf := range filesToClose {
 		_ = rf.Close()
 	}
+	if unpinnedCount == 0 {
+		return 0, maxSealedSeq, nil
+	}
 
-	var reclaimed int64
+	var (
+		reclaimed  int64
+		cleanupErr error
+	)
 	n := 0
-	for ; n < victimCount; n++ {
+	for ; n < unpinnedCount; n++ {
 		m := s.sealed[n]
 		if len(s.pool) < s.poolDepth {
 			dst := poolFilePath(s.dir, m.seq)
@@ -3808,16 +3968,15 @@ func (s *segments) removeDeletable(report *pinReport) (int64, error) {
 				// tolerated, but the pool must not gain a phantom entry a
 				// rotation would poison on.
 			case err != nil:
-				s.sealed = s.sealed[n:]
-				report.reset()
-				return reclaimed, err
+				cleanupErr = err
 			default:
 				s.pool = append(s.pool, dst)
 			}
 		} else if err := s.fs.Remove(m.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			s.sealed = s.sealed[n:]
-			report.reset()
-			return reclaimed, err
+			cleanupErr = err
+		}
+		if cleanupErr != nil {
+			break
 		}
 		for g, ss := range m.streams {
 			// The tombstone is gone with its segment, and every record it
@@ -3841,19 +4000,27 @@ func (s *segments) removeDeletable(report *pinReport) (int64, error) {
 		s.liveBytes.Add(-m.size)
 	}
 	s.sealed = s.sealed[n:]
+	if cleanupErr != nil {
+		s.recordReclaimFailure(cleanupErr)
+		report.reset()
+	}
 	if n > 0 {
 		// Rename/remove persistence must be all-or-prefix: the dir fsync
-		// makes the completed batch durable, while for a crash BEFORE it this
-		// leans on journaled-metadata ordering (ext4/xfs persist same-dir
-		// renames in order) — a stated model assumption. A dirf fsync
-		// failure poisons (errseq applies to directories too).
+		// makes the completed batch (including any partial prefix completed
+		// before a mid-batch rename/unlink failure) durable, while for a crash
+		// BEFORE it this leans on journaled-metadata ordering (ext4/xfs
+		// persist same-dir renames in order) — a stated model assumption. A
+		// dirf fsync failure poisons (errseq applies to directories too).
 		if err := s.syncDir(s.dirf); err != nil {
 			s.poison(err)
 			report.reset()
-			return reclaimed, err
+			return reclaimed, maxSealedSeq, err
 		}
 	}
-	return reclaimed, nil
+	if cleanupErr == nil {
+		s.clearReclaimError()
+	}
+	return reclaimed, maxSealedSeq, nil
 }
 
 // deletable: a segment is reclaimable when every stream's records in it
@@ -3899,20 +4066,16 @@ func streamBlocksCore(seq int, ss segStream, lp *coreStreamState) bool {
 	if streamEntriesBlockCore(seq, ss, lp) {
 		return true
 	}
-	var st coreStreamState
-	if lp != nil {
-		st = *lp
+	if lp == nil {
+		return ss.cell || ss.floor || ss.seal
 	}
-	if ss.cell && st.cellSeg <= seq {
+	if ss.cell && lp.cellSeg == seq {
 		return true
 	}
-	if ss.floor && st.floorSeg <= seq {
+	if ss.floor && lp.floorSeg == seq {
 		return true
 	}
-	if ss.install && st.instSeg <= seq {
-		return true
-	}
-	if ss.seal && st.sealSeg <= seq {
+	if ss.seal && lp.sealSeg == seq {
 		return true
 	}
 	return false
@@ -4151,15 +4314,20 @@ func (s *segments) statsInto(st *Stats) {
 	st.LiveBytes += s.liveBytes.Load()
 }
 
-func (s *segments) beginClose() bool {
+func (s *segments) beginClose() (driver, deferReclaim bool) {
 	s.closed.Store(true)
 	s.sy.mu.Lock()
+	wasClosing := s.sy.closing
 	s.sy.closing = true
-	driver := s.sy.compDriverOn
+	driver = s.sy.compDriverOn
+	deferReclaim = s.sy.deferReclaimOn
+	if deferReclaim && !wasClosing {
+		close(s.deferReclaimStop)
+	}
 	s.sy.cond.Broadcast()
 	s.sy.work.Signal()
 	s.sy.mu.Unlock()
-	return driver
+	return driver, deferReclaim
 }
 
 func (s *segments) close(driver bool) error {

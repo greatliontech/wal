@@ -146,20 +146,32 @@ func TestFaultDirSyncPoisons(t *testing.T) {
 	assertPoisoned(t, st)
 }
 
-// The non-latching arm of §8/REQ-wal-poison-latch: reclamation renames and
-// removes are NOT on the append path — their errors surface to the caller and
-// latch nothing (no acked durability rides a deferred reclamation); a later
-// pass retries and succeeds. Both interruption points: before anything was
-// renamed, and MID-BATCH with part of the prefix already in the pool.
+// The non-latching arm of §8/REQ-wal-poison-latch and §9/REQ-wal-metrics:
+// post-commit reclamation renames into .pool and .seg removes are NOT on the
+// append path — neither immediate nor deferred cleanup failures fail a
+// committed SetFloor, Install, or Remove or latch the store. Completed prefixes
+// of an interrupted batch are still directory-synced, failures surface through
+// Metrics (ReclaimFailures, ReclaimErrorActive, LastReclaimError), a subsequent
+// pass retries and clears ReclaimErrorActive while retaining ReclaimFailures
+// and LastReclaimError (including after Close), and a directory Sync failure on
+// a partial batch DOES poison under §8.
 func TestReclamationErrorDoesNotLatch(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		failAt int32 // which .pool rename of the pass fails (0-based)
-	}{{"first-rename", 0}, {"mid-batch", 1}} {
+		name      string
+		poolDepth int
+		op        string
+		failAt    int32 // which cleanup op of the pass fails (0-based)
+	}{
+		{"first-rename", 4, "rename", 0},
+		{"mid-batch-rename", 4, "rename", 1},
+		{"first-remove", -1, "remove", 0},
+		{"mid-batch-remove", -1, "remove", 1},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := testStoreDir(t)
 			ffs := newFaultFS()
-			st, err := Open(context.Background(), dir, Options{SegmentSize: 320, FS: ffs})
+			opts := Options{SegmentSize: 320, PoolDepth: tc.poolDepth, FS: ffs}
+			st, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -171,41 +183,78 @@ func TestReclamationErrorDoesNotLatch(t *testing.T) {
 				}
 				next++
 			}
-			// Enough segments that one floor raise reclaims several.
 			for i := 0; i < 40; i++ {
 				appendOne()
 			}
-			// Fail the tc.failAt-th reclamation rename (its targets are
-			// .pool names; the rotation-side rename targets .seg).
-			var poolRenames atomic.Int32
-			ffs.arm("rename", func(name string) error {
-				if strings.HasSuffix(name, ".pool") && poolRenames.Add(1)-1 == tc.failAt {
+			var cleanupOps atomic.Int32
+			var dirSyncs atomic.Int32
+			st.seg.reclaimGate = func() {
+				ffs.arm("sync", func(name string) error {
+					if filepath.Clean(name) == filepath.Clean(dir) {
+						dirSyncs.Add(1)
+					}
+					return nil
+				})
+			}
+			ffs.arm(tc.op, func(name string) error {
+				isCleanup := (tc.op == "rename" && strings.HasSuffix(name, ".pool")) ||
+					(tc.op == "remove" && strings.HasSuffix(name, ".seg"))
+				if isCleanup && cleanupOps.Add(1)-1 == tc.failAt {
 					return errInjected
 				}
 				return nil
 			})
-			if err := st.SetFloor(1, next-2, nil); !errors.Is(err, errInjected) {
-				t.Fatalf("floor raise did not surface the reclamation error: %v", err)
+			if err := st.SetFloor(1, next-2, []byte("committed")); err != nil {
+				t.Fatalf("committed SetFloor returned post-commit cleanup error: %v", err)
 			}
-			if fired := poolRenames.Load(); fired <= tc.failAt {
-				t.Fatalf("test premise broken: pass attempted %d renames, needed > %d", fired, tc.failAt)
+			st.seg.reclaimGate = nil
+			if fired := cleanupOps.Load(); fired != tc.failAt+1 {
+				t.Fatalf("pass attempted %d cleanup ops, want %d", fired, tc.failAt+1)
 			}
-			ffs.arm("rename", nil)
-			if m := st.Metrics(); m.Poisoned {
-				t.Fatal("a reclamation error latched the store")
+			wantDirSyncs := int32(0)
+			if tc.failAt > 0 {
+				wantDirSyncs = 1
 			}
+			if gotSyncs := dirSyncs.Load(); gotSyncs != wantDirSyncs {
+				t.Fatalf("dir Sync calls during partial cleanup = %d, want %d", gotSyncs, wantDirSyncs)
+			}
+			ffs.arm(tc.op, nil)
+			ffs.arm("sync", nil)
+
+			m := st.Metrics()
+			if m.Poisoned {
+				t.Fatal("a reclamation cleanup error latched the store")
+			}
+			if m.ReclaimFailures != 1 || !m.ReclaimErrorActive || !errors.Is(m.LastReclaimError, errInjected) {
+				t.Fatalf("Metrics after failed cleanup = (failures=%d active=%v err=%v), want (1, true, %v)",
+					m.ReclaimFailures, m.ReclaimErrorActive, m.LastReclaimError, errInjected)
+			}
+
+			// Retry on the next reclamation pass: clears ReclaimErrorActive while
+			// retaining ReclaimFailures and LastReclaimError.
 			appendOne()
-			if err := st.SetFloor(1, next-2, nil); err != nil {
+			if err := st.SetFloor(1, next-2, []byte("retried")); err != nil {
 				t.Fatalf("retried reclamation pass failed: %v", err)
+			}
+			mAfter := st.Metrics()
+			if mAfter.Poisoned || mAfter.ReclaimFailures != 1 || mAfter.ReclaimErrorActive || !errors.Is(mAfter.LastReclaimError, errInjected) {
+				t.Fatalf("Metrics after successful retry = (poison=%v failures=%d active=%v err=%v), want (false, 1, false, %v)",
+					mAfter.Poisoned, mAfter.ReclaimFailures, mAfter.ReclaimErrorActive, mAfter.LastReclaimError, errInjected)
 			}
 			if last, err := st.Last(1); err != nil || last != next-1 {
 				t.Fatalf("Last after retry: got (%d,%v) want %d", last, err, next-1)
 			}
-			// The interrupted pass left nothing replay stumbles on.
 			if err := st.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			st2, err := Open(context.Background(), dir, Options{SegmentSize: 320, FS: ffs})
+			// Metrics remain readable after Close with lifetime count and cause intact.
+			mClosed := st.Metrics()
+			if mClosed.ReclaimFailures != 1 || mClosed.ReclaimErrorActive || !errors.Is(mClosed.LastReclaimError, errInjected) {
+				t.Fatalf("Metrics after Close = (failures=%d active=%v err=%v), want (1, false, %v)",
+					mClosed.ReclaimFailures, mClosed.ReclaimErrorActive, mClosed.LastReclaimError, errInjected)
+			}
+
+			st2, err := Open(context.Background(), dir, opts)
 			if err != nil {
 				t.Fatalf("reopen after interrupted reclamation: %v", err)
 			}
@@ -213,8 +262,135 @@ func TestReclamationErrorDoesNotLatch(t *testing.T) {
 			if last, _ := st2.Last(1); last != next-1 {
 				t.Fatalf("Last after reopen: got %d want %d", last, next-1)
 			}
+			if meta, ok, merr := st2.FloorMeta(1); merr != nil || !ok || string(meta) != "retried" {
+				t.Fatalf("FloorMeta after reopen = (%q, %v, %v), want retried", meta, ok, merr)
+			}
 		})
 	}
+
+	// Boundary pin: if a partial batch completes >= 1 rename/unlink before a
+	// cleanup error AND the mandatory partial-batch directory Sync itself fails,
+	// the directory Sync fault MUST still poison the store and surface to caller.
+	t.Run("mid-batch-dir-sync-fault-poisons", func(t *testing.T) {
+		dir := testStoreDir(t)
+		ffs := newFaultFS()
+		st, err := Open(context.Background(), dir, Options{SegmentSize: 320, PoolDepth: 4, FS: ffs})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		next := uint64(1)
+		for i := 0; i < 30; i++ {
+			if err := st.Append(1, []Entry{ent(next, 1, []byte{1, 2, 3, 4, 5, 6, 7, 8})}, nil, Durable); err != nil {
+				t.Fatalf("append: %v", err)
+			}
+			next++
+		}
+		errDirSync := errors.New("injected: partial-batch dir sync fault")
+		var poolRenames atomic.Int32
+		st.seg.reclaimGate = func() {
+			ffs.arm("sync", func(name string) error {
+				if filepath.Clean(name) == filepath.Clean(dir) {
+					return errDirSync
+				}
+				return nil
+			})
+		}
+		ffs.arm("rename", func(name string) error {
+			if strings.HasSuffix(name, ".pool") && poolRenames.Add(1) == 2 {
+				return errInjected
+			}
+			return nil
+		})
+		ferr := st.SetFloor(1, next-2, nil)
+		if !errors.Is(ferr, errDirSync) {
+			t.Fatalf("SetFloor on partial-batch dir Sync fault = %v, want %v", ferr, errDirSync)
+		}
+		if got := poolRenames.Load(); got != 2 {
+			t.Fatalf("poolRenames = %d, want 2 (1 completed + 1 failed before dir Sync)", got)
+		}
+		m := st.Metrics()
+		if !m.Poisoned || !errors.Is(m.PoisonCause, errDirSync) {
+			t.Fatalf("store did not poison with dir Sync cause: %+v", m)
+		}
+		if m.ReclaimFailures != 1 || !m.ReclaimErrorActive || !errors.Is(m.LastReclaimError, errInjected) {
+			t.Fatalf("cleanup failure telemetry lost alongside dir Sync poison: %+v", m)
+		}
+	})
+
+	// Concurrency pin: a Remove/SetFloor that observed len(s.sealed) == 0 in
+	// Phase 1 and lost the CPU while another stream rotated Seg 1 -> Seg 2 and
+	// failed Seg 1's .pool rename MUST NOT clobber ReclaimErrorActive on return.
+	t.Run("concurrent-no-sealed-pass-does-not-clobber-active-error", func(t *testing.T) {
+		dir := testStoreDir(t)
+		ffs := newFaultFS()
+		st, err := Open(context.Background(), dir, Options{SegmentSize: 512, PoolDepth: 4, FS: ffs})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		if err := st.Append(1, []Entry{ent(1, 1, []byte("s1"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		g1Parked := make(chan struct{})
+		g1Release := make(chan struct{})
+		var parked atomic.Bool
+		st.seg.reclaimGate = func() {
+			if parked.CompareAndSwap(false, true) {
+				close(g1Parked)
+				<-g1Release
+			}
+		}
+
+		g1Done := make(chan error, 1)
+		go func() {
+			g1Done <- st.Remove(1)
+		}()
+		<-g1Parked
+
+		// While G1 is parked after observing len(s.sealed) == 0, G2 rotates
+		// Seg 1 -> Seg 2 and triggers a failed .pool rename on Seg 1.
+		for i := uint64(1); i <= 2; i++ {
+			if err := st.Append(2, []Entry{ent(i, 1, make([]byte, 260))}, nil, Durable); err != nil {
+				close(g1Release)
+				t.Fatal(err)
+			}
+		}
+		ffs.arm("rename", func(name string) error {
+			if strings.HasSuffix(name, ".pool") {
+				return errInjected
+			}
+			return nil
+		})
+		if err := st.SetFloor(2, 2, nil); err != nil {
+			close(g1Release)
+			t.Fatal(err)
+		}
+		if m := st.Metrics(); !m.ReclaimErrorActive || m.ReclaimFailures != 1 {
+			close(g1Release)
+			t.Fatalf("expected active reclaim error after G2 failed rename, got %+v", m)
+		}
+
+		close(g1Release)
+		if rerr := <-g1Done; rerr != nil {
+			t.Fatalf("G1 Remove(1): %v", rerr)
+		}
+		st.seg.reclaimGate = nil
+
+		if m := st.Metrics(); !m.ReclaimErrorActive || m.ReclaimFailures != 1 || !errors.Is(m.LastReclaimError, errInjected) {
+			t.Fatalf("G1 stale no-sealed pass clobbered ReclaimErrorActive: %+v", m)
+		}
+
+		// Healing and retrying clears ReclaimErrorActive cleanly.
+		ffs.arm("rename", nil)
+		if err := st.Remove(999); err != nil {
+			t.Fatal(err)
+		}
+		if m := st.Metrics(); m.ReclaimErrorActive || m.ReclaimFailures != 1 || !errors.Is(m.LastReclaimError, errInjected) {
+			t.Fatalf("Metrics after healed retry = %+v", m)
+		}
+	})
 }
 
 // Recycle-rename failure: the pool file could not be renamed into
@@ -365,10 +541,11 @@ func TestOpenAncestorChainRefusals(t *testing.T) {
 // healed medium never unpoisons).
 func TestPoisonLatchScheduleProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		kinds := []string{"writeat", "datasync", "sync", "fallocate", "create", "rename"}
+		kinds := []string{"writeat", "datasync", "sync", "fallocate", "create", "rename", "remove"}
 		kind := rapid.SampledFrom(kinds).Draw(rt, "kind")
 		nth := rapid.IntRange(1, 10).Draw(rt, "nth")
 		heal := rapid.Bool().Draw(rt, "heal")
+		poolDepth := rapid.SampledFrom([]int{-1, 0, 2}).Draw(rt, "poolDepth")
 
 		ffs := newFaultFS()
 		// Every effectful kind counts into one shared counter (the
@@ -401,7 +578,7 @@ func TestPoisonLatchScheduleProperty(t *testing.T) {
 
 		dir := testStoreDir(t)
 		defer func() { _ = removeAllRetry(dir) }()
-		st, err := Open(context.Background(), dir, Options{SegmentSize: 512, FS: ffs})
+		st, err := Open(context.Background(), dir, Options{SegmentSize: 512, PoolDepth: poolDepth, FS: ffs})
 		if err != nil {
 			// The fault fired inside Open itself: a refused open is the
 			// latch's construction-time form.
@@ -433,11 +610,8 @@ func TestPoisonLatchScheduleProperty(t *testing.T) {
 			case 2: // legal floor advance
 				if next > floor+2 {
 					opErr = st.SetFloor(1, floor+1, nil)
-					// A non-latching reclamation error surfaces AFTER
-					// the floor record landed: re-sync the model from
-					// the store's own answer — which must never
-					// REGRESS (the independent half the resync would
-					// otherwise erase).
+					// When SetFloor commits (or even if a future fault latches
+					// after First updated), verify the served floor never regresses.
 					if f, ferr := st.First(1); ferr == nil && f > 0 {
 						if f-1 < floor {
 							rt.Fatalf("step %d: floor regressed: first=%d, model floor %d", i, f, floor)
@@ -462,22 +636,18 @@ func TestPoisonLatchScheduleProperty(t *testing.T) {
 					if !errors.Is(opErr, errInjected) {
 						rt.Fatalf("step %d: non-injected failure before any fault: %v", i, opErr)
 					}
-					// The CONTRACT's classifier, never the store's own:
-					// the one legally non-latching arm is the deferred
-					// reclamation RENAME (retryable, no acked
-					// durability rides it) — every other kind's
-					// surfaced error MUST latch, immediately.
+					// Post-commit reclamation renames/removes never return an
+					// error from a committed write (they report via Metrics), so
+					// EVERY surfaced operational error here MUST latch poison.
 					m := st.Metrics()
-					if kind != "rename" && !m.Poisoned {
-						rt.Fatalf("step %d: a %s fault surfaced without latching", i, kind)
+					if !m.Poisoned {
+						rt.Fatalf("step %d: a %s fault surfaced (%v) without latching", i, kind, opErr)
 					}
-					if m.Poisoned {
-						if !errors.Is(m.PoisonCause, errInjected) {
-							rt.Fatalf("step %d: latched a mangled cause: %+v", i, m)
-						}
-						latched = true
-						latchCalls = calls.Load()
+					if !errors.Is(m.PoisonCause, errInjected) {
+						rt.Fatalf("step %d: latched a mangled cause: %+v", i, m)
 					}
+					latched = true
+					latchCalls = calls.Load()
 				}
 			} else {
 				if opErr == nil {
@@ -498,10 +668,26 @@ func TestPoisonLatchScheduleProperty(t *testing.T) {
 				rt.Fatalf("poisoned Close returned %v, want the latched cause", err)
 			}
 		} else {
+			preCloseFired := fired.Load()
+			if preCloseFired {
+				m := st.Metrics()
+				if (kind != "rename" && kind != "remove") || m.Poisoned || m.ReclaimFailures <= 0 || !errors.Is(m.LastReclaimError, errInjected) {
+					rt.Fatalf("fault fired without latching on kind=%s: metrics=%+v", kind, m)
+				}
+				if !heal && !m.ReclaimErrorActive {
+					rt.Fatalf("persistent %s cleanup fault cleared ReclaimErrorActive prematurely: %+v", kind, m)
+				}
+			}
 			// A fault first surfacing inside Close's flush returns the
 			// cause; closed is terminal either way, so no latch claim
 			// rides it.
 			err := st.Close()
+			if preCloseFired {
+				mClosed := st.Metrics()
+				if mClosed.ReclaimFailures <= 0 || !errors.Is(mClosed.LastReclaimError, errInjected) {
+					rt.Fatalf("post-Close Metrics dropped cleanup failure history: %+v", mClosed)
+				}
+			}
 			st = nil
 			if err != nil && !errors.Is(err, errInjected) {
 				rt.Fatalf("close failed oddly: %v", err)

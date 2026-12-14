@@ -1998,7 +1998,7 @@ func TestSequenceExhaustionBoundaryAndRecovery(t *testing.T) {
 	for sID := uint64(10); sID < 13; sID++ {
 		off := len(rawSlab)
 		rawSlab = installPayload(rawSlab, sID, 1, 1, make([]byte, 120)) // 161B framed each (3*161 = 483B > 400B)
-		wbItems = append(wbItems, batchRecord{off: off, end: len(rawSlab), t: writeTouch{stream: sID, instIdx: 1}})
+		wbItems = append(wbItems, batchRecord{off: off, end: len(rawSlab), t: writeTouch{stream: sID, floorIdx: 1}})
 	}
 	if err := stWB.seg.writeBatch(rawSlab, wbItems); !errors.Is(err, ErrSequenceExhausted) {
 		t.Fatalf("multi-segment writeBatch overflow = %v, want ErrSequenceExhausted", err)

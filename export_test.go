@@ -5,5 +5,5 @@ package wal
 // only when reclamation is blocked, which a small test cannot stage).
 func (w *Store) ReemitInstallForTest(stream uint64) error {
 	w.checkInit()
-	return w.refreshPins(pinReport{instStreams: []uint64{stream}})
+	return w.refreshPins(pinReport{floorStreams: []uint64{stream}})
 }

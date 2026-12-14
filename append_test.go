@@ -2747,17 +2747,19 @@ func TestRotationSealSkipsCoveredFlushElection(t *testing.T) {
 
 // If a concurrent rotation fails after clearing s.f = nil and latching poison
 // while removeDeletable is between Phase 1 sync and Phase 2 (or waiting for
-// read pins to drain), SetFloor must report the latched poison cause rather
-// than ErrClosed on an unclosed store (REQ-wal-close, REQ-wal-poison-latch).
+// If poison latches between SetFloor's initial sync(target) and Phase 2 of
+// removeDeletable (either via a failed rotation leaving s.f == nil or a failed
+// wave flush leaving s.f != nil), SetFloor must report the latched poison cause
+// without issuing post-latch Rename/Remove/syncDir calls; and if poison latches
+// while a deferred segment awaits pin release, the background retry worker must
+// abort without mutating files while subsequent calls and Close report the
+// latched cause rather than ErrClosed (REQ-wal-close, REQ-wal-poison-latch).
 func TestReclaimReturnsPoisonCauseAfterFailedRotation(t *testing.T) {
-	for _, waitPin := range []bool{false, true} {
-		name := "reclaim-gate"
-		if waitPin {
-			name = "wait-drained"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, mode := range []string{"reclaim-gate-rotation", "reclaim-gate-wave-flush", "deferred-pin-poisoned"} {
+		t.Run(mode, func(t *testing.T) {
+			disk := newCrashFS()
 			faults := newFaultFS()
-			faults.FS = newCrashFS()
+			faults.FS = disk
 			st, err := Open(context.Background(), "wal", Options{
 				FS:          faults,
 				SegmentSize: 512,
@@ -2778,55 +2780,94 @@ func TestReclaimReturnsPoisonCauseAfterFailedRotation(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Arm fallocate ENOSPC only once SetFloor has reached removeDeletable,
-			// then force stream 2 to rotate seg 2 -> seg 3 and poison with s.f == nil.
-			triggerFailedRotation := func() {
-				faults.arm("fallocate", func(string) error {
-					return syscall.ENOSPC
+			var postLatchCleanup atomic.Int32
+			armPostLatchCleanupProbe := func() {
+				faults.arm("rename", func(string) error {
+					postLatchCleanup.Add(1)
+					return nil
 				})
-				rerr := st.Append(2, []Entry{ent(1, 1, make([]byte, 300))}, nil, Durable)
-				if !errors.Is(rerr, syscall.ENOSPC) {
-					t.Errorf("failed rotation = %v, want ENOSPC", rerr)
-				}
+				faults.arm("remove", func(string) error {
+					postLatchCleanup.Add(1)
+					return nil
+				})
 			}
 
-			if waitPin {
+			wantCause := syscall.ENOSPC
+			triggerPoison := func() {
+				if mode == "reclaim-gate-wave-flush" {
+					wantCause = syscall.EIO
+					faults.arm("datasync", func(string) error {
+						return syscall.EIO
+					})
+					// Small 16B append fits in seg 2 without rotating (s.f stays non-nil)
+					// and poisons on wave Datasync.
+					werr := st.Append(2, []Entry{ent(1, 1, make([]byte, 16))}, nil, Durable)
+					if !errors.Is(werr, syscall.EIO) {
+						t.Errorf("failed wave flush = %v, want EIO", werr)
+					}
+					faults.arm("datasync", nil)
+				} else {
+					faults.arm("fallocate", func(string) error {
+						return syscall.ENOSPC
+					})
+					rerr := st.Append(2, []Entry{ent(1, 1, make([]byte, 300))}, nil, Durable)
+					if !errors.Is(rerr, syscall.ENOSPC) {
+						t.Errorf("failed rotation = %v, want ENOSPC", rerr)
+					}
+					faults.arm("fallocate", nil)
+				}
+				armPostLatchCleanupProbe()
+			}
+
+			if mode == "deferred-pin-poisoned" {
 				if !st.seg.readPins.tryAcquire(1) {
 					t.Fatal("failed to pin sealed seg 1")
 				}
-				flrDone := make(chan error, 1)
-				go func() {
-					flrDone <- st.SetFloor(1, 2, nil)
-				}()
-				// Wait for removeDeletable to fence seg 1 and enter waitDrained.
-				deadline := time.Now().Add(5 * time.Second)
-				for i := 0; ; i++ {
-					st.seg.readPins.mu.Lock()
-					fenced := st.seg.readPins.minLiveSeq > 1
-					st.seg.readPins.mu.Unlock()
-					if fenced {
-						break
-					}
-					if time.Now().After(deadline) {
-						st.seg.readPins.release(1)
-						t.Fatal("removeDeletable never fenced seg 1")
-					}
-					if i < 256 {
-						runtime.Gosched()
-					} else {
-						time.Sleep(100 * time.Microsecond)
-					}
+				if ferr := st.SetFloor(1, 2, []byte("f2")); ferr != nil {
+					st.seg.readPins.release(1)
+					t.Fatalf("non-blocking SetFloor under pin = %v, want nil", ferr)
 				}
-				triggerFailedRotation()
+				triggerPoison()
 				st.seg.readPins.release(1)
-				if ferr := <-flrDone; !errors.Is(ferr, syscall.ENOSPC) {
-					t.Fatalf("SetFloor after pinned rotation fault = %v, want ENOSPC (never ErrClosed)", ferr)
+				// Wait for the background deferred-reclaim worker to wake on pin
+				// release and terminate on the poison latch BEFORE Close signals
+				// shutdown, proving poison (not Close) stopped post-latch cleanup.
+				<-st.seg.deferReclaimDone
+				if _, lerr := st.Last(1); !errors.Is(lerr, wantCause) {
+					t.Fatalf("Last after poison = %v, want %v", lerr, wantCause)
+				}
+				if cerr := st.Close(); !errors.Is(cerr, wantCause) {
+					t.Fatalf("Close after deferred-pin poison = %v, want %v", cerr, wantCause)
 				}
 			} else {
-				st.seg.reclaimGate = sync.OnceFunc(triggerFailedRotation)
-				if ferr := st.SetFloor(1, 2, nil); !errors.Is(ferr, syscall.ENOSPC) {
-					t.Fatalf("SetFloor after reclaimGate rotation fault = %v, want ENOSPC (never ErrClosed)", ferr)
+				st.seg.reclaimGate = sync.OnceFunc(triggerPoison)
+				if ferr := st.SetFloor(1, 2, []byte("f2")); !errors.Is(ferr, wantCause) {
+					t.Fatalf("SetFloor after reclaimGate poison = %v, want %v (never ErrClosed)", ferr, wantCause)
 				}
+				if cerr := st.Close(); !errors.Is(cerr, wantCause) {
+					t.Fatalf("Close after reclaimGate poison = %v, want %v", cerr, wantCause)
+				}
+			}
+			if got := postLatchCleanup.Load(); got != 0 {
+				t.Fatalf("reclamation issued %d Rename/Remove calls after poison latch", got)
+			}
+
+			// Reopening over the underlying CrashFS verifies SetFloor's durable
+			// floor record survived cleanly on disk despite the post-sync fault.
+			st2, err := Open(context.Background(), "wal", Options{
+				FS:          disk,
+				SegmentSize: 512,
+				CacheBytes:  -1,
+			})
+			if err != nil {
+				t.Fatalf("reopen after post-sync poison: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+			if first, ferr := st2.First(1); ferr != nil || first != 3 {
+				t.Fatalf("reopened First(1) = (%d, %v), want 3", first, ferr)
+			}
+			if meta, ok, merr := st2.FloorMeta(1); merr != nil || !ok || string(meta) != "f2" {
+				t.Fatalf("reopened FloorMeta(1) = (%q, %v, %v), want f2", meta, ok, merr)
 			}
 		})
 	}

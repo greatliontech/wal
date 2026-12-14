@@ -60,10 +60,12 @@
 // [Store.Entries], [Store.CellOf], [Store.FloorMeta], [Store.Sealed],
 // [Store.Streams], [Store.ScanLive], and [Store.ReclaimBlockers]) are
 // linearizable and fully concurrent with writes on the same stream and on
-// other streams. Entry payloads and floor metadata returned by read methods
-// are freshly detached copies owned by the caller, and callers may safely
-// reuse or mutate buffers passed into write methods as soon as the call
-// returns.
+// other streams — including write operations invoked directly from a
+// [Store.ScanLive] callback (physical reclamation of pinned segments defers
+// automatically until blocking reader pins drain). Entry payloads and floor
+// metadata returned by read methods are freshly detached copies owned by the
+// caller, and callers may safely reuse or mutate buffers passed into write
+// methods as soon as the call returns.
 //
 // # Encryption, Inspection, and Integrity Scrubbing
 //
@@ -77,5 +79,8 @@
 // [Options.ScrubEvery]) re-verifies all sealed segments and the active
 // segment's written prefix online, latching the store only when corruption
 // affects the active segment or a sealed segment that still durably backs live
-// state.
+// state. Retryable post-commit segment-reclamation rename or unlink failures do
+// not fail committed writes or latch the store and are reported via
+// [Store.Metrics] ([Metrics.ReclaimFailures], [Metrics.ReclaimErrorActive], and
+// [Metrics.LastReclaimError]).
 package wal

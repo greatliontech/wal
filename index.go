@@ -49,23 +49,26 @@ import (
 //     against a fresh consistent snapshot rather than splicing entries
 //     across a rewind or recreation boundary.
 //   - Cold reads plan their provider spans and pin every referenced segment
-//     (segReadPins.tryAcquire) before releasing index.mu.RLock(), and prefix
-//     reclamation (removeDeletable) fences and drains pinned cold readers
-//     before renaming or deleting any .seg file.
+//     (segReadPins.tryAcquire) before releasing index.mu.RLock(); prefix
+//     reclamation (removeDeletable) fences condemned segments against new cold
+//     pins, reclaims only the unpinned prefix strictly ahead of the lowest
+//     active reader pin, and defers any pinned suffix to automatic background
+//     retry as blocking pins drain.
 
 // streamIdx is one stream's whole index state: a single map lookup
 // per operation where the one-map-per-field shape cost six to eight.
 type streamIdx struct {
-	prov       []provRange
-	gen        uint64 // monotone stream generation (creation, rewind, install)
-	floor      uint64 // the epoch-carrying floor index
-	floorEpoch uint64
-	last       uint64
-	lastEpoch  uint64 // epoch at last — consumers probe it constantly, and without the scalar every post-restart probe is a cold scan
-	metaIdx    uint64 // index of the floor metadata below — the fold's order-independence key
-	metaEpoch  uint64 // that record's own epoch (refresh re-emits the original triple, not current bounds)
-	meta       []byte // newest floor metadata — the recovery summary at the floor, carried by every floor-raising record (floor and install alike), copied rather than borrowed
-	metaSet    bool   // meta presence: an EMPTY summary is present, not absent
+	prov        []provRange
+	gen         uint64 // monotone stream generation (creation, rewind, install)
+	floor       uint64 // the epoch-carrying floor index
+	floorEpoch  uint64
+	last        uint64
+	lastEpoch   uint64 // epoch at last — consumers probe it constantly, and without the scalar every post-restart probe is a cold scan
+	metaIdx     uint64 // index of the floor metadata below — the fold's order-independence key
+	metaEpoch   uint64 // that record's own epoch (refresh re-emits the original triple, not current bounds)
+	meta        []byte // newest floor metadata — the recovery summary at the floor, carried by every floor-raising record (floor and install alike), copied rather than borrowed
+	metaSet     bool   // meta presence: an EMPTY summary is present, not absent
+	metaInstall bool   // true iff the authoritative summary came from Install rather than SetFloor
 }
 
 type coldScratch struct {
@@ -458,6 +461,7 @@ func (ix *index) noteFloorKind(stream, idx, epoch uint64, meta []byte, isInstall
 		st.metaEpoch = epoch
 		st.meta = append([]byte(nil), meta...)
 		st.metaSet = true
+		st.metaInstall = isInstall
 	}
 	if !existed || st.last < idx {
 		// Floor beyond the last known entry (install past last, or replay
@@ -490,17 +494,18 @@ func (ix *index) noteFloorKind(stream, idx, epoch uint64, meta []byte, isInstall
 	ix.mu.Unlock()
 }
 
-// floorMeta serves the newest floor metadata as one atomic triple
-// (the refresh re-emits exactly this — never a torn pairing of a new
-// floor with old metadata). The meta is a copy.
-func (ix *index) floorMeta(stream uint64) (idx, epoch uint64, meta []byte, ok bool) {
+// floorMeta serves the newest floor metadata and its originating record kind
+// as one atomic snapshot (the refresh re-emits the exact authoritative floor or
+// install record — never a torn pairing of a new floor with old metadata or the
+// wrong record kind). The meta is a copy.
+func (ix *index) floorMeta(stream uint64) (idx, epoch uint64, meta []byte, isInstall, ok bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	st, ok := ix.streams[stream]
 	if !ok || !st.metaSet {
-		return 0, 0, nil, false
+		return 0, 0, nil, false, false
 	}
-	return st.metaIdx, st.metaEpoch, append([]byte(nil), st.meta...), true
+	return st.metaIdx, st.metaEpoch, append([]byte(nil), st.meta...), st.metaInstall, true
 }
 
 func (ix *index) cellOf(stream uint64) (Cell, bool) {

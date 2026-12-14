@@ -119,6 +119,13 @@ func (f *faultFS) Rename(oldpath, newpath string) error {
 	return f.FS.Rename(oldpath, newpath)
 }
 
+func (f *faultFS) Remove(name string) error {
+	if err := f.fire("remove", name); err != nil {
+		return err
+	}
+	return f.FS.Remove(name)
+}
+
 type faultFile struct {
 	File
 	name string
