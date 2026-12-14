@@ -32,9 +32,11 @@ import (
 // Retained-capacity accounting: Options.CacheBytes caps the cache's total
 // retained storage after every mutation, and Metrics().CacheBytes reports that
 // exact charge. Every cache-controlled allocation is counted at its full
-// backing capacity once: reference-counted payload slabs (cap(buf) + header,
-// charged while referenced by at least one live slot or active bump cursor and
-// uncharged only when the last reference drops), full ring backing slices
+// backing capacity once: reference-counted payload slabs (cap(buf) + header
+// while referenced by at least one live slot or active bump cursor; when refs
+// reaches zero, buf is released immediately and up to maxFreeCacheSlabs
+// recycled 32-byte headers remain charged in freeSlabs until reused or drained
+// under budget pressure), full ring backing slices
 // (cap(slots) * sizeof(cacheSlot), including unused slots and shrinking when
 // sparse or emptied), per-stream container structs (active and idle reusable
 // containers alike), min-heap slice capacity, and stream-map slot peak.

@@ -2,7 +2,7 @@
 
 ## 1. Package Architecture (Single-Package Leaf Module)
 
-- **`wal`** (root `github.com/greatliontech/wal`): Consumer-agnostic shared multi-stream segment-based write-ahead log (`Store`, `Open`, `Options`, `Entry`, `Cell`, `Class`), sparse-sampled provider-range index + FIFO ring tail cache (`index.go`, `cache.go`), preallocated/recycled segment chain + wave/pipelined flush barriers (`segment.go`), sealed-segment integrity scrub (`scrub.go`), optional store-level C2SP `XAES-256-GCM` encryption-at-rest (`xaes.go`), and closed-set filesystem seam (`FS`, `Dir`, `File`, `OSFS`, `ConfinedFS`, `NoSyncFS` in `fs.go`).
+- **`wal`** (root `github.com/greatliontech/wal`): Consumer-agnostic shared multi-stream segment-based write-ahead log (`Store`, `Open`, `Options`, `Entry`, `Cell`, `Class`), sparse-sampled provider-range index + FIFO ring tail cache (`index.go`, `cache.go`), preallocated/recycled segment chain + crash replay + wave/pipelined flush barriers + prefix/deferred reclamation (`segment.go`, `replay.go`, `flush.go`, `reclaim.go`), sealed-segment integrity scrub (`scrub.go`), optional store-level C2SP `XAES-256-GCM` encryption-at-rest (`xaes.go`), and closed-set filesystem seam (`FS`, `Dir`, `File`, `OSFS`, `ConfinedFS`, `NoSyncFS` in `fs.go`).
 - Runtime dependencies: Go standard library, `github.com/greatliontech/xaes`, `golang.org/x/sys/{unix,windows}`, and `github.com/zeebo/xxh3` (`pgregory.net/rapid` in tests).
 
 ## 2. Contracts & Issue Queues

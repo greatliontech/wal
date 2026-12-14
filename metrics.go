@@ -19,8 +19,9 @@ import "time"
 type Metrics struct {
 	// wal.flushes (counter): flush calls returned, successful or failed.
 	Flushes int64
-	// wal.appends (counter): records written (Append, SetFloor,
-	// Remove and pin-refresh records all count — one record each).
+	// wal.appends (counter): post-open records written (Append, AppendAsync,
+	// SetFloor, Install, Seal, Remove, and pin-refresh records all count —
+	// one record each; open-time adoption marks are excluded).
 	Appends uint64
 	// wal.bytes_written (counter): logical record bytes handed to
 	// the log (not device write amplification).
