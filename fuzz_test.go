@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -150,7 +153,7 @@ type memReadFS struct{ data []byte }
 
 func (m memReadFS) MkdirAll(string) error { return errors.ErrUnsupported }
 
-func (m memReadFS) OpenDir(string) (File, error) { return nil, errors.ErrUnsupported }
+func (m memReadFS) OpenDir(string) (Dir, error) { return nil, errors.ErrUnsupported }
 
 func (m memReadFS) Create(string) (File, error) { return nil, errors.ErrUnsupported }
 
@@ -159,8 +162,6 @@ func (m memReadFS) OpenWrite(string) (File, error) { return nil, errors.ErrUnsup
 func (m memReadFS) Rename(string, string) error { return errors.ErrUnsupported }
 
 func (m memReadFS) Remove(string) error { return errors.ErrUnsupported }
-
-func (m memReadFS) Glob(string) ([]string, error) { return nil, errors.ErrUnsupported }
 
 func (m memReadFS) OpenRead(string) (File, error) {
 	return &memReadFile{r: bytes.NewReader(m.data)}, nil
@@ -728,17 +729,30 @@ func FuzzConfinedFS(f *testing.F) {
 		f.Fatal(err)
 	}
 	// Optional symlinks escaping jail (both at jail/escape-dir and nested inside tenant/escape-sub).
-	_ = os.Symlink(base, filepath.Join(jail, "escape-dir"))
-	_ = os.Symlink(base, filepath.Join(tenant, "escape-sub"))
-	_ = os.Symlink(outerSecret, filepath.Join(tenant, "escape.seg"))
+	symEscapeDir := filepath.Join(jail, "escape-dir")
+	symEscapeSub := filepath.Join(tenant, "escape-sub")
+	symEscapeSeg := filepath.Join(tenant, "escape.seg")
+	_ = os.Symlink(base, symEscapeDir)
+	_ = os.Symlink(base, symEscapeSub)
+	_ = os.Symlink(outerSecret, symEscapeSeg)
 
 	cfs := ConfinedFS(jail, OSFS())
+	isProtectedFixture := func(cleanCand string) bool {
+		return sameCleanPath(cleanCand, tenant) ||
+			sameCleanPath(cleanCand, goodSeg) ||
+			sameCleanPath(cleanCand, symEscapeDir) ||
+			sameCleanPath(cleanCand, symEscapeSub) ||
+			sameCleanPath(cleanCand, symEscapeSeg)
+	}
+	var scratchSeq atomic.Uint64
 
 	f.Fuzz(func(t *testing.T, relOrRaw string) {
+		id := scratchSeq.Add(1)
 		for _, candidate := range []string{
 			relOrRaw,
 			jail + string(filepath.Separator) + relOrRaw,
 		} {
+			cleanCand := filepath.Clean(candidate)
 			if rf, err := cfs.OpenRead(candidate); err == nil {
 				var buf [16]byte
 				n, _ := rf.ReadAt(buf[:], 0)
@@ -748,19 +762,75 @@ func FuzzConfinedFS(f *testing.F) {
 				}
 			}
 			if df, err := cfs.OpenDir(candidate); err == nil {
+				rel, rerr := filepath.Rel(jail, cleanCand)
+				if sameCleanPath(cleanCand, jail) {
+					if names, lerr := df.ReadNames(); !errors.Is(lerr, os.ErrPermission) || len(names) != 0 {
+						_ = df.Close()
+						t.Fatalf("ConfinedFS.OpenDir(root %q).ReadNames() = (%v, %v), want os.ErrPermission", candidate, names, lerr)
+					}
+					if lerr := df.TryLock(); !errors.Is(lerr, os.ErrPermission) {
+						_ = df.Close()
+						t.Fatalf("ConfinedFS.OpenDir(root %q).TryLock() = %v, want os.ErrPermission", candidate, lerr)
+					}
+				} else if rerr != nil || rel == "." || !filepath.IsLocal(rel) {
+					_ = df.Close()
+					t.Fatalf("ConfinedFS.OpenDir(%q) opened out-of-jail path", candidate)
+				} else if names, lerr := df.ReadNames(); lerr == nil {
+					for _, name := range names {
+						if name == "outer.txt" {
+							joined := filepath.Join(cleanCand, name)
+							if fi, serr := os.Stat(joined); serr == nil && os.SameFile(fi, outerInfo) {
+								_ = df.Close()
+								t.Fatalf("ConfinedFS.OpenDir(%q).ReadNames() traversed escaping symlink to %q", candidate, joined)
+							}
+						}
+					}
+				}
 				_ = df.Close()
 			}
-			matches, gerr := cfs.Glob(candidate)
-			if gerr == nil {
-				for _, m := range matches {
-					rel, rerr := filepath.Rel(jail, m)
-					if rerr != nil || rel == "." || !filepath.IsLocal(rel) {
-						t.Fatalf("ConfinedFS.Glob(%q) returned out-of-jail path %q", candidate, m)
+			// Exercise mutating FS methods using per-iteration scratch names so
+			// concurrent fuzz workers never race on shared fixtures or leak trees.
+			if !sameCleanPath(cleanCand, goodSeg) {
+				if wf, err := cfs.OpenWrite(candidate); err == nil {
+					_, _ = wf.WriteAt([]byte("tamper"), 0)
+					_ = wf.Close()
+				}
+			}
+			if !isProtectedFixture(cleanCand) {
+				scratchSrc := filepath.Join(tenant, fmt.Sprintf("fuzz-src-%d.tmp", id))
+				scratchDst := filepath.Join(tenant, fmt.Sprintf("fuzz-dst-%d.tmp", id))
+				if sf, serr := cfs.Create(scratchSrc); serr == nil {
+					_, _ = sf.WriteAt([]byte("src"), 0)
+					_ = sf.Close()
+					if rerr := cfs.Rename(scratchSrc, candidate); rerr == nil {
+						_ = cfs.Remove(candidate)
+					} else {
+						_ = cfs.Remove(scratchSrc)
 					}
-					if filepath.Base(m) == "outer.txt" {
-						if fi, serr := os.Stat(m); serr == nil && os.SameFile(fi, outerInfo) {
-							t.Fatalf("ConfinedFS.Glob(%q) traversed escaping symlink to %q", candidate, m)
+				}
+				if cf, err := cfs.Create(candidate); err == nil {
+					_, _ = cf.WriteAt([]byte("created"), 0)
+					_ = cf.Close()
+					if rerr := cfs.Rename(candidate, scratchDst); rerr == nil {
+						_ = cfs.Remove(scratchDst)
+					} else {
+						_ = cfs.Remove(candidate)
+					}
+				}
+				_ = cfs.Remove(candidate)
+				if merr := cfs.MkdirAll(candidate); merr == nil {
+					rel, rerr := filepath.Rel(jail, cleanCand)
+					if rerr != nil || rel == "." || !filepath.IsLocal(rel) {
+						t.Fatalf("ConfinedFS.MkdirAll(%q) succeeded outside jail", candidate)
+					}
+					parts := strings.Split(rel, string(filepath.Separator))
+					top := parts[0]
+					if top == "tenant" {
+						if len(parts) >= 2 && parts[1] != "0001.seg" && parts[1] != "escape-sub" && parts[1] != "escape.seg" {
+							_ = os.RemoveAll(filepath.Join(tenant, parts[1]))
 						}
+					} else if top != "escape-dir" {
+						_ = os.RemoveAll(filepath.Join(jail, top))
 					}
 				}
 			}

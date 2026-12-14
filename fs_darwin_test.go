@@ -56,7 +56,7 @@ func TestDarwinSyncAndNoFullFsyncPropagation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open(noFullFsync=%v): %v", noFull, err)
 		}
-		ofs, _, isOS := unwrapOSFS(st.seg.fs.(confinedFS).inner)
+		_, ofs, _, isOS, _ := unwrapConfinedOS(st.seg.fs.(confinedFS))
 		if !isOS || ofs.noFullFsync != noFull {
 			_ = st.Close()
 			t.Fatalf("propagated noFullFsync = %v (isOS=%v), want %v", ofs.noFullFsync, isOS, noFull)

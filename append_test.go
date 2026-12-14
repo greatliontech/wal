@@ -1422,6 +1422,8 @@ type delaySyncFS struct {
 	d time.Duration
 }
 
+func (f delaySyncFS) Unwrap() FS { return f.FS }
+
 func (f delaySyncFS) Create(name string) (File, error) { return f.wrap(f.FS.Create(name)) }
 
 func (f delaySyncFS) OpenWrite(name string) (File, error) { return f.wrap(f.FS.OpenWrite(name)) }

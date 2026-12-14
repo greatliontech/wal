@@ -14,7 +14,7 @@
 - **`index.go`, `cache.go`, & `cells.go`**: Write-time rewind fold over sparse-sampled `provRange` spans, cold segment reader with generation-fenced read pins, single-pass `ScanLive` recovery walker, byte-bounded per-stream FIFO ring tail cache with an `O(log active)` global eviction min-heap, and per-stream `Cell` registers.
 - **`scrub.go`**: Online integrity verification across sealed segments and the active segment's written prefix, paired with flush-watermark dead-segment discrimination.
 - **`xaes.go`**: Store-level C2SP `XAES-256-GCM` record encryption, HMAC-SHA256 key commitment, and domain-separated AAD construction.
-- **`fs.go` & `fs_{unix,linux,darwin,freebsd,windows}.go` (`pwritev_linux.go`)**: Closed-set filesystem seam (`FS`, `File`, `OSFS`, `ConfinedFS`, `NoSyncFS`) isolating every OS syscall for cross-platform portability, fault injection, and deterministic crash modeling.
+- **`fs.go` & `fs_{unix,linux,darwin,freebsd,windows}.go` (`pwritev_linux.go`)**: Closed-set filesystem seam (`FS`, `Dir`, `File`, `OSFS`, `ConfinedFS`, `NoSyncFS`) isolating every OS syscall for cross-platform portability, fault injection, and deterministic crash modeling.
 
 Keeping `wal` as one flat package avoids internal interface indirection and cross-package slice copies on the sub-microsecond hot path while exposing a clean, dependency-light API to storage engines and consensus systems.
 

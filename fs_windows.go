@@ -9,12 +9,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/windows"
 )
 
 func winLongPath(p string) string {
+	if p == "" {
+		return ""
+	}
 	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\??\`) || strings.HasPrefix(p, `\\.\`) {
 		return p
 	}
@@ -36,6 +40,9 @@ func winPathPtr(p string) (*uint16, error) {
 }
 
 func openWinFile(name string, access, createmode, attrs uint32) (*os.File, error) {
+	if name == "" {
+		return nil, &os.PathError{Op: "open", Path: "", Err: os.ErrNotExist}
+	}
 	p16, err := winPathPtr(name)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: name, Err: err}
@@ -60,7 +67,7 @@ func (osFS) MkdirAll(p string) error {
 	return os.MkdirAll(winLongPath(p), 0o755)
 }
 
-func (osFS) OpenDir(name string) (File, error) {
+func (osFS) OpenDir(name string) (Dir, error) {
 	if name == "" {
 		return nil, &os.PathError{Op: "open", Path: "", Err: os.ErrNotExist}
 	}
@@ -72,7 +79,7 @@ func (osFS) OpenDir(name string) (File, error) {
 		}
 		return nil, err
 	}
-	return &osDirFile{root: r, name: name}, nil
+	return &osDir{root: r, name: name}, nil
 }
 
 func (osFS) Create(name string) (File, error) {
@@ -115,6 +122,9 @@ func (osFS) OpenRead(name string) (File, error) {
 }
 
 func (osFS) Rename(oldpath, newpath string) error {
+	if oldpath == "" || newpath == "" {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: os.ErrNotExist}
+	}
 	from16, err := winPathPtr(oldpath)
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}
@@ -136,9 +146,7 @@ func (osFS) Remove(name string) error {
 	return os.Remove(winLongPath(name))
 }
 
-func (osFS) Glob(pattern string) ([]string, error) { return filepath.Glob(pattern) }
-
-func (osFS) openDirInRoot(r *os.Root, rel, fullPath string) (File, error) {
+func (osFS) openDirInRoot(r *os.Root, rel, fullPath string) (Dir, error) {
 	sub, err := r.OpenRoot(rel)
 	if err != nil {
 		if !isRootEscapeErr(err) {
@@ -148,7 +156,7 @@ func (osFS) openDirInRoot(r *os.Root, rel, fullPath string) (File, error) {
 		}
 		return nil, err
 	}
-	return &osDirFile{root: sub, name: fullPath}, nil
+	return &osDir{root: sub, name: fullPath}, nil
 }
 
 func (osFS) createInRoot(r *os.Root, rel, _ string) (File, error) {
@@ -221,33 +229,56 @@ func (f osFile) TryLock() error {
 	return lockWinHandleNonBlocking(f.File, f.Name())
 }
 
-// osDirFile wraps a directory os.Root handle on Windows, where directory
-// handles reject FlushFileBuffers and LockFileEx directly: Sync is a no-op
+// osDir wraps a directory os.Root handle on Windows, where directory handles
+// reject FlushFileBuffers and LockFileEx directly: ReadNames opens "." inside
+// the root to enumerate direct children literally, Sync is a no-op once open
 // (segment FlushFileBuffers commits NTFS metadata), and TryLock lazily opens
 // and locks LOCK inside the directory (leaving Inspect and ancestor probes
 // completely read-only).
-type osDirFile struct {
+type osDir struct {
+	mu       sync.Mutex
 	root     *os.Root
 	name     string
 	lockFile *os.File
 }
 
-func (d *osDirFile) WriteAt([]byte, int64) (int, error) {
-	return 0, &os.PathError{Op: "write", Path: d.name, Err: syscall.EISDIR}
+func (d *osDir) ReadNames() ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.root == nil {
+		return nil, &os.PathError{Op: "readdir", Path: d.name, Err: os.ErrClosed}
+	}
+	f, err := d.root.Open(".")
+	if err != nil {
+		return nil, normRootErr("readdir", d.name, err)
+	}
+	names, rerr := f.Readdirnames(-1)
+	cerr := f.Close()
+	if rerr != nil {
+		return nil, normRootErr("readdir", d.name, rerr)
+	}
+	if cerr != nil {
+		return nil, normRootErr("readdir", d.name, cerr)
+	}
+	return names, nil
 }
 
-func (d *osDirFile) ReadAt([]byte, int64) (int, error) {
-	return 0, &os.PathError{Op: "read", Path: d.name, Err: syscall.EISDIR}
+func (d *osDir) Sync() error {
+	d.mu.Lock()
+	closed := d.root == nil
+	d.mu.Unlock()
+	if closed {
+		return &os.PathError{Op: "sync", Path: d.name, Err: os.ErrClosed}
+	}
+	return nil
 }
 
-func (d *osDirFile) Fallocate(int64) error {
-	return &os.PathError{Op: "fallocate", Path: d.name, Err: syscall.EISDIR}
-}
-
-func (d *osDirFile) Datasync() error { return nil }
-func (d *osDirFile) Sync() error     { return nil }
-
-func (d *osDirFile) TryLock() error {
+func (d *osDir) TryLock() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.root == nil {
+		return &os.PathError{Op: "lock", Path: d.name, Err: os.ErrClosed}
+	}
 	if d.lockFile != nil {
 		return nil
 	}
@@ -263,17 +294,20 @@ func (d *osDirFile) TryLock() error {
 	return nil
 }
 
-func (d *osDirFile) Close() error {
+func (d *osDir) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.root == nil {
+		return &os.PathError{Op: "close", Path: d.name, Err: os.ErrClosed}
+	}
 	var firstErr error
 	if d.lockFile != nil {
 		firstErr = d.lockFile.Close()
 		d.lockFile = nil
 	}
-	if d.root != nil {
-		if cerr := d.root.Close(); firstErr == nil {
-			firstErr = cerr
-		}
-		d.root = nil
+	if cerr := d.root.Close(); firstErr == nil {
+		firstErr = cerr
 	}
+	d.root = nil
 	return firstErr
 }

@@ -159,7 +159,6 @@ type Options struct {
 
 type segments struct {
 	dir           string
-	cleanDir      string
 	maxSize       int64
 	pipe          bool
 	syncWindow    time.Duration
@@ -184,7 +183,7 @@ type segments struct {
 	vectoredHint atomic.Bool // whether active File supports scatter-gather writevAt
 	readPins     segReadPins // fences prefix reclamation against active cold-read fds
 	f            File
-	dirf         File
+	dirf         Dir
 	size         int64
 	seq          int
 	active       *segMeta
@@ -1592,6 +1591,7 @@ func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map
 	if dir == "" {
 		return nil, nil, nil, &os.PathError{Op: "open", Path: "", Err: os.ErrNotExist}
 	}
+	dir = filepath.Clean(dir)
 	hasKey, keyVal, kerr := parseEncryptionKey(o.EncryptionKey)
 	if kerr != nil {
 		return nil, nil, nil, kerr
@@ -1641,7 +1641,6 @@ func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map
 	s := &segments{
 		fs:            o.FS,
 		dir:           dir,
-		cleanDir:      filepath.Clean(dir),
 		dirf:          dirf,
 		maxSize:       requestedSegSize,
 		pipe:          o.Pipe,
@@ -1664,13 +1663,15 @@ func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map
 	}
 	s.sy.cond = sync.NewCond(&s.sy.mu)
 	s.sy.work = sync.NewCond(&s.sy.mu)
-	for p, level := filepath.Dir(dir), 0; ; p, level = filepath.Dir(p), level+1 {
+	boundaryRoot, hasBoundary, _ := confinedBoundaryRoot(o.FS)
+	for p, level := filepath.Dir(s.dir), 0; ; p, level = filepath.Dir(p), level+1 {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
+		strictLevel := level == 0 || hasBoundary
 		pf, perr := o.FS.OpenDir(p)
 		if perr != nil {
-			if level == 0 {
+			if strictLevel {
 				return nil, nil, nil, perr
 			}
 			break
@@ -1679,12 +1680,13 @@ func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map
 			_ = pf.Close()
 			return nil, nil, nil, serr
 		}
+		atBoundary := (hasBoundary && sameCleanPath(p, boundaryRoot)) || asConfinedBoundaryDir(pf)
 		cerr := pf.Close()
-		if level == 0 && cerr != nil {
+		if strictLevel && cerr != nil {
 			return nil, nil, nil, cerr
 		}
-		if cerr != nil || filepath.Dir(p) == p {
-			break // close refused above level 0 (best-effort), or the root
+		if atBoundary || cerr != nil || filepath.Dir(p) == p {
+			break // reached confined root, close refused above level 0 (unconfined best-effort), or filesystem root
 		}
 	}
 	s.sp.cond = sync.NewCond(&s.sp.mu)
@@ -1725,16 +1727,6 @@ func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map
 	return s, cellsRS, ix, nil
 }
 
-// probeDir verifies that dir can be opened as a directory without mutating,
-// locking, or flushing it.
-func probeDir(fsys FS, dir string) error {
-	df, err := fsys.OpenDir(dir)
-	if err != nil {
-		return err
-	}
-	return df.Close()
-}
-
 // inspect runs the pure read-only replay fold over dir without creating
 // directories, acquiring exclusive locks, opening files writable, removing
 // residue or spare files, or issuing device flushes.
@@ -1745,6 +1737,8 @@ func inspect(ctx context.Context, dir string, o Options) (Summary, error) {
 	if dir == "" {
 		return Summary{}, &os.PathError{Op: "open", Path: "", Err: os.ErrNotExist}
 	}
+	rawDir := dir
+	dir = filepath.Clean(dir)
 	hasKey, keyVal, kerr := parseEncryptionKey(o.EncryptionKey)
 	if kerr != nil {
 		return Summary{}, kerr
@@ -1759,19 +1753,32 @@ func inspect(ctx context.Context, dir string, o Options) (Summary, error) {
 	if fsys == nil {
 		fsys = osFS{}
 	}
+	if boundaryRoot, hasBoundary, disjoint := confinedBoundaryRoot(fsys); hasBoundary {
+		if disjoint {
+			return Summary{}, &os.PathError{Op: "open", Path: rawDir, Err: os.ErrPermission}
+		}
+		if _, ok := relStrictlyUnderRoot(boundaryRoot, dir); !ok {
+			return Summary{}, &os.PathError{Op: "open", Path: rawDir, Err: os.ErrPermission}
+		}
+	}
 	ix := newIndex(dir, 0, fsys)
 	s := &segments{
-		fs:       fsys,
-		dir:      dir,
-		cleanDir: filepath.Clean(dir),
-		maxSize:  o.SegmentSize,
-		epoch:    time.Now().Add(-time.Nanosecond),
-		streams:  map[uint64]*streamState{},
+		fs:      fsys,
+		dir:     dir,
+		maxSize: o.SegmentSize,
+		epoch:   time.Now().Add(-time.Nanosecond),
+		streams: map[uint64]*streamState{},
 	}
-	if err := probeDir(s.fs, dir); err != nil {
+	dirf, err := s.fs.OpenDir(dir)
+	if err != nil {
 		return Summary{}, err
 	}
+	s.dirf = dirf
 	defer func() {
+		if s.dirf != nil {
+			_ = s.dirf.Close()
+			s.dirf = nil
+		}
 		if s.cipher != nil {
 			s.cipher.zero()
 		}
@@ -1860,22 +1867,46 @@ func probeExactPoolSize(fsys FS, path string, wantSize int64) (ok, exists bool, 
 }
 
 // replay scans and folds existing segments in s.dir into s, ix, and cellsRS.
-// When readOnly is true (Inspect), replay performs only Glob and OpenRead
-// operations — never removing residue files, opening segment write handles,
-// writing adoption marks, sealing segments, or syncing directory handles.
-// On Open (!readOnly), all directory and segment mutations (stale-spare
-// removal, final-residue discard, colliding/unusable/excess .pool cleanup, and
-// final-segment adoption or no-room seal) are deferred until after all segment
-// headers, physical sizes, chains, payloads, provider contiguity, SegmentSize
-// matching, and sequence bounds have passed validation.
+// Direct child entry names are enumerated literally once through s.dirf
+// (locked for Open, read-only and closed immediately after listing for Inspect);
+// any listing error fails replay before acting on partial names. When readOnly
+// is true (Inspect), replay performs only that read-only OpenDir/ReadNames/Close
+// listing and OpenRead operations — never removing residue files, opening
+// segment write handles, writing adoption marks, sealing segments, or syncing
+// directory handles. On Open (!readOnly), all directory and segment mutations
+// (stale-spare removal, final-residue discard, colliding/unusable/excess .pool
+// cleanup, and final-segment adoption or no-room seal) are deferred until after
+// all segment headers, physical sizes, chains, payloads, provider contiguity,
+// SegmentSize matching, and sequence bounds have passed validation.
 func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedSegSize int64, hasKey bool, keyVal [xaesKeySize]byte, readOnly bool) (cellsRS map[uint64]replayCell, adopted, cipherEstablished, tornTail bool, err error) {
 	defer clear(keyVal[:])
 	if err := ctx.Err(); err != nil {
 		return nil, false, false, false, err
 	}
-	pool, err := s.fs.Glob(filepath.Join(s.dir, "*.pool"))
+	names, err := s.dirf.ReadNames()
+	if readOnly {
+		cerr := s.dirf.Close()
+		s.dirf = nil
+		if err == nil && cerr != nil {
+			err = cerr
+		}
+	}
 	if err != nil {
 		return nil, false, false, false, err
+	}
+	var pool, paths, spares []string
+	for _, name := range names {
+		if !isValidDirEntryNameForOS(name, runtime.GOOS) {
+			return nil, false, false, false, fmt.Errorf("wal: invalid directory entry name %q", name)
+		}
+		switch {
+		case strings.HasSuffix(name, ".pool"):
+			pool = append(pool, filepath.Join(s.dir, name))
+		case strings.HasSuffix(name, ".seg"):
+			paths = append(paths, filepath.Join(s.dir, name))
+		case strings.HasSuffix(name, ".spare"):
+			spares = append(spares, filepath.Join(s.dir, name))
+		}
 	}
 	sort.Strings(pool)
 	// The seq watermark MUST cover pool origins, not just .seg files: a
@@ -1896,10 +1927,6 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedS
 		}
 	}
 
-	paths, err := s.fs.Glob(filepath.Join(s.dir, "*.seg"))
-	if err != nil {
-		return nil, false, false, false, err
-	}
 	sort.Strings(paths)
 
 	// Seq parse and watermark first: canonical %016d.seg refusals are
@@ -2323,10 +2350,8 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedS
 	}
 
 	// Validation succeeded: apply directory cleanup and adoption mutations.
-	if stale, gerr := s.fs.Glob(filepath.Join(s.dir, "*.spare")); gerr == nil {
-		for _, sp := range stale {
-			_ = s.fs.Remove(sp)
-		}
+	for _, sp := range spares {
+		_ = s.fs.Remove(sp)
 	}
 
 	needDirSync := false
@@ -2605,7 +2630,7 @@ func (s *segments) rotateWithContextLocked(ctx context.Context) error {
 		}
 	}
 	s.seq++
-	path := segFilePath(s.cleanDir, s.seq)
+	path := segFilePath(s.dir, s.seq)
 	var f File
 	recycled := false
 	// leg is which path served this rotation, counted at the SUCCESS
@@ -3768,7 +3793,7 @@ func (s *segments) removeDeletable(report *pinReport) (int64, error) {
 	for ; n < victimCount; n++ {
 		m := s.sealed[n]
 		if len(s.pool) < s.poolDepth {
-			dst := poolFilePath(s.cleanDir, m.seq)
+			dst := poolFilePath(s.dir, m.seq)
 			switch err := s.fs.Rename(m.path, dst); {
 			case errors.Is(err, fs.ErrNotExist):
 				// Source vanished (out-of-spec external deletion):
@@ -3996,12 +4021,12 @@ func (s *segments) syncFile(f File) error {
 	return err
 }
 
-func (s *segments) syncDir(f File) error {
+func (s *segments) syncDir(d Dir) error {
 	if s.unsafeNoFsync {
 		return nil
 	}
 	s.flushBegin()
-	err := f.Sync()
+	err := d.Sync()
 	s.flushEnd()
 	return err
 }

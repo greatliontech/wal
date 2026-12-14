@@ -399,15 +399,18 @@ the directory:
   never became durable is lost.
 
 **REQ-wal-dir-chain** (behavior): at open, the store MUST make its own
-directory chain durable — the log directory's ancestors up to the
-filesystem root are fsynced — with two refusal kinds: an ancestor that
-will not open is permission-shaped and pre-existing, so above the
-first level the walk stops there best-effort (that level's durability,
-and its ancestors', are the deployment's contract); an ancestor that
-opened and fails to sync is an I/O fault on a chain the store may have
-just created, and refuses the open at any level; the first level (the
-log directory's own entry) is strict for open, sync, and close errors
-alike, and a close error above it stops the walk best-effort.
+directory chain durable — fsyncing the log directory's ancestors up to
+the filesystem root, or up through an existing caller-provisioned
+`ConfinedFS` root boundary (never bootstrapping a missing root or
+crossing above it) — with two refusal policies: under an unconfined
+filesystem, the first level (the log directory's immediate parent) is
+strict for open, sync, and close errors alike, an ancestor above it that
+fails to open or close stops the walk best-effort (that level's
+durability, and its ancestors', are the deployment's contract), and an
+ancestor at any level that opened and fails to sync refuses the open;
+under `ConfinedFS`, a missing root fails with `fs.ErrNotExist` and every
+level from the log directory's immediate parent up through the root
+boundary is strict for open, sync, and close errors alike.
 
 ### 4.1 Acked-durable
 
@@ -484,12 +487,14 @@ sealing path).
 
 ### 5.1 Replay
 
-**REQ-wal-replay** (behavior): `Open(ctx, dir, opts)` MUST replay
-segments in seq order (honoring `ctx` cancellation during directory
-durability walks, replay scans, and inline segment warming), and
-within a segment records replay in chain order until the chain stops
-(sentinel, short frame, or digest mismatch), folding records per
-stream: entries with rewind semantics, floors by maximum index, state
+**REQ-wal-replay** (behavior): `Open(ctx, dir, opts)` MUST enumerate
+`dir`'s direct child names literally through the locked directory handle
+(failing on any directory-listing error, even with partial results,
+before acting on the list) and replay `.seg` segments in seq order
+(honoring `ctx` cancellation during directory durability walks, replay
+scans, and inline segment warming), and within a segment records replay
+in chain order until the chain stops (sentinel, short frame, or digest
+mismatch), folding records per stream: entries with rewind semantics, floors by maximum index, state
 cells by maximum revision, a seal marks the stream sealed, and a
 tombstone kills every earlier record of its stream (the seal
 included). Adoption marks fold nothing — they feed only the chain.
@@ -500,14 +505,15 @@ and digest verification may run in any order or in parallel).
 
 **REQ-wal-inspect** (behavior): `Inspect(ctx, dir, opts)` MUST execute a
 strictly read-only, zero-mutation replay of `dir` (honoring `ctx`
-cancellation during replay scans) — issuing only a
-read-only `OpenDir` probe (closed immediately without locking or
-flushing), `Glob`, and `OpenRead` on the filesystem seam (zero
-directory creation, file creation, write opens, renames, removals,
-exclusive locks, preallocations, or device flushes, succeeding on
-read-only directories and `0444` segment files and without conflicting
-with a live opener's lock) — returning an error wrapping
-`fs.ErrNotExist` when `dir` does not exist, an error when `dir` cannot
+cancellation during replay scans) — issuing only a read-only `OpenDir`
+(enumerating direct child names literally via `ReadNames` and closing
+immediately without locking or flushing; failing on any
+directory-listing error, even with partial results, before acting on the
+list) and `OpenRead` on the filesystem seam (zero directory creation,
+file creation, write opens, renames, removals, exclusive locks,
+preallocations, or device flushes, succeeding on read-only directories
+and `0444` segment files and without conflicting with a live opener's
+lock) — returning an error wrapping `fs.ErrNotExist` when `dir` does not exist, an error when `dir` cannot
 be opened as a directory, `ErrInvalidKey` on key-length, key, or
 encryption-mode mismatch against a surviving segment
 (REQ-wal-encryption), the same refusal errors as `Open` on

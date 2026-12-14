@@ -50,6 +50,8 @@ func newFaultFS() *faultFS {
 	return &faultFS{FS: osFS{}, hooks: map[string]func(string) error{}}
 }
 
+func (f *faultFS) Unwrap() FS { return f.FS }
+
 func (f *faultFS) arm(op string, hook func(name string) error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -99,15 +101,15 @@ func (f *faultFS) OpenRead(name string) (File, error) {
 	return &faultFile{File: wf, name: name, fs: f}, nil
 }
 
-func (f *faultFS) OpenDir(name string) (File, error) {
+func (f *faultFS) OpenDir(name string) (Dir, error) {
 	if err := f.fire("opendir", name); err != nil {
 		return nil, err
 	}
-	wf, err := f.FS.OpenDir(name)
+	wd, err := f.FS.OpenDir(name)
 	if err != nil {
 		return nil, err
 	}
-	return &faultFile{File: wf, name: name, fs: f}, nil
+	return &faultDir{Dir: wd, name: name, fs: f}, nil
 }
 
 func (f *faultFS) Rename(oldpath, newpath string) error {
@@ -164,6 +166,43 @@ func (f *faultFile) Fallocate(size int64) error {
 		return err
 	}
 	return f.File.Fallocate(size)
+}
+
+type faultDir struct {
+	Dir
+	name string
+	fs   *faultFS
+}
+
+func (d *faultDir) Unwrap() Dir { return d.Dir }
+
+func (d *faultDir) ReadNames() ([]string, error) {
+	if err := d.fs.fire("readnames", d.name); err != nil {
+		return nil, err
+	}
+	return d.Dir.ReadNames()
+}
+
+func (d *faultDir) Sync() error {
+	if err := d.fs.fire("sync", d.name); err != nil {
+		return err
+	}
+	return d.Dir.Sync()
+}
+
+func (d *faultDir) TryLock() error {
+	if err := d.fs.fire("trylock", d.name); err != nil {
+		return err
+	}
+	return d.Dir.TryLock()
+}
+
+func (d *faultDir) Close() error {
+	if err := d.fs.fire("close", d.name); err != nil {
+		_ = d.Dir.Close()
+		return err
+	}
+	return d.Dir.Close()
 }
 
 const errInjected Error = "injected fault"
@@ -244,6 +283,8 @@ type hookReadFS struct {
 	onRead func(name string, off int64)
 }
 
+func (h *hookReadFS) Unwrap() FS { return h.FS }
+
 func (h *hookReadFS) setOnRead(fn func(name string, off int64)) {
 	h.mu.Lock()
 	h.onRead = fn
@@ -283,6 +324,8 @@ type steppedVectoredFS struct {
 	failOnWritev  atomic.Int64
 	dropVecOnOpen atomic.Bool
 }
+
+func (s *steppedVectoredFS) Unwrap() FS { return s.FS }
 
 type steppedVectoredFile struct {
 	File
@@ -410,6 +453,8 @@ type countingReadFS struct {
 	closeReads *atomic.Int64
 	readBytes  *atomic.Int64
 }
+
+func (c *countingReadFS) Unwrap() FS { return c.FS }
 
 func (c *countingReadFS) OpenRead(name string) (File, error) {
 	f, err := c.FS.OpenRead(name)

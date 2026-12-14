@@ -704,7 +704,7 @@ func benchOpenReplay(b *testing.B, key []byte) {
 
 func mustGlob(b *testing.B, dir string) []string {
 	b.Helper()
-	segs, err := osFS{}.Glob(filepath.Join(dir, "*.seg"))
+	segs, err := filepath.Glob(filepath.Join(dir, "*.seg"))
 	if err != nil {
 		b.Fatal(err)
 	}

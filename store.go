@@ -142,13 +142,14 @@ func Open(ctx context.Context, dir string, o Options) (*Store, error) {
 }
 
 // Inspect replays the WAL directory in dir strictly read-only — issuing only a
-// read-only OpenDir probe (closed immediately without locking or syncing),
-// Glob, and OpenRead on the filesystem seam, without creating directories,
-// opening writable handles, acquiring exclusive directory locks, removing
-// residue or spare files, or issuing device flushes. Only Options.FS,
-// Options.EncryptionKey, and Options.SegmentSize (0 inherits the store's
-// persisted segment size; a non-zero value must match any surviving segment's
-// persisted size or Inspect returns ErrSegmentSizeMismatch) are consulted.
+// read-only OpenDir (listing direct child names literally via ReadNames and
+// closing immediately without locking or syncing) and OpenRead on the
+// filesystem seam, without creating directories, opening writable handles,
+// acquiring exclusive directory locks, removing residue or spare files, or
+// issuing device flushes. Only Options.FS, Options.EncryptionKey, and
+// Options.SegmentSize (0 inherits the store's persisted segment size; a
+// non-zero value must match any surviving segment's persisted size or Inspect
+// returns ErrSegmentSizeMismatch) are consulted.
 //
 // Inspect returns an error wrapping fs.ErrNotExist when dir does not exist, an
 // error when dir cannot be opened as a directory (for example, a regular file

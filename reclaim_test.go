@@ -1152,6 +1152,8 @@ type gatedSegReadFS struct {
 	release      <-chan struct{}
 }
 
+func (g *gatedSegReadFS) Unwrap() FS { return g.FS }
+
 func (g *gatedSegReadFS) OpenRead(name string) (File, error) {
 	f, err := g.FS.OpenRead(name)
 	if err != nil {
@@ -1635,7 +1637,7 @@ func TestPoolEligibilityAndWatermarkProperty(t *testing.T) {
 			rt.Fatal(err)
 		}
 
-		segs, _ := disk.Glob("wal/*.seg")
+		segs := disk.globTest("wal/*.seg")
 		sort.Strings(segs)
 		surviving := map[int]bool{}
 		maxOrigin := 0
@@ -1710,7 +1712,7 @@ func TestPoolEligibilityAndWatermarkProperty(t *testing.T) {
 			rt.Fatalf("len(s.pool)+Recycles = %d+%d = %d, want exact %d",
 				len(st2.seg.pool), st2.Metrics().Recycles, got, wantRetained)
 		}
-		diskPools, _ := disk.Glob("wal/*.pool")
+		diskPools := disk.globTest("wal/*.pool")
 		sort.Strings(diskPools)
 		if !slices.Equal(diskPools, st2.seg.pool) {
 			_ = st2.Close()

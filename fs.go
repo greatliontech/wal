@@ -3,12 +3,10 @@ package wal
 import (
 	"errors"
 	"io"
-	iofs "io/fs"
 	"os"
-	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -20,12 +18,14 @@ import (
 // returned handles' ReadAt) are issued concurrently — by concurrent
 // stream reads and by replay's parallel segment scans — and
 // implementations must tolerate that, while the write path stays
-// store-serialized.
+// store-serialized. Decorators wrapping another FS (such as ConfinedFS)
+// may implement Unwrap() FS (and Unwrap() Dir on wrapped Dir handles) so
+// confined root boundaries remain visible through outer wrappers.
 type FS interface {
 	MkdirAll(path string) error
-	// OpenDir opens a directory handle for dirent durability (Sync),
-	// single-opener locking (TryLock), or directory probing (Inspect).
-	OpenDir(name string) (File, error)
+	// OpenDir opens a directory handle for literal child-name enumeration
+	// (ReadNames), single-opener locking (TryLock), or dirent durability (Sync).
+	OpenDir(name string) (Dir, error)
 	// Create opens a new file O_CREATE|O_WRONLY|O_EXCL.
 	Create(name string) (File, error)
 	// OpenWrite opens an existing file O_WRONLY.
@@ -34,7 +34,23 @@ type FS interface {
 	OpenRead(name string) (File, error)
 	Rename(oldpath, newpath string) error
 	Remove(name string) error
-	Glob(pattern string) ([]string, error)
+}
+
+// Dir is one open directory handle on the seam.
+type Dir interface {
+	io.Closer
+	// ReadNames returns the direct child entry basenames in the directory
+	// (excluding "." and "..") without glob pattern interpretation. Any
+	// enumeration error fails the call even if partial names were read.
+	// Repeated calls on an open handle return a fresh listing.
+	ReadNames() ([]string, error)
+	// Sync flushes directory entry mutations to stable storage.
+	Sync() error
+	// TryLock takes an advisory exclusive lock on the directory without
+	// blocking, failing with an error wrapping ErrLocked if another handle
+	// holds one. The lock dies with the handle, so a crashed opener never
+	// leaves the directory locked.
+	TryLock() error
 }
 
 // File is one open handle on the seam. WriteAt must not retain or defer
@@ -51,13 +67,11 @@ type File interface {
 	Fallocate(size int64) error
 	// Datasync flushes file data and retrieval metadata to stable storage.
 	Datasync() error
-	// Sync flushes directory entry mutations on directory handles.
+	// Sync flushes file data and metadata to stable storage.
 	Sync() error
-	// TryLock takes an advisory exclusive lock on the handle without
+	// TryLock takes an advisory exclusive lock on the file handle without
 	// blocking, failing with an error wrapping ErrLocked if another handle
-	// holds one. The store locks its directory handle at open to enforce the
-	// single-opener contract — the lock dies with the handle, so a crashed
-	// opener never leaves the directory locked.
+	// holds one. Directory single-opener locking uses Dir.TryLock.
 	TryLock() error
 }
 
@@ -93,14 +107,17 @@ func applyNoFullFsync(fsys FS, noFullFsync bool) FS {
 	}
 }
 
-// ConfinedFS confines store filesystem operations strictly beneath root:
-// paths strictly under root pass through to inner (using kernel-enforced
-// os.Root symlink confinement when inner is OSFS or NoSyncFS(OSFS)),
-// OpenDir at root and its ancestors answers a virtual, always-durable
-// directory handle so the upward directory-durability walk reads nothing at
-// or beyond the boundary, and any operation at root, above root (other than
-// that upward OpenDir walk), or outside root fails with os.ErrPermission
-// (or os.ErrNotExist on an empty path) without touching inner.
+// ConfinedFS confines store filesystem operations strictly beneath an existing,
+// caller-provisioned durable root directory: paths strictly under root pass
+// through to inner (using kernel-enforced os.Root symlink confinement when
+// inner is OSFS or NoSyncFS(OSFS)), OpenDir at root answers a sync-only
+// boundary Dir handle (flushing root itself on Sync while refusing ReadNames
+// and TryLock with os.ErrPermission) so the upward directory-durability walk
+// makes newly created children inside root durable without crossing above root,
+// a missing root fails child operations with fs.ErrNotExist rather than
+// bootstrapping root, and any operation at, above, or outside root (other than
+// that root sync boundary) fails with os.ErrPermission (or os.ErrNotExist on an
+// empty path) without touching inner.
 //
 // ConfinedFS panics if root is empty or inner is nil.
 func ConfinedFS(root string, inner FS) FS {
@@ -118,24 +135,18 @@ type confinedFS struct {
 	inner FS
 }
 
-func unwrapOSFS(inner FS) (ofs osFS, noSync bool, isOS bool) {
-	cur := inner
-	for {
-		nf, ok := cur.(noSyncFS)
-		if !ok {
-			of, okOS := cur.(osFS)
-			return of, noSync, okOS
-		}
-		noSync = true
-		cur = nf.inner
-	}
-}
-
 func maybeWrapNoSync(f File, noSync bool, err error) (File, error) {
 	if err != nil || !noSync {
 		return f, err
 	}
 	return noSyncFile{File: f}, nil
+}
+
+func maybeWrapNoSyncDir(d Dir, noSync bool, err error) (Dir, error) {
+	if err != nil || !noSync {
+		return d, err
+	}
+	return noSyncDir{Dir: d}, nil
 }
 
 func isRootEscapeErr(err error) bool {
@@ -174,12 +185,29 @@ func normRootLinkErr(op, oldPath, newPath string, err error) error {
 	return &os.LinkError{Op: op, Old: oldPath, New: newPath, Err: err}
 }
 
-func (c confinedFS) relStrictlyUnder(p string) (string, bool) {
-	rel, err := filepath.Rel(c.root, p)
+type fsUnwrapper interface {
+	Unwrap() FS
+}
+
+type dirUnwrapper interface {
+	Unwrap() Dir
+}
+
+func sameCleanPath(a, b string) bool {
+	rel, err := filepath.Rel(a, b)
+	return err == nil && rel == "."
+}
+
+func relStrictlyUnderRoot(root, p string) (string, bool) {
+	rel, err := filepath.Rel(root, p)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return "", false
 	}
 	return rel, true
+}
+
+func (c confinedFS) relStrictlyUnder(p string) (string, bool) {
+	return relStrictlyUnderRoot(c.root, p)
 }
 
 func (c confinedFS) strictlyUnder(p string) bool {
@@ -187,75 +215,251 @@ func (c confinedFS) strictlyUnder(p string) bool {
 	return ok
 }
 
-func (c confinedFS) boundaryOrAncestor(p string) bool {
-	rel, err := filepath.Rel(p, c.root)
-	return err == nil && filepath.IsLocal(rel)
+// orderConfinedRoots orders cleaned ConfinedFS root paths from broadest
+// (chain[0]) to narrowest (chain[len(chain)-1]), deduplicating equivalent
+// paths and returning ok == false if any pair of roots is disjoint.
+func orderConfinedRoots(roots []string) (chain []string, ok bool) {
+	if len(roots) == 0 {
+		return nil, false
+	}
+	if len(roots) == 1 {
+		return roots, true
+	}
+	chain = make([]string, 0, len(roots))
+	for _, r := range roots {
+		placed := false
+		dup := false
+		insertAt := len(chain)
+		for i, ex := range chain {
+			if sameCleanPath(ex, r) {
+				dup = true
+				break
+			}
+			if _, rUnderEx := relStrictlyUnderRoot(ex, r); rUnderEx {
+				continue
+			}
+			if _, exUnderR := relStrictlyUnderRoot(r, ex); exUnderR {
+				if !placed {
+					insertAt = i
+					placed = true
+				}
+				continue
+			}
+			return nil, false
+		}
+		if dup {
+			continue
+		}
+		chain = append(chain, "")
+		copy(chain[insertAt+1:], chain[insertAt:])
+		chain[insertAt] = r
+	}
+	return chain, true
 }
 
-func (c confinedFS) checkChild(op, raw string) (cleanPath, rel string, err error) {
+func confinedBoundaryRoot(fsys FS) (narrowest string, hasBoundary, disjoint bool) {
+	var roots []string
+	for cur := fsys; cur != nil; {
+		switch v := cur.(type) {
+		case confinedFS:
+			roots = append(roots, v.root)
+			cur = v.inner
+		case noSyncFS:
+			cur = v.inner
+		default:
+			u, ok := cur.(fsUnwrapper)
+			if !ok {
+				cur = nil
+				break
+			}
+			cur = u.Unwrap()
+		}
+	}
+	if len(roots) == 0 {
+		return "", false, false
+	}
+	chain, ok := orderConfinedRoots(roots)
+	if !ok {
+		return "", true, true
+	}
+	return chain[len(chain)-1], true, false
+}
+
+func unwrapConfinedOS(c confinedFS) (chain []string, ofs osFS, noSync, isOS, disjoint bool) {
+	roots := []string{c.root}
+	cur := c.inner
+	for {
+		switch v := cur.(type) {
+		case noSyncFS:
+			noSync = true
+			cur = v.inner
+		case confinedFS:
+			roots = append(roots, v.root)
+			cur = v.inner
+		case osFS:
+			ordered, ok := orderConfinedRoots(roots)
+			if !ok {
+				return nil, v, noSync, true, true
+			}
+			return ordered, v, noSync, true, false
+		default:
+			innerRoot, hasInner, innerDisjoint := confinedBoundaryRoot(cur)
+			if innerDisjoint {
+				return nil, osFS{}, false, false, true
+			}
+			if hasInner {
+				roots = append(roots, innerRoot)
+			}
+			ordered, ok := orderConfinedRoots(roots)
+			if !ok {
+				return nil, osFS{}, false, false, true
+			}
+			return ordered, osFS{}, false, false, false
+		}
+	}
+}
+
+func openNestedOSRoot(chain []string) (*os.Root, error) {
+	cur, err := os.OpenRoot(chain[0])
+	if err != nil {
+		return nil, err
+	}
+	for i := 1; i < len(chain); i++ {
+		rel, rerr := filepath.Rel(chain[i-1], chain[i])
+		if rerr != nil {
+			_ = cur.Close()
+			return nil, rerr
+		}
+		next, oerr := cur.OpenRoot(rel)
+		_ = cur.Close()
+		if oerr != nil {
+			return nil, oerr
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+func (c confinedFS) checkChildForRoot(op, raw, effRoot string, disjoint bool) (cleanPath, rel string, err error) {
 	if raw == "" {
 		return "", "", &os.PathError{Op: op, Path: "", Err: os.ErrNotExist}
 	}
+	if disjoint {
+		return "", "", &os.PathError{Op: op, Path: raw, Err: os.ErrPermission}
+	}
 	cleanPath = filepath.Clean(raw)
-	rel, ok := c.relStrictlyUnder(cleanPath)
+	rel, ok := relStrictlyUnderRoot(effRoot, cleanPath)
 	if !ok {
 		return "", "", &os.PathError{Op: op, Path: raw, Err: os.ErrPermission}
 	}
 	return cleanPath, rel, nil
 }
 
-func (c confinedFS) OpenDir(name string) (File, error) {
+func (c confinedFS) OpenDir(name string) (Dir, error) {
 	if name == "" {
 		return nil, &os.PathError{Op: "open", Path: "", Err: os.ErrNotExist}
 	}
+	chain, ofs, noSync, isOS, disjoint := unwrapConfinedOS(c)
+	if disjoint {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrPermission}
+	}
+	effRoot := chain[len(chain)-1]
 	p := filepath.Clean(name)
-	if rel, ok := c.relStrictlyUnder(p); ok {
-		if ofs, noSync, isOS := unwrapOSFS(c.inner); isOS {
-			r, err := os.OpenRoot(c.root)
+	if rel, ok := relStrictlyUnderRoot(effRoot, p); ok {
+		if isOS {
+			r, err := openNestedOSRoot(chain)
 			if err != nil {
 				return nil, normRootErr("open", name, err)
 			}
 			defer func() { _ = r.Close() }()
-			f, err := ofs.openDirInRoot(r, rel, p)
-			return maybeWrapNoSync(f, noSync, normRootErr("open", name, err))
+			d, err := ofs.openDirInRoot(r, rel, p)
+			return maybeWrapNoSyncDir(d, noSync, normRootErr("open", name, err))
 		}
 		return c.inner.OpenDir(p)
 	}
-	if c.boundaryOrAncestor(p) {
-		return virtualDir{}, nil
+	if sameCleanPath(effRoot, p) {
+		if !isOS && !sameCleanPath(c.root, effRoot) {
+			return c.inner.OpenDir(p)
+		}
+		var (
+			rd  Dir
+			err error
+		)
+		if isOS {
+			if len(chain) <= 1 {
+				rd, err = ofs.OpenDir(c.root)
+			} else {
+				parentRoot, perr := openNestedOSRoot(chain[:len(chain)-1])
+				if perr != nil {
+					return nil, normRootErr("open", name, perr)
+				}
+				rel, rerr := filepath.Rel(chain[len(chain)-2], chain[len(chain)-1])
+				if rerr != nil {
+					_ = parentRoot.Close()
+					return nil, normRootErr("open", name, rerr)
+				}
+				rd, err = ofs.openDirInRoot(parentRoot, rel, effRoot)
+				_ = parentRoot.Close()
+			}
+			if err != nil {
+				return nil, normRootErr("open", name, err)
+			}
+		} else {
+			rd, err = c.inner.OpenDir(c.root)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return maybeWrapNoSyncDir(&confinedRootDir{rd: rd, rawPath: name, isOS: isOS}, isOS && noSync, nil)
 	}
 	return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrPermission}
 }
 
 func (c confinedFS) MkdirAll(dirPath string) error {
-	p, rel, err := c.checkChild("mkdir", dirPath)
+	chain, _, _, isOS, disjoint := unwrapConfinedOS(c)
+	var effRoot string
+	if !disjoint {
+		effRoot = chain[len(chain)-1]
+	}
+	p, rel, err := c.checkChildForRoot("mkdir", dirPath, effRoot, disjoint)
 	if err != nil {
 		return err
 	}
-	if _, _, isOS := unwrapOSFS(c.inner); isOS {
-		r, err := os.OpenRoot(c.root)
-		if errors.Is(err, os.ErrNotExist) {
-			if merr := os.MkdirAll(c.root, 0o755); merr != nil {
-				return normRootErr("mkdir", dirPath, merr)
-			}
-			r, err = os.OpenRoot(c.root)
-		}
+	if isOS {
+		r, err := openNestedOSRoot(chain)
 		if err != nil {
 			return normRootErr("mkdir", dirPath, err)
 		}
 		defer func() { _ = r.Close() }()
 		return normRootErr("mkdir", dirPath, r.MkdirAll(rel, 0o755))
 	}
+	// When c.root is the narrowest boundary before a custom inner FS, probe
+	// c.root first so a custom wrapper delegating to os.MkdirAll cannot
+	// bootstrap a missing c.root above the boundary. When a narrower inner
+	// ConfinedFS sits beneath c, delegate directly so that inner ConfinedFS
+	// probes its own narrower boundary without rejecting c.root above it.
+	if sameCleanPath(c.root, effRoot) {
+		rd, err := c.inner.OpenDir(c.root)
+		if err != nil {
+			return err
+		}
+		_ = rd.Close()
+	}
 	return c.inner.MkdirAll(p)
 }
 
 func (c confinedFS) Create(name string) (File, error) {
-	p, rel, err := c.checkChild("open", name)
+	chain, ofs, noSync, isOS, disjoint := unwrapConfinedOS(c)
+	var effRoot string
+	if !disjoint {
+		effRoot = chain[len(chain)-1]
+	}
+	p, rel, err := c.checkChildForRoot("open", name, effRoot, disjoint)
 	if err != nil {
 		return nil, err
 	}
-	if ofs, noSync, isOS := unwrapOSFS(c.inner); isOS {
-		r, err := os.OpenRoot(c.root)
+	if isOS {
+		r, err := openNestedOSRoot(chain)
 		if err != nil {
 			return nil, normRootErr("open", name, err)
 		}
@@ -267,12 +471,17 @@ func (c confinedFS) Create(name string) (File, error) {
 }
 
 func (c confinedFS) OpenWrite(name string) (File, error) {
-	p, rel, err := c.checkChild("open", name)
+	chain, ofs, noSync, isOS, disjoint := unwrapConfinedOS(c)
+	var effRoot string
+	if !disjoint {
+		effRoot = chain[len(chain)-1]
+	}
+	p, rel, err := c.checkChildForRoot("open", name, effRoot, disjoint)
 	if err != nil {
 		return nil, err
 	}
-	if ofs, noSync, isOS := unwrapOSFS(c.inner); isOS {
-		r, err := os.OpenRoot(c.root)
+	if isOS {
+		r, err := openNestedOSRoot(chain)
 		if err != nil {
 			return nil, normRootErr("open", name, err)
 		}
@@ -284,12 +493,17 @@ func (c confinedFS) OpenWrite(name string) (File, error) {
 }
 
 func (c confinedFS) OpenRead(name string) (File, error) {
-	p, rel, err := c.checkChild("open", name)
+	chain, ofs, noSync, isOS, disjoint := unwrapConfinedOS(c)
+	var effRoot string
+	if !disjoint {
+		effRoot = chain[len(chain)-1]
+	}
+	p, rel, err := c.checkChildForRoot("open", name, effRoot, disjoint)
 	if err != nil {
 		return nil, err
 	}
-	if ofs, noSync, isOS := unwrapOSFS(c.inner); isOS {
-		r, err := os.OpenRoot(c.root)
+	if isOS {
+		r, err := openNestedOSRoot(chain)
 		if err != nil {
 			return nil, normRootErr("open", name, err)
 		}
@@ -304,15 +518,20 @@ func (c confinedFS) Rename(o, n string) error {
 	if o == "" || n == "" {
 		return &os.LinkError{Op: "rename", Old: o, New: n, Err: os.ErrNotExist}
 	}
+	chain, _, _, isOS, disjoint := unwrapConfinedOS(c)
+	if disjoint {
+		return &os.LinkError{Op: "rename", Old: o, New: n, Err: os.ErrPermission}
+	}
+	effRoot := chain[len(chain)-1]
 	po := filepath.Clean(o)
 	pn := filepath.Clean(n)
-	relO, okO := c.relStrictlyUnder(po)
-	relN, okN := c.relStrictlyUnder(pn)
+	relO, okO := relStrictlyUnderRoot(effRoot, po)
+	relN, okN := relStrictlyUnderRoot(effRoot, pn)
 	if !okO || !okN {
 		return &os.LinkError{Op: "rename", Old: o, New: n, Err: os.ErrPermission}
 	}
-	if _, _, isOS := unwrapOSFS(c.inner); isOS {
-		r, err := os.OpenRoot(c.root)
+	if isOS {
+		r, err := openNestedOSRoot(chain)
 		if err != nil {
 			return normRootLinkErr("rename", o, n, err)
 		}
@@ -323,12 +542,17 @@ func (c confinedFS) Rename(o, n string) error {
 }
 
 func (c confinedFS) Remove(name string) error {
-	p, rel, err := c.checkChild("remove", name)
+	chain, _, _, isOS, disjoint := unwrapConfinedOS(c)
+	var effRoot string
+	if !disjoint {
+		effRoot = chain[len(chain)-1]
+	}
+	p, rel, err := c.checkChildForRoot("remove", name, effRoot, disjoint)
 	if err != nil {
 		return err
 	}
-	if _, _, isOS := unwrapOSFS(c.inner); isOS {
-		r, err := os.OpenRoot(c.root)
+	if isOS {
+		r, err := openNestedOSRoot(chain)
 		if err != nil {
 			return normRootErr("remove", name, err)
 		}
@@ -342,165 +566,104 @@ func isSepForOS(b byte, goos string) bool {
 	return b == '/' || (goos == "windows" && b == '\\')
 }
 
-func hasGlobMetaForOS(s string, goos string) bool {
+func hasPathSepForOS(s, goos string) bool {
 	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '*', '?', '[':
+		if isSepForOS(s[i], goos) {
 			return true
-		case '\\':
-			if goos != "windows" {
-				return true
-			}
 		}
 	}
 	return false
 }
 
-// parseConfinedGlob validates pattern for OS goos, returning:
-//   - cleanBase: cleaned directory prefix strictly above the first wildcard
-//     component (or the cleaned pattern itself when pattern has no wildcards),
-//   - cleanPat: cleaned pattern safe to pass to inner.Glob / iofs.Glob,
-//   - hasWild: whether pattern contains any glob metacharacters,
-//   - ok: false when pattern contains ".." at or after a wildcard component.
-func parseConfinedGlob(pattern, goos string) (cleanBase, cleanPat string, hasWild, ok bool) {
-	vol := filepath.VolumeName(pattern)
-	rest := pattern[len(vol):]
-	rooted := len(rest) > 0 && isSepForOS(rest[0], goos)
-
-	type span struct{ start, end int }
-	var comps []span
-	i := 0
-	for i < len(rest) {
-		for i < len(rest) && isSepForOS(rest[i], goos) {
-			i++
-		}
-		if i >= len(rest) {
-			break
-		}
-		start := i
-		for i < len(rest) && !isSepForOS(rest[i], goos) {
-			i++
-		}
-		comps = append(comps, span{start: start, end: i})
+func isValidDirEntryNameForOS(name, goos string) bool {
+	if name == "" || name == "." || name == ".." || hasPathSepForOS(name, goos) {
+		return false
 	}
-
-	firstWild := -1
-	for idx, sp := range comps {
-		comp := rest[sp.start:sp.end]
-		if firstWild < 0 && hasGlobMetaForOS(comp, goos) {
-			firstWild = idx
-		} else if firstWild >= 0 && comp == ".." {
-			return "", "", true, false
-		}
+	if goos == "windows" && strings.IndexByte(name, ':') >= 0 {
+		return false
 	}
-
-	if firstWild < 0 {
-		clean := filepath.Clean(pattern)
-		return clean, clean, false, true
-	}
-
-	var rawBase string
-	if firstWild == 0 {
-		if rooted {
-			rawBase = vol + string(filepath.Separator)
-		} else if vol != "" {
-			rawBase = vol + "."
-		} else {
-			rawBase = "."
-		}
-	} else {
-		rawBase = vol + rest[:comps[firstWild].start]
-	}
-	cleanBase = filepath.Clean(rawBase)
-	wildTail := rest[comps[firstWild].start:]
-	cleanPat = filepath.Join(cleanBase, wildTail)
-	return cleanBase, cleanPat, true, true
+	return true
 }
 
-func validateSlashGlobSyntax(slashPat string) error {
-	for _, part := range strings.Split(slashPat, "/") {
-		if _, err := path.Match(part, ""); err != nil {
-			return filepath.ErrBadPattern
-		}
-	}
-	return nil
+// confinedRootDir is the sync-only Dir handle returned when opening a
+// ConfinedFS root boundary itself: OpenDir validates and opens the underlying
+// root directory eagerly, Sync flushes it so newly created children inside root
+// become durable, Close releases the handle once, and ReadNames / TryLock fail
+// with os.ErrPermission (or os.ErrClosed after Close).
+type confinedRootDir struct {
+	mu      sync.Mutex
+	rd      Dir
+	rawPath string
+	isOS    bool
+	closed  bool
 }
 
-func (c confinedFS) Glob(pattern string) ([]string, error) {
-	if pattern == "" {
-		return nil, &os.PathError{Op: "glob", Path: "", Err: os.ErrNotExist}
+func asConfinedBoundaryDir(d Dir) bool {
+	for cur := d; cur != nil; {
+		if _, ok := cur.(*confinedRootDir); ok {
+			return true
+		}
+		if nd, ok := cur.(noSyncDir); ok {
+			cur = nd.Dir
+			continue
+		}
+		u, ok := cur.(dirUnwrapper)
+		if !ok {
+			return false
+		}
+		cur = u.Unwrap()
 	}
-	cleanBase, cleanPat, hasWild, ok := parseConfinedGlob(pattern, runtime.GOOS)
-	if !ok {
-		return nil, &os.PathError{Op: "glob", Path: pattern, Err: os.ErrPermission}
-	}
-	baseRel, okBase := c.relStrictlyUnder(cleanBase)
-	if !okBase {
-		return nil, &os.PathError{Op: "glob", Path: pattern, Err: os.ErrPermission}
-	}
-	relPat, okPat := c.relStrictlyUnder(cleanPat)
-	if !okPat {
-		return nil, &os.PathError{Op: "glob", Path: pattern, Err: os.ErrPermission}
-	}
-
-	if _, _, isOS := unwrapOSFS(c.inner); isOS {
-		slashPat := filepath.ToSlash(relPat)
-		if err := validateSlashGlobSyntax(slashPat); err != nil {
-			return nil, err
-		}
-		r, err := os.OpenRoot(c.root)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, normRootErr("glob", pattern, err)
-		}
-		defer func() { _ = r.Close() }()
-
-		if _, serr := r.Stat(baseRel); serr != nil {
-			if isRootEscapeErr(serr) {
-				return nil, &os.PathError{Op: "glob", Path: pattern, Err: os.ErrPermission}
-			}
-			return nil, nil
-		}
-		if !hasWild {
-			return []string{cleanPat}, nil
-		}
-		matches, gerr := iofs.Glob(r.FS(), slashPat)
-		if gerr != nil {
-			if errors.Is(gerr, path.ErrBadPattern) {
-				return nil, filepath.ErrBadPattern
-			}
-			return nil, normRootErr("glob", pattern, gerr)
-		}
-		if len(matches) == 0 {
-			return nil, nil
-		}
-		out := make([]string, len(matches))
-		for i, m := range matches {
-			out[i] = filepath.Join(c.root, filepath.FromSlash(m))
-		}
-		return out, nil
-	}
-	return c.inner.Glob(cleanPat)
+	return false
 }
 
-// virtualDir is the confined walk's out-of-root answer: sync succeeds
-// without a device, nothing else is ever called on a directory handle
-// above the store's own parent.
-type virtualDir struct{}
+func (d *confinedRootDir) ReadNames() ([]string, error) {
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return nil, &os.PathError{Op: "readdir", Path: d.rawPath, Err: os.ErrClosed}
+	}
+	return nil, &os.PathError{Op: "readdir", Path: d.rawPath, Err: os.ErrPermission}
+}
 
-func (virtualDir) WriteAt([]byte, int64) (int, error) {
-	return 0, errors.New("wal: virtual directory handle")
+func (d *confinedRootDir) TryLock() error {
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return &os.PathError{Op: "lock", Path: d.rawPath, Err: os.ErrClosed}
+	}
+	return &os.PathError{Op: "lock", Path: d.rawPath, Err: os.ErrPermission}
 }
-func (virtualDir) ReadAt([]byte, int64) (int, error) {
-	return 0, errors.New("wal: virtual directory handle")
+
+func (d *confinedRootDir) Sync() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return &os.PathError{Op: "sync", Path: d.rawPath, Err: os.ErrClosed}
+	}
+	err := d.rd.Sync()
+	if d.isOS {
+		return normRootErr("sync", d.rawPath, err)
+	}
+	return err
 }
-func (virtualDir) Close() error          { return nil }
-func (virtualDir) Fallocate(int64) error { return errors.New("wal: virtual directory handle") }
-func (virtualDir) Datasync() error       { return nil }
-func (virtualDir) Sync() error           { return nil }
-func (virtualDir) TryLock() error        { return errors.New("wal: virtual directory handle") }
+
+func (d *confinedRootDir) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return &os.PathError{Op: "close", Path: d.rawPath, Err: os.ErrClosed}
+	}
+	d.closed = true
+	rd := d.rd
+	d.rd = nil
+	err := rd.Close()
+	if d.isOS {
+		return normRootErr("close", d.rawPath, err)
+	}
+	return err
+}
 
 // NoSyncFS elides device flushes at the seam: Sync and Datasync
 // succeed without touching the device, while every other operation — the
@@ -511,9 +674,10 @@ func NoSyncFS(inner FS) FS { return noSyncFS{inner: inner} }
 
 type noSyncFS struct{ inner FS }
 
+func (n noSyncFS) Unwrap() FS                 { return n.inner }
 func (n noSyncFS) MkdirAll(path string) error { return n.inner.MkdirAll(path) }
-func (n noSyncFS) OpenDir(name string) (File, error) {
-	return wrapNoSync(n.inner.OpenDir(name))
+func (n noSyncFS) OpenDir(name string) (Dir, error) {
+	return wrapNoSyncDir(n.inner.OpenDir(name))
 }
 func (n noSyncFS) Create(name string) (File, error) {
 	return wrapNoSync(n.inner.Create(name))
@@ -524,9 +688,8 @@ func (n noSyncFS) OpenWrite(name string) (File, error) {
 func (n noSyncFS) OpenRead(name string) (File, error) {
 	return wrapNoSync(n.inner.OpenRead(name))
 }
-func (n noSyncFS) Rename(o, nn string) error             { return n.inner.Rename(o, nn) }
-func (n noSyncFS) Remove(name string) error              { return n.inner.Remove(name) }
-func (n noSyncFS) Glob(pattern string) ([]string, error) { return n.inner.Glob(pattern) }
+func (n noSyncFS) Rename(o, nn string) error { return n.inner.Rename(o, nn) }
+func (n noSyncFS) Remove(name string) error  { return n.inner.Remove(name) }
 
 func wrapNoSync(f File, err error) (File, error) {
 	if err != nil {
@@ -535,10 +698,22 @@ func wrapNoSync(f File, err error) (File, error) {
 	return noSyncFile{File: f}, nil
 }
 
+func wrapNoSyncDir(d Dir, err error) (Dir, error) {
+	if err != nil {
+		return d, err
+	}
+	return noSyncDir{Dir: d}, nil
+}
+
 type noSyncFile struct{ File }
 
 func (noSyncFile) Datasync() error { return nil }
 func (noSyncFile) Sync() error     { return nil }
+
+type noSyncDir struct{ Dir }
+
+func (d noSyncDir) Unwrap() Dir { return d.Dir }
+func (noSyncDir) Sync() error   { return nil }
 
 // pwritevMaxIov is the POSIX/Linux UIO_MAXIOV per-syscall iovec ceiling.
 const pwritevMaxIov = 1024

@@ -561,3 +561,92 @@ func TestDSTBubblePipeWaitersNoSpin(t *testing.T) {
 		})
 	})
 }
+
+// TestDSTBubbleConfinedFSRootAndNestedCrashDurability exercises ConfinedFS
+// over the godst simulated kernel filesystem across power-loss crashes
+// (CrashTear false and true) for both direct (/data/wal) and nested
+// (/data/a/b/wal) children beneath a caller-provisioned durable /data root.
+func TestDSTBubbleConfinedFSRootAndNestedCrashDurability(t *testing.T) {
+	for _, tear := range []bool{false, true} {
+		for _, rel := range []string{"wal", filepath.Join("a", "b", "wal")} {
+			storeDir := filepath.Join("/data", rel)
+			t.Run(fmt.Sprintf("tear=%v/%s", tear, rel), func(t *testing.T) {
+				simulation.RunWith(17, simulation.Options{CrashTear: tear}, func() {
+					// Caller provisions durable /data root before confining the store.
+					simulation.Host("db", func() {
+						simulation.Process("provision-root", func() {
+							if err := OSFS().MkdirAll("/data"); err != nil {
+								t.Errorf("provision /data: %v", err)
+								return
+							}
+							df, err := OSFS().OpenDir("/")
+							if err != nil {
+								t.Errorf("open /: %v", err)
+								return
+							}
+							if err := df.Sync(); err != nil {
+								_ = df.Close()
+								t.Errorf("sync /: %v", err)
+								return
+							}
+							_ = df.Close()
+						})
+					})
+					simulation.CrashHost("db")
+
+					// Open direct or nested store strictly through ConfinedFS("/data", OSFS()),
+					// ack durable writes, then crash host immediately without Close().
+					simulation.Host("db", func() {
+						simulation.Process("wal-write", func() {
+							cfs := ConfinedFS("/data", OSFS())
+							st, err := Open(context.Background(), storeDir, Options{
+								SegmentSize: 4096,
+								CacheBytes:  -1,
+								FS:          cfs,
+							})
+							if err != nil {
+								t.Errorf("Open(%q): %v", storeDir, err)
+								return
+							}
+							for i := uint64(1); i <= 8; i++ {
+								if err := st.Append(1, []Entry{ent(i, 1, make([]byte, 256))}, cellOf(1, 1, i), Durable); err != nil {
+									t.Errorf("Append(%d): %v", i, err)
+									return
+								}
+							}
+						})
+					})
+					simulation.CrashHost("db")
+
+					simulation.Host("db", func() {
+						simulation.Process("recover", func() {
+							cfs := ConfinedFS("/data", OSFS())
+							sum, err := Inspect(context.Background(), storeDir, Options{FS: cfs})
+							if err != nil {
+								t.Errorf("Inspect(%q) after crash: %v", storeDir, err)
+								return
+							}
+							if ss := sum.Streams[1]; ss.Last != 8 || !ss.HasCell || ss.Cell.Words[2] != 8 {
+								t.Errorf("Inspect(%q) after crash = %+v, want Last=8 Words[2]=8", storeDir, ss)
+								return
+							}
+							st, err := Open(context.Background(), storeDir, Options{
+								SegmentSize: 4096,
+								CacheBytes:  -1,
+								FS:          cfs,
+							})
+							if err != nil {
+								t.Errorf("Reopen(%q) after crash: %v", storeDir, err)
+								return
+							}
+							defer func() { _ = st.Close() }()
+							if last, err := st.Last(1); err != nil || last != 8 {
+								t.Errorf("Last(1) after crash = (%d, %v), want (8, nil)", last, err)
+							}
+						})
+					})
+				})
+			})
+		}
+	}
+}

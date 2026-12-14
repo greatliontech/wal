@@ -583,6 +583,8 @@ type strictHandleFS struct {
 	doubleCl atomic.Int64
 }
 
+func (s *strictHandleFS) Unwrap() FS { return s.FS }
+
 type strictHandleFile struct {
 	File
 	parent *strictHandleFS
@@ -613,9 +615,32 @@ func (s *strictHandleFS) OpenRead(name string) (File, error) {
 	return s.wrap(f, name, err)
 }
 
-func (s *strictHandleFS) OpenDir(name string) (File, error) {
-	f, err := s.FS.OpenDir(name)
-	return s.wrap(f, name, err)
+func (s *strictHandleFS) OpenDir(name string) (Dir, error) {
+	d, err := s.FS.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	s.openCnt.Add(1)
+	return &strictHandleDir{Dir: d, parent: s, name: name}, nil
+}
+
+type strictHandleDir struct {
+	Dir
+	parent *strictHandleFS
+	name   string
+	closed atomic.Bool
+}
+
+func (d *strictHandleDir) Unwrap() Dir { return d.Dir }
+
+func (d *strictHandleDir) Close() error {
+	if !d.closed.CompareAndSwap(false, true) {
+		d.parent.doubleCl.Add(1)
+		d.parent.t.Errorf("double Close() on dir handle %q", d.name)
+		return errors.New("double close")
+	}
+	d.parent.openCnt.Add(-1)
+	return d.Dir.Close()
 }
 
 func (f *strictHandleFile) Close() error {

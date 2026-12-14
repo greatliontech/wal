@@ -343,8 +343,8 @@ func (c *crashFS) opCount() int {
 
 func (c *crashFS) MkdirAll(string) error { return nil }
 
-func (c *crashFS) OpenDir(name string) (File, error) {
-	return &crashHandle{fs: c, id: -1}, nil
+func (c *crashFS) OpenDir(name string) (Dir, error) {
+	return &crashDir{fs: c, dir: filepath.Clean(name)}, nil
 }
 
 func (c *crashFS) Create(name string) (File, error) {
@@ -397,7 +397,7 @@ func (c *crashFS) Remove(name string) error {
 	return nil
 }
 
-func (c *crashFS) Glob(pattern string) ([]string, error) {
+func (c *crashFS) globTest(pattern string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []string
@@ -406,8 +406,35 @@ func (c *crashFS) Glob(pattern string) ([]string, error) {
 			out = append(out, name)
 		}
 	}
+	return out
+}
+
+type crashDir struct {
+	fs  *crashFS
+	dir string
+}
+
+func (d *crashDir) ReadNames() ([]string, error) {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	var out []string
+	for name := range d.fs.names {
+		if filepath.Clean(filepath.Dir(name)) == d.dir {
+			out = append(out, filepath.Base(name))
+		}
+	}
 	return out, nil
 }
+
+func (d *crashDir) Sync() error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	d.fs.events = append(d.fs.events, fsEvent{kind: 'D', name: d.dir, id: -1})
+	return nil
+}
+
+func (d *crashDir) TryLock() error { return nil }
+func (d *crashDir) Close() error   { return nil }
 
 type crashHandle struct {
 	fs *crashFS
@@ -1501,5 +1528,362 @@ func TestSingleSegmentSetFloorDurabilityAndNilMetaCrashPresence(t *testing.T) {
 	}
 	if meta3, ok3, merr := st2.FloorMeta(3); merr != nil || !ok3 || len(meta3) != 0 {
 		t.Fatalf("pin-refreshed crash FloorMeta(3) = (%x, %v, %v), want ([], true, nil)", meta3, ok3, merr)
+	}
+}
+
+// treeCrashFS models per-directory hierarchical dirent durability from a
+// caller-provisioned durable root downward: MkdirAll creates volatile child-dir
+// entries in each parent directory, Create/Rename/Remove queue volatile file
+// entries in their immediate parent directory, Dir.Sync(p) commits only p's
+// pending child entries, and crashDropUnsynced drops every unsynced directory
+// entry (recursively unreachable subtrees vanish with their parent entry) and
+// every unsynced file write.
+type treeCrashFS struct {
+	mu            sync.Mutex
+	elideRootSync string
+	nextID        int
+
+	liveDirs    map[string]bool
+	durDirs     map[string]map[string]bool // parent -> durable child dir basenames
+	pendDirs    map[string][]string        // parent -> volatile child dir basenames
+	liveFiles   map[string]int             // full path -> inode id
+	durFiles    map[string]map[string]int  // parent -> basename -> inode id
+	pendFileOps map[string][]fsEvent       // parent -> volatile create/rename/remove ops
+	liveData    map[int][]byte
+	durData     map[int][]byte
+}
+
+func newTreeCrashFS(durableRoot string) *treeCrashFS {
+	root := filepath.Clean(durableRoot)
+	tfs := &treeCrashFS{
+		liveDirs:    map[string]bool{root: true},
+		durDirs:     map[string]map[string]bool{root: {}},
+		pendDirs:    map[string][]string{},
+		liveFiles:   map[string]int{},
+		durFiles:    map[string]map[string]int{root: {}},
+		pendFileOps: map[string][]fsEvent{},
+		liveData:    map[int][]byte{},
+		durData:     map[int][]byte{},
+	}
+	return tfs
+}
+
+func (tfs *treeCrashFS) MkdirAll(p string) error {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	clean := filepath.Clean(p)
+	var chain []string
+	for cur := clean; !tfs.liveDirs[cur]; cur = filepath.Dir(cur) {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return &os.PathError{Op: "mkdir", Path: p, Err: os.ErrNotExist}
+		}
+		chain = append(chain, cur)
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		cur := chain[i]
+		parent := filepath.Dir(cur)
+		tfs.liveDirs[cur] = true
+		if tfs.durDirs[cur] == nil {
+			tfs.durDirs[cur] = map[string]bool{}
+		}
+		if tfs.durFiles[cur] == nil {
+			tfs.durFiles[cur] = map[string]int{}
+		}
+		tfs.pendDirs[parent] = append(tfs.pendDirs[parent], filepath.Base(cur))
+	}
+	return nil
+}
+
+func (tfs *treeCrashFS) OpenDir(name string) (Dir, error) {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	clean := filepath.Clean(name)
+	if !tfs.liveDirs[clean] {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrNotExist}
+	}
+	return &treeCrashDir{fs: tfs, dir: clean}, nil
+}
+
+func (tfs *treeCrashFS) Create(name string) (File, error) {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	clean := filepath.Clean(name)
+	parent := filepath.Dir(clean)
+	if !tfs.liveDirs[parent] {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrNotExist}
+	}
+	if _, exists := tfs.liveFiles[clean]; exists {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrExist}
+	}
+	tfs.nextID++
+	id := tfs.nextID
+	tfs.liveFiles[clean] = id
+	tfs.pendFileOps[parent] = append(tfs.pendFileOps[parent], fsEvent{kind: 'c', name: filepath.Base(clean), id: id})
+	return &treeCrashFile{fs: tfs, id: id}, nil
+}
+
+func (tfs *treeCrashFS) OpenWrite(name string) (File, error) {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	clean := filepath.Clean(name)
+	if !tfs.liveDirs[filepath.Dir(clean)] {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrNotExist}
+	}
+	id, ok := tfs.liveFiles[clean]
+	if !ok {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrNotExist}
+	}
+	return &treeCrashFile{fs: tfs, id: id}, nil
+}
+
+func (tfs *treeCrashFS) OpenRead(name string) (File, error) {
+	return tfs.OpenWrite(name)
+}
+
+func (tfs *treeCrashFS) Rename(oldpath, newpath string) error {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	co, cn := filepath.Clean(oldpath), filepath.Clean(newpath)
+	po, pn := filepath.Dir(co), filepath.Dir(cn)
+	if po != pn || !tfs.liveDirs[po] {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: os.ErrNotExist}
+	}
+	id, ok := tfs.liveFiles[co]
+	if !ok {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: os.ErrNotExist}
+	}
+	delete(tfs.liveFiles, co)
+	tfs.liveFiles[cn] = id
+	tfs.pendFileOps[po] = append(tfs.pendFileOps[po], fsEvent{kind: 'r', name: filepath.Base(co), newName: filepath.Base(cn), id: id})
+	return nil
+}
+
+func (tfs *treeCrashFS) Remove(name string) error {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	clean := filepath.Clean(name)
+	parent := filepath.Dir(clean)
+	if !tfs.liveDirs[parent] {
+		return &os.PathError{Op: "remove", Path: name, Err: os.ErrNotExist}
+	}
+	if _, ok := tfs.liveFiles[clean]; !ok {
+		return &os.PathError{Op: "remove", Path: name, Err: os.ErrNotExist}
+	}
+	delete(tfs.liveFiles, clean)
+	tfs.pendFileOps[parent] = append(tfs.pendFileOps[parent], fsEvent{kind: 'd', name: filepath.Base(clean)})
+	return nil
+}
+
+func (tfs *treeCrashFS) crashDropUnsynced(durableRoot string) *treeCrashFS {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	root := filepath.Clean(durableRoot)
+	after := newTreeCrashFS(root)
+	after.nextID = tfs.nextID
+
+	// BFS from durableRoot strictly along durDirs edges.
+	queue := []string{root}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		after.liveDirs[cur] = true
+		if after.durDirs[cur] == nil {
+			after.durDirs[cur] = map[string]bool{}
+		}
+		if after.durFiles[cur] == nil {
+			after.durFiles[cur] = map[string]int{}
+		}
+		for childBase := range tfs.durDirs[cur] {
+			after.durDirs[cur][childBase] = true
+			queue = append(queue, filepath.Join(cur, childBase))
+		}
+		for fileBase, id := range tfs.durFiles[cur] {
+			full := filepath.Join(cur, fileBase)
+			after.durFiles[cur][fileBase] = id
+			after.liveFiles[full] = id
+			b := append([]byte(nil), tfs.durData[id]...)
+			after.durData[id] = b
+			after.liveData[id] = append([]byte(nil), b...)
+		}
+	}
+	return after
+}
+
+type treeCrashDir struct {
+	fs  *treeCrashFS
+	dir string
+}
+
+func (d *treeCrashDir) ReadNames() ([]string, error) {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if !d.fs.liveDirs[d.dir] {
+		return nil, &os.PathError{Op: "readdir", Path: d.dir, Err: os.ErrNotExist}
+	}
+	var out []string
+	for dir := range d.fs.liveDirs {
+		if dir != d.dir && filepath.Dir(dir) == d.dir {
+			out = append(out, filepath.Base(dir))
+		}
+	}
+	for file := range d.fs.liveFiles {
+		if filepath.Dir(file) == d.dir {
+			out = append(out, filepath.Base(file))
+		}
+	}
+	return out, nil
+}
+
+func (d *treeCrashDir) Sync() error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if d.fs.elideRootSync != "" && d.dir == d.fs.elideRootSync {
+		return nil
+	}
+	if d.fs.durDirs[d.dir] == nil {
+		d.fs.durDirs[d.dir] = map[string]bool{}
+	}
+	for _, sub := range d.fs.pendDirs[d.dir] {
+		d.fs.durDirs[d.dir][sub] = true
+	}
+	delete(d.fs.pendDirs, d.dir)
+
+	if d.fs.durFiles[d.dir] == nil {
+		d.fs.durFiles[d.dir] = map[string]int{}
+	}
+	for _, op := range d.fs.pendFileOps[d.dir] {
+		switch op.kind {
+		case 'c':
+			d.fs.durFiles[d.dir][op.name] = op.id
+		case 'r':
+			delete(d.fs.durFiles[d.dir], op.name)
+			d.fs.durFiles[d.dir][op.newName] = op.id
+		case 'd':
+			delete(d.fs.durFiles[d.dir], op.name)
+		}
+	}
+	delete(d.fs.pendFileOps, d.dir)
+	return nil
+}
+
+func (d *treeCrashDir) TryLock() error { return nil }
+func (d *treeCrashDir) Close() error   { return nil }
+
+type treeCrashFile struct {
+	fs *treeCrashFS
+	id int
+}
+
+func (f *treeCrashFile) WriteAt(p []byte, off int64) (int, error) {
+	f.fs.mu.Lock()
+	defer f.fs.mu.Unlock()
+	f.fs.liveData[f.id] = applyWrite(f.fs.liveData[f.id], off, p)
+	return len(p), nil
+}
+
+func (f *treeCrashFile) ReadAt(p []byte, off int64) (int, error) {
+	f.fs.mu.Lock()
+	defer f.fs.mu.Unlock()
+	b := f.fs.liveData[f.id]
+	if off >= int64(len(b)) {
+		return 0, io.EOF
+	}
+	n := copy(p, b[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (f *treeCrashFile) Datasync() error {
+	f.fs.mu.Lock()
+	defer f.fs.mu.Unlock()
+	f.fs.durData[f.id] = append([]byte(nil), f.fs.liveData[f.id]...)
+	return nil
+}
+
+func (f *treeCrashFile) Sync() error           { return f.Datasync() }
+func (f *treeCrashFile) Fallocate(int64) error { return nil }
+func (f *treeCrashFile) TryLock() error        { return nil }
+func (f *treeCrashFile) Close() error          { return nil }
+
+// TestConfinedFSRootAndNestedDirCrashDurability proves that Open under
+// ConfinedFS durably flushes every newly created intermediate directory up
+// through the caller-provisioned ConfinedFS root boundary so acked durable
+// writes survive power loss for both direct (root/wal) and nested
+// (root/a/b/wal) children — paired with a negative control demonstrating that
+// eliding the root sync loses the entire acked WAL subtree on crash.
+func TestConfinedFSRootAndNestedDirCrashDurability(t *testing.T) {
+	const root = "/data"
+	for _, rel := range []string{"wal", filepath.Join("a", "b", "wal")} {
+		storeDir := filepath.Join(root, rel)
+		t.Run(rel, func(t *testing.T) {
+			// Positive check: ConfinedFS syncs through root, so acked durable
+			// writes across initial open, rotation, and reclamation survive crash.
+			tfs := newTreeCrashFS(root)
+			cfs := ConfinedFS(root, tfs)
+			st, err := Open(context.Background(), storeDir, Options{
+				SegmentSize: 512,
+				FS:          cfs,
+			})
+			if err != nil {
+				t.Fatalf("Open(%q): %v", storeDir, err)
+			}
+			for i := uint64(1); i <= 6; i++ {
+				if err := st.Append(1, []Entry{ent(i, 1, make([]byte, 96))}, cellOf(1, 1, i), Durable); err != nil {
+					t.Fatalf("Append(%d): %v", i, err)
+				}
+			}
+			if err := st.SetFloor(1, 3, []byte("floor-3")); err != nil {
+				t.Fatalf("SetFloor: %v", err)
+			}
+
+			crashed := tfs.crashDropUnsynced(root)
+			crashedCFS := ConfinedFS(root, crashed)
+			sum, err := Inspect(context.Background(), storeDir, Options{FS: crashedCFS})
+			if err != nil {
+				t.Fatalf("Inspect after crash: %v", err)
+			}
+			ss, ok := sum.Streams[1]
+			if !ok || ss.Floor != 3 || ss.Last != 6 || !ss.HasCell || ss.Cell.Words[2] != 6 {
+				t.Fatalf("Inspect after crash = %+v (ok=%v), want Floor=3 Last=6 Cell.Words[2]=6", ss, ok)
+			}
+			st2, err := Open(context.Background(), storeDir, Options{
+				SegmentSize: 512,
+				FS:          crashedCFS,
+			})
+			if err != nil {
+				t.Fatalf("Reopen after crash: %v", err)
+			}
+			ents, err := st2.Entries(1, 4, 7, 1<<20)
+			if err != nil || len(ents) != 3 || ents[0].Index != 4 || ents[2].Index != 6 {
+				_ = st2.Close()
+				t.Fatalf("Entries after crash = (%d, %v), want 4..6", len(ents), err)
+			}
+			_ = st2.Close()
+			_ = st.Close()
+
+			// Paired causal negative control: if root's Sync() were a no-op
+			// (as under the old virtualDir), the unsynced child dirent inside
+			// root vanishes on power loss and wipes out the acked WAL.
+			badTFS := newTreeCrashFS(root)
+			badTFS.elideRootSync = filepath.Clean(root)
+			badSt, err := Open(context.Background(), storeDir, Options{
+				SegmentSize: 512,
+				FS:          ConfinedFS(root, badTFS),
+			})
+			if err != nil {
+				t.Fatalf("Open control: %v", err)
+			}
+			if err := badSt.Append(1, []Entry{ent(1, 1, []byte("lost-without-root-sync"))}, nil, Durable); err != nil {
+				t.Fatalf("Append control: %v", err)
+			}
+			badCrashed := badTFS.crashDropUnsynced(root)
+			if _, err := Inspect(context.Background(), storeDir, Options{FS: ConfinedFS(root, badCrashed)}); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("negative control Inspect err = %v, want fs.ErrNotExist when root sync is elided", err)
+			}
+			_ = badSt.Close()
+		})
 	}
 }

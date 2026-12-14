@@ -5,9 +5,10 @@ package wal
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -15,7 +16,7 @@ import (
 
 func (ofs osFS) MkdirAll(path string) error { return os.MkdirAll(path, 0o755) }
 
-func (ofs osFS) OpenDir(name string) (File, error) {
+func (ofs osFS) OpenDir(name string) (Dir, error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return nil, err
@@ -23,7 +24,7 @@ func (ofs osFS) OpenDir(name string) (File, error) {
 	return ofs.wrapCheckedDir(f, name)
 }
 
-func (ofs osFS) wrapCheckedDir(f *os.File, name string) (File, error) {
+func (ofs osFS) wrapCheckedDir(f *os.File, name string) (Dir, error) {
 	fi, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -33,7 +34,7 @@ func (ofs osFS) wrapCheckedDir(f *os.File, name string) (File, error) {
 		_ = f.Close()
 		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.ENOTDIR}
 	}
-	return osFile{File: f, noFullFsync: ofs.noFullFsync}, nil
+	return &osDir{f: osFile{File: f, noFullFsync: ofs.noFullFsync}}, nil
 }
 
 func (ofs osFS) Create(name string) (File, error) {
@@ -60,11 +61,10 @@ func (ofs osFS) OpenRead(name string) (File, error) {
 	return osFile{File: f, noFullFsync: ofs.noFullFsync}, nil
 }
 
-func (ofs osFS) Rename(oldpath, newpath string) error  { return os.Rename(oldpath, newpath) }
-func (ofs osFS) Remove(name string) error              { return os.Remove(name) }
-func (ofs osFS) Glob(pattern string) ([]string, error) { return filepath.Glob(pattern) }
+func (ofs osFS) Rename(oldpath, newpath string) error { return os.Rename(oldpath, newpath) }
+func (ofs osFS) Remove(name string) error             { return os.Remove(name) }
 
-func (ofs osFS) openDirInRoot(r *os.Root, rel, fullPath string) (File, error) {
+func (ofs osFS) openDirInRoot(r *os.Root, rel, fullPath string) (Dir, error) {
 	f, err := r.Open(rel)
 	if err != nil {
 		return nil, err
@@ -115,4 +115,55 @@ func (f osFile) TryLock() error {
 		return fmt.Errorf("wal: %q: %w", f.Name(), ErrLocked)
 	}
 	return err
+}
+
+type osDir struct {
+	mu     sync.Mutex
+	f      osFile
+	closed bool
+}
+
+func (d *osDir) ReadNames() ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, &os.PathError{Op: "readdir", Path: d.f.Name(), Err: os.ErrClosed}
+	}
+	if _, err := d.f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	names, err := d.f.Readdirnames(-1)
+	_, _ = d.f.Seek(0, io.SeekStart)
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+func (d *osDir) Sync() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return &os.PathError{Op: "sync", Path: d.f.Name(), Err: os.ErrClosed}
+	}
+	return d.f.Sync()
+}
+
+func (d *osDir) TryLock() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return &os.PathError{Op: "lock", Path: d.f.Name(), Err: os.ErrClosed}
+	}
+	return d.f.TryLock()
+}
+
+func (d *osDir) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return &os.PathError{Op: "close", Path: d.f.Name(), Err: os.ErrClosed}
+	}
+	d.closed = true
+	return d.f.Close()
 }

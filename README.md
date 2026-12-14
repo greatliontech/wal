@@ -150,7 +150,7 @@ Zero-value `Options{}` chooses production-safe defaults (`64 MiB` segments, appe
 | `EncryptionKey` | `nil` (unencrypted) | Optional 32-byte key enabling store-level C2SP `XAES-256-GCM` encryption-at-rest (copied at `Open`). Any non-empty length other than 32 returns `ErrInvalidKey`. |
 | `NoFullFsync` | `false` (`F_FULLFSYNC` on Darwin) | On Darwin (`macOS` / `iOS`), opts down from drive-cache-flushing `F_FULLFSYNC` to plain POSIX `fsync`. No-op on Linux, FreeBSD, and Windows. |
 | `UnsafeNoFsync` | `false` | Elides all segment and directory device flushes before the `FS` seam (leaving `Flushes` at zero, unlike `NoSyncFS` which elides flushes inside the `FS` wrapper). Makes **no crash durability guarantee** — for ephemeral tests and CPU-ceiling benchmarks only. |
-| `FS` | `OSFS()` | Custom or sandboxed filesystem seam (such as `ConfinedFS(jailRoot, wal.OSFS())`). |
+| `FS` | `OSFS()` | Custom or sandboxed filesystem seam (such as `ConfinedFS(jailRoot, wal.OSFS())` beneath an existing durable `jailRoot`). |
 
 ### Encryption-at-Rest
 
