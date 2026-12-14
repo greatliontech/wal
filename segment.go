@@ -384,6 +384,23 @@ func (p *segReadPins) tryAcquire(seg int) bool {
 	return true
 }
 
+func (p *segReadPins) tryAcquireWithFile(seg int) (*cachedReadFile, bool) {
+	p.mu.Lock()
+	if p.closing || seg < p.minLiveSeq {
+		p.mu.Unlock()
+		return nil, false
+	}
+	p.refs[seg]++
+	cf := p.files[seg]
+	if cf != nil {
+		cf.readers++
+		p.fileClock++
+		cf.stamp = p.fileClock
+	}
+	p.mu.Unlock()
+	return cf, true
+}
+
 func (p *segReadPins) isClosing() bool {
 	p.mu.Lock()
 	c := p.closing
@@ -391,8 +408,7 @@ func (p *segReadPins) isClosing() bool {
 	return c
 }
 
-func (p *segReadPins) release(seg int) {
-	p.mu.Lock()
+func (p *segReadPins) releaseLocked(seg int) {
 	n := p.refs[seg] - 1
 	if n <= 0 {
 		delete(p.refs, seg)
@@ -417,6 +433,26 @@ func (p *segReadPins) release(seg int) {
 	} else {
 		p.refs[seg] = n
 	}
+}
+
+func (p *segReadPins) release(seg int) {
+	p.mu.Lock()
+	p.releaseLocked(seg)
+	p.mu.Unlock()
+}
+
+func (p *segReadPins) releaseWithFile(seg int, cf *cachedReadFile) {
+	p.mu.Lock()
+	if cf != nil {
+		cf.readers--
+		if cf.readers == 0 && cf.evicted {
+			p.mu.Unlock()
+			_ = cf.f.Close()
+			p.release(seg)
+			return
+		}
+	}
+	p.releaseLocked(seg)
 	p.mu.Unlock()
 }
 
@@ -1415,8 +1451,9 @@ func walkSegmentPrefixHint(ctx context.Context, fs FS, p string, seq int, maxSiz
 		return 0, 0, 0, refutedf("wal: segment %q exceeds declared segment size %d", p, pHdr.segSize)
 	}
 	if (!specEOF || !sealed) && int64(sn) <= pHdr.segSize && pHdr.segSize < math.MaxInt64 {
-		var over [1]byte
-		on, oerr := readAtFull(sf, over[:], pHdr.segSize)
+		b0 := spec[0]
+		on, oerr := readAtFull(sf, spec[:1], pHdr.segSize)
+		spec[0] = b0
 		if oerr != nil {
 			return 0, 0, 0, oerr
 		}
@@ -3530,6 +3567,9 @@ func (s *segments) writeBatch(rawSlab []byte, items []batchRecord) error {
 		s.size += int64(len(buf))
 		s.bytes.Add(int64(len(buf)))
 		s.liveBytes.Add(int64(len(buf)))
+		if len(s.active.streams) == 0 && j-i > 8 {
+			s.active.streams = make(map[uint64]segStream, j-i)
+		}
 		baseSeq := s.writeSeq.Load()
 		for k := i; k < j; k++ {
 			s.applyWriteTouchLocked(s.active, items[k].t, baseSeq+uint64(k-i+1))

@@ -79,6 +79,7 @@ type coldScratch struct {
 
 type coldSpan struct {
 	seg       int
+	cf        *cachedReadFile
 	sample    provSample
 	moreStart int
 	moreLen   int
@@ -623,32 +624,34 @@ func (ix *index) pruneTombSegs(upToSeg int) {
 func (ix *index) filterReclaimBlockers(m *segMeta, dst []uint64) []uint64 {
 	ix.mu.RLock()
 	out := dst[:0]
+	hasTombs := len(ix.lastTombSeg) > 0
 	for g, ss := range m.streams {
-		if ix.lastTombSeg[g] > m.seq {
+		maxIdx := ss.maxIdx
+		if maxIdx == 0 && !ss.tomb {
 			continue
 		}
-		maxIdx := ss.maxIdx
+		if hasTombs && ix.lastTombSeg[g] > m.seq {
+			continue
+		}
+		st := ix.streams[g]
+		if st == nil {
+			continue
+		}
 		if maxIdx == 0 {
-			if !ss.tomb {
-				continue
-			}
 			// An in-flight Remove wrote a tombstone into m before m rotated,
 			// but has not yet published ix.removeStream(g, m.seq): derive g's
 			// live entry bound in m from the published provider ranges so
 			// ReclaimBlockers agrees with First/Last/Streams.
-			if st := ix.streams[g]; st != nil {
-				for _, pr := range st.prov {
-					if pr.seg == m.seq && pr.hi > maxIdx {
-						maxIdx = pr.hi
-					}
+			for _, pr := range st.prov {
+				if pr.seg == m.seq && pr.hi > maxIdx {
+					maxIdx = pr.hi
 				}
 			}
 			if maxIdx == 0 {
 				continue
 			}
 		}
-		st := ix.streams[g]
-		if st != nil && st.floor < min(maxIdx, st.last) {
+		if st.floor < min(maxIdx, st.last) {
 			out = append(out, g)
 		}
 	}
@@ -736,12 +739,22 @@ func (ix *index) planAndPinColdLocked(stream uint64, st *streamIdx, lo, hi uint6
 				moreLen = need
 			}
 		}
-		if ix.seg != nil && !ix.seg.readPins.tryAcquire(r.seg) {
-			ix.releaseColdSpans(spans)
-			return nil, nil, r.seg, nil
+		var cf *cachedReadFile
+		if ix.seg != nil {
+			var ok bool
+			if len(spans) == 0 && spanHi >= hi {
+				cf, ok = ix.seg.readPins.tryAcquireWithFile(r.seg)
+			} else {
+				ok = ix.seg.readPins.tryAcquire(r.seg)
+			}
+			if !ok {
+				ix.releaseColdSpans(spans)
+				return nil, nil, r.seg, nil
+			}
 		}
 		spans = append(spans, coldSpan{
 			seg:       r.seg,
+			cf:        cf,
 			sample:    r.samples[si],
 			moreStart: moreStart,
 			moreLen:   moreLen,
@@ -757,8 +770,10 @@ func (ix *index) releaseColdSpans(spans []coldSpan) {
 	if ix.seg == nil {
 		return
 	}
-	for _, sp := range spans {
-		ix.seg.readPins.release(sp.seg)
+	for i := range spans {
+		cf := spans[i].cf
+		spans[i].cf = nil
+		ix.seg.readPins.releaseWithFile(spans[i].seg, cf)
 	}
 }
 
@@ -870,14 +885,14 @@ retry:
 	if perr != nil {
 		return 0, perr
 	}
-	sp := spans[0]
+	sp := &spans[0]
 	var spMore []provSample
 	if sp.moreLen > 0 {
 		spMore = more[sp.moreStart : sp.moreStart+sp.moreLen]
 	}
 	var gotEpoch uint64
 	found := false
-	_, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, spMore, i, i+1, func(r appendRec, next uint64) (uint64, bool, error) {
+	_, err := ix.scanRangeRecords(stream, sp.seg, &sp.cf, sp.sample, spMore, i, i+1, func(r appendRec, next uint64) (uint64, bool, error) {
 		first := r.ents[0].Index
 		for _, e := range r.ents {
 			if e.Index < next || e.Index >= i+1 {
@@ -1050,7 +1065,9 @@ retry:
 // detaching all accepted payloads of each record into a single contiguous
 // slab allocation. Returns false when maxBytes stopped collection early.
 func (ix *index) readColdSpans(stream uint64, spans []coldSpan, more []provSample, maxBytes int64, size *int64, out *[]Entry) (bool, error) {
-	for _, sp := range spans {
+	singleSpan := len(spans) == 1
+	for i := range spans {
+		sp := &spans[i]
 		if len(*out) > 0 && (maxBytes < entHeaderLen || *size > maxBytes-entHeaderLen) {
 			return false, nil
 		}
@@ -1059,7 +1076,11 @@ func (ix *index) readColdSpans(stream uint64, spans []coldSpan, more []provSampl
 		if sp.moreLen > 0 {
 			spMore = more[sp.moreStart : sp.moreStart+sp.moreLen]
 		}
-		completed, err := ix.scanRangeRecords(stream, sp.seg, sp.sample, spMore, sp.lo, spanHi, func(r appendRec, next uint64) (uint64, bool, error) {
+		var cfSlot **cachedReadFile
+		if singleSpan && ix.seg != nil {
+			cfSlot = &sp.cf
+		}
+		completed, err := ix.scanRangeRecords(stream, sp.seg, cfSlot, sp.sample, spMore, sp.lo, spanHi, func(r appendRec, next uint64) (uint64, bool, error) {
 			first := r.ents[0].Index
 			recStart := len(*out)
 			slabBytes := 0
@@ -1122,14 +1143,25 @@ func (ix *index) releaseSegRead(cf *cachedReadFile) {
 // spans via snapshotted provSamples, sliding its buffer to stay bounded, and
 // invoking visitRec on target append records for stream until [lo, spanHi) is
 // satisfied or visitRec returns keepGoing == false.
-func (ix *index) scanRangeRecords(stream uint64, seg int, sample provSample, more []provSample, lo, spanHi uint64, visitRec func(r appendRec, next uint64) (uint64, bool, error)) (bool, error) {
+func (ix *index) scanRangeRecords(stream uint64, seg int, leasedCF **cachedReadFile, sample provSample, more []provSample, lo, spanHi uint64, visitRec func(r appendRec, next uint64) (uint64, bool, error)) (bool, error) {
 	ix.coldScans.Add(1)
-	cf, err := ix.acquireSegRead(seg)
-	if err != nil {
-		return false, err
+	var cf *cachedReadFile
+	if leasedCF != nil {
+		cf = *leasedCF
+	}
+	if cf == nil {
+		var err error
+		cf, err = ix.acquireSegRead(seg)
+		if err != nil {
+			return false, err
+		}
+		if leasedCF != nil && ix.seg != nil {
+			*leasedCF = cf
+		} else {
+			defer ix.releaseSegRead(cf)
+		}
 	}
 	f := cf.f
-	defer ix.releaseSegRead(cf)
 
 	sc := ix.coldBufs.Get().(*coldScratch)
 	defer ix.coldBufs.Put(sc)
@@ -1291,6 +1323,7 @@ type streamScanCursor struct {
 
 type segScanPlan struct {
 	seg        int
+	cf         *cachedReadFile
 	minSample  provSample
 	rangeCount int
 	pinned     bool
@@ -1391,24 +1424,15 @@ retry:
 	ix.mu.RUnlock()
 
 	defer func() {
-		if ix.seg == nil {
-			return
-		}
 		for i := range plans {
-			if plans[i].pinned {
-				ix.seg.readPins.release(plans[i].seg)
+			cf := plans[i].cf
+			plans[i].cf = nil
+			if ix.seg != nil && plans[i].pinned {
 				plans[i].pinned = false
+				ix.seg.readPins.releaseWithFile(plans[i].seg, cf)
+			} else if cf != nil {
+				ix.releaseSegRead(cf)
 			}
-		}
-	}()
-	// Registered after the plans pin-release defer so LIFO unwinding releases
-	// any open cachedReadFile lease (even if fn panics) before releasing its
-	// underlying segment existence pin.
-	var activeCF *cachedReadFile
-	defer func() {
-		if activeCF != nil {
-			ix.releaseSegRead(activeCF)
-			activeCF = nil
 		}
 	}()
 
@@ -1445,7 +1469,7 @@ retry:
 		if err != nil {
 			return err
 		}
-		activeCF = cf
+		plan.cf = cf
 		f := cf.f
 
 		buf = buf[:0]
@@ -1618,11 +1642,12 @@ retry:
 			}
 		}
 
-		activeCF = nil
-		ix.releaseSegRead(cf)
+		plan.cf = nil
 		if ix.seg != nil && plan.pinned {
-			ix.seg.readPins.release(seg)
 			plan.pinned = false
+			ix.seg.readPins.releaseWithFile(seg, cf)
+		} else {
+			ix.releaseSegRead(cf)
 		}
 	}
 	return nil

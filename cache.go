@@ -39,25 +39,34 @@ import (
 // sparse or emptied), per-stream container structs (active and idle reusable
 // containers alike), min-heap slice capacity, and stream-map slot peak.
 type entryCache struct {
-	budget     int64
-	used       int64
-	usedAtomic atomic.Int64
-	clock      uint64 // monotone insertion stamp, one per put batch
-	streams    map[uint64]*streamCache
-	mapPeak    int            // peak len(streams) since creation or last map compaction
-	active     []*streamCache // min-heap of non-empty streams ordered by sc.at(0).stamp
-	idleHead   *streamCache   // oldest emptied container kept warm for reuse
-	idleTail   *streamCache   // newest emptied container kept warm for reuse
+	budget       int64
+	used         int64
+	usedAtomic   atomic.Int64
+	clock        uint64 // monotone insertion stamp, one per put batch
+	streams      map[uint64]*streamCache
+	mapPeak      int            // peak len(streams) since creation or last map compaction
+	active       []*streamCache // min-heap of non-empty streams ordered by sc.at(0).stamp
+	idleHead     *streamCache   // oldest emptied container kept warm for reuse
+	idleTail     *streamCache   // newest emptied container kept warm for reuse
+	freeSlabs    [maxFreeCacheSlabs]*cacheSlab
+	nFreeSlabs   int
+	initSlabs    [64]cacheSlab
+	initSlabUsed int
 }
 
-// cacheSlab is a reference-counted write-once payload backing allocation owned
-// by entryCache. Its full capacity (sizeof(cacheSlab) + cap(buf)) is charged to
-// entryCache.used while refs > 0 (one ref per resident cacheSlot pointing into
-// buf, plus one ref while pinned as a streamCache.curSlab bump cursor) and
-// uncharged when refs drops to 0.
+// cacheSlab is a reference-counted write-once payload backing allocation. Its
+// full capacity (sizeof(cacheSlab) + cap(buf)) is charged to entryCache.used
+// while refs > 0 (one ref per resident cacheSlot pointing into buf, plus one
+// ref while pinned as a streamCache.curSlab bump cursor) and uncharged when
+// refs drops to 0. Slabs allocated inside entryCache (poolable == true) recycle
+// their 32-byte struct header through entryCache.freeSlabs once refs reaches 0;
+// pre-detached replay slabs (poolable == false) may be shared across pending
+// replay operations before admission and therefore never zero buf or enter
+// freeSlabs on intermediate 1 -> 0 transitions.
 type cacheSlab struct {
-	buf  []byte
-	refs int
+	buf      []byte
+	refs     int32
+	poolable bool
 }
 
 // cacheSlot is one resident entry in a streamCache ring, paired with the
@@ -75,23 +84,25 @@ type cacheSlot struct {
 // to the window's end instead (safe because the cache is read-transparent and
 // dropped entries cold-read from segments).
 type streamCache struct {
-	stream   uint64
-	base     uint64
-	head     int
-	n        int
-	heapIdx  int // index in entryCache.active, or -1 when n == 0
-	idlePrev *streamCache
-	idleNext *streamCache
-	slots    []cacheSlot // ring storage (len == cap, 0 or a power of two)
-	curSlab  *cacheSlab  // optional write-once bump slab for small live appends
-	onIdle   bool
+	stream      uint64
+	base        uint64
+	head        int
+	n           int
+	heapIdx     int // index in entryCache.active, or -1 when n == 0
+	idlePrev    *streamCache
+	idleNext    *streamCache
+	slots       []cacheSlot // ring storage (len == cap, 0 or a power of two)
+	curSlab     *cacheSlab  // optional write-once bump slab for small live appends
+	slabGrowCap uint32      // sticky doubling cursor for curSlab across exact fills
+	onIdle      bool
 }
 
 const (
 	inlineCacheSlabLimit = 4 << 10
-	maxStreamSlabCap     = 32 << 10
+	maxStreamSlabCap     = 64 << 10
 	defaultIdleRingCap   = 8
 	warmCacheThreshold   = 16 << 10
+	maxFreeCacheSlabs    = 512
 
 	ptrBytes           = int64(unsafe.Sizeof((*streamCache)(nil)))
 	streamCacheBytes   = int64(unsafe.Sizeof(streamCache{}))
@@ -105,6 +116,13 @@ func nextPow2(n int) int {
 		return max(n, 0)
 	}
 	return 1 << bits.Len(uint(n-1))
+}
+
+func prevPow2(n int) int {
+	if n <= 1 {
+		return max(n, 0)
+	}
+	return 1 << (bits.Len(uint(n)) - 1)
 }
 
 func newEntryCache(budget int64) *entryCache {
@@ -331,12 +349,51 @@ func packDetachedPayloads(ents []Entry, slabsOut []*cacheSlab, arena **cacheSlab
 	return slabsOut
 }
 
-func packLiveBatchSlow(ents []Entry, chunkLim int) ([]Entry, []*cacheSlab) {
-	batchEnts := make([]Entry, len(ents))
-	copy(batchEnts, ents)
-	batchSlabs := make([]*cacheSlab, 0, len(ents))
-	batchSlabs = packDetachedPayloads(batchEnts, batchSlabs, nil, chunkLim)
-	return batchEnts, batchSlabs
+func isContigEntries(ents []Entry) bool {
+	for i := 1; i < len(ents); i++ {
+		if ents[i].Index != ents[i-1].Index+1 {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *entryCache) newSlab(buf []byte) *cacheSlab {
+	if c.nFreeSlabs > 0 {
+		c.nFreeSlabs--
+		slab := c.freeSlabs[c.nFreeSlabs]
+		c.freeSlabs[c.nFreeSlabs] = nil
+		c.used -= cacheSlabBytes
+		slab.buf = buf
+		slab.poolable = true
+		return slab
+	}
+	if c.initSlabUsed < len(c.initSlabs) {
+		slab := &c.initSlabs[c.initSlabUsed]
+		c.initSlabUsed++
+		slab.buf = buf
+		slab.poolable = true
+		return slab
+	}
+	return &cacheSlab{buf: buf, poolable: true}
+}
+
+func (c *entryCache) popFreeSlab() {
+	if c.nFreeSlabs <= 0 {
+		return
+	}
+	c.nFreeSlabs--
+	c.freeSlabs[c.nFreeSlabs] = nil
+	c.used -= cacheSlabBytes
+}
+
+func (c *entryCache) drainFreeSlabs() {
+	if c.nFreeSlabs <= 0 {
+		return
+	}
+	clear(c.freeSlabs[:c.nFreeSlabs])
+	c.used -= int64(c.nFreeSlabs) * cacheSlabBytes
+	c.nFreeSlabs = 0
 }
 
 func (c *entryCache) retainSlab(slab *cacheSlab) {
@@ -355,7 +412,17 @@ func (c *entryCache) releaseSlab(slab *cacheSlab) {
 	}
 	slab.refs--
 	if slab.refs == 0 {
-		c.used -= cacheSlabBytes + int64(cap(slab.buf))
+		capBytes := int64(cap(slab.buf))
+		if slab.poolable {
+			*slab = cacheSlab{}
+			if c.budget >= warmCacheThreshold && c.nFreeSlabs < len(c.freeSlabs) && c.used-capBytes <= c.budget {
+				c.used -= capBytes
+				c.freeSlabs[c.nFreeSlabs] = slab
+				c.nFreeSlabs++
+				return
+			}
+		}
+		c.used -= cacheSlabBytes + capBytes
 	}
 }
 
@@ -372,11 +439,49 @@ func (c *entryCache) setCurSlab(sc *streamCache, next *cacheSlab) {
 	sc.curSlab = next
 }
 
-func (c *entryCache) idleRingCap() int {
+func (c *entryCache) baseIdleRingCap() int {
 	if c.budget < warmCacheThreshold {
 		return 0
 	}
 	return defaultIdleRingCap
+}
+
+// warmRingCap returns the per-stream warm ring-slot floor below which
+// reconcileStream avoids eager downsizing while within budget. Reserving at
+// most budget/(8*N^2) bytes per stream bounds total warm ring slack across N
+// streams by budget/(8*N), eliminating ring-reallocation churn on bursty
+// floor-compaction cycles while scaling down to defaultIdleRingCap as stream
+// count grows. Under budget pressure, enforceBudget trims warm ring slack down
+// to baseIdleRingCap before evicting idle containers or live entries.
+func (c *entryCache) warmRingCap() int {
+	base := c.baseIdleRingCap()
+	if c.budget < 64<<10 {
+		return base
+	}
+	n := max(len(c.streams), 1)
+	if n > 64 {
+		return base
+	}
+	maxSlots := int(c.budget / (8 * int64(n*n) * cacheSlotBytes))
+	if maxSlots <= base {
+		return base
+	}
+	return max(prevPow2(maxSlots), base)
+}
+
+func (c *entryCache) trimWarmRings() {
+	warmCap := c.warmRingCap()
+	for cur := c.idleHead; cur != nil; cur = cur.idleNext {
+		if len(cur.slots) > warmCap {
+			c.resizeSlots(cur, warmCap)
+		}
+	}
+	minAct := max(warmCap, 1)
+	for _, act := range c.active {
+		if len(act.slots) > minAct && act.n*4 <= len(act.slots) {
+			c.resizeSlots(act, max(nextPow2(act.n*2), minAct))
+		}
+	}
 }
 
 func (c *entryCache) linkIdleTail(sc *streamCache) {
@@ -385,6 +490,9 @@ func (c *entryCache) linkIdleTail(sc *streamCache) {
 			return
 		}
 		c.unlinkIdle(sc)
+	}
+	if c.idleTail != nil && c.idleTail.curSlab != nil {
+		c.setCurSlab(c.idleTail, nil)
 	}
 	sc.onIdle = true
 	sc.idlePrev = c.idleTail
@@ -441,7 +549,7 @@ func (c *entryCache) resizeSlots(sc *streamCache, newCap int) {
 
 func (c *entryCache) pushSlot(sc *streamCache, s cacheSlot) {
 	if sc.n == len(sc.slots) {
-		minCap := max(c.idleRingCap(), 1)
+		minCap := max(c.baseIdleRingCap(), 1)
 		c.resizeSlots(sc, max(2*len(sc.slots), minCap))
 	}
 	*sc.at(sc.n) = s
@@ -486,13 +594,14 @@ func (c *entryCache) drainWindowSlots(sc *streamCache) {
 
 func (c *entryCache) compactActive() {
 	oldCap := cap(c.active)
-	if oldCap == len(c.active) {
+	wantCap := nextPow2(len(c.active))
+	if oldCap <= wantCap {
 		return
 	}
 	if len(c.active) == 0 {
 		c.active = nil
 	} else {
-		shrunk := make([]*streamCache, len(c.active))
+		shrunk := make([]*streamCache, len(c.active), wantCap)
 		copy(shrunk, c.active)
 		c.active = shrunk
 	}
@@ -518,6 +627,7 @@ func (c *entryCache) compactMap() {
 
 func (c *entryCache) maybeCompactTables() {
 	if len(c.streams) == 0 {
+		c.drainFreeSlabs()
 		c.compactActive()
 		c.compactMap()
 		return
@@ -552,7 +662,7 @@ func (c *entryCache) reconcileStream(sc *streamCache) {
 		if sc.curSlab != nil && (c.budget < warmCacheThreshold || len(sc.curSlab.buf) == cap(sc.curSlab.buf)) {
 			c.setCurSlab(sc, nil)
 		}
-		idleCap := c.idleRingCap()
+		idleCap := c.warmRingCap()
 		if len(sc.slots) > idleCap {
 			c.resizeSlots(sc, idleCap)
 		}
@@ -561,7 +671,7 @@ func (c *entryCache) reconcileStream(sc *streamCache) {
 	}
 	c.unlinkIdle(sc)
 	c.syncHeap(sc)
-	minCap := max(c.idleRingCap(), 1)
+	minCap := max(c.warmRingCap(), 1)
 	if len(sc.slots) > minCap && sc.n*4 <= len(sc.slots) {
 		c.resizeSlots(sc, max(nextPow2(sc.n*2), minCap))
 	}
@@ -572,15 +682,35 @@ func (c *entryCache) enforceBudget() {
 		c.maybeCompactTables()
 		return
 	}
-	// 1. Release bump-slab cursors on idle containers and compact table slack.
+	// 1. Reclaim pooled slab headers, idle bump-slab cursors, warm ring slack,
+	// and table slack before evicting any idle container or live entry.
+	for c.used > c.budget && c.nFreeSlabs > 0 {
+		c.popFreeSlab()
+	}
+	baseIdle := c.baseIdleRingCap()
 	for sc := c.idleHead; sc != nil && c.used > c.budget; sc = sc.idleNext {
 		if sc.curSlab != nil {
 			c.setCurSlab(sc, nil)
 		}
+		if c.used > c.budget && len(sc.slots) > baseIdle {
+			c.resizeSlots(sc, baseIdle)
+		}
 	}
 	if c.used > c.budget {
-		c.compactActive()
-		c.compactMap()
+		minAct := max(baseIdle, 1)
+		for _, sc := range c.active {
+			if len(sc.slots) > minAct && sc.n*4 <= len(sc.slots) {
+				c.resizeSlots(sc, max(nextPow2(sc.n*2), minAct))
+			}
+		}
+	}
+	if c.used > c.budget {
+		if c.budget < warmCacheThreshold || len(c.active)*2 <= cap(c.active) {
+			c.compactActive()
+		}
+		if c.budget < warmCacheThreshold || len(c.streams)*2 <= c.mapPeak {
+			c.compactMap()
+		}
 	}
 	// 2. Evict idle (sc.n == 0) containers in FIFO order before live entries.
 	evictedIdle := false
@@ -589,12 +719,14 @@ func (c *entryCache) enforceBudget() {
 		evictedIdle = true
 	}
 	if evictedIdle && c.used > c.budget {
-		c.compactMap()
+		if c.budget < warmCacheThreshold || len(c.streams)*2 <= c.mapPeak {
+			c.compactMap()
+		}
 	}
 	// 3. Evict oldest live entries globally by insertion stamp (FIFO across streams).
 	for c.used > c.budget && len(c.active) > 0 {
 		victim := c.active[0]
-		if victim.curSlab != nil {
+		if victim.curSlab != nil && victim.curSlab.refs == 1 {
 			c.setCurSlab(victim, nil)
 			if c.used <= c.budget {
 				break
@@ -611,9 +743,12 @@ func (c *entryCache) enforceBudget() {
 		frontStamp := victim.at(0).stamp
 		slot := victim.popFront()
 		c.releaseSlab(slot.slab)
+		if c.used > c.budget && victim.curSlab != nil && victim.curSlab.refs == 1 {
+			c.setCurSlab(victim, nil)
+		}
 		if victim.n == 0 {
 			c.deleteStreamCache(victim)
-			if c.used > c.budget {
+			if c.used > c.budget && c.budget < warmCacheThreshold {
 				c.compactActive()
 				c.compactMap()
 			}
@@ -631,6 +766,9 @@ func (c *entryCache) enforceBudget() {
 		if victim.at(0).stamp != frontStamp {
 			c.heapFix(0)
 		}
+	}
+	if len(c.streams) == 0 {
+		c.drainFreeSlabs()
 	}
 	if c.used > c.budget || len(c.streams) == 0 {
 		c.compactActive()
@@ -681,11 +819,15 @@ func (c *entryCache) heapDown(i int) {
 
 func (c *entryCache) heapPush(sc *streamCache) {
 	sc.heapIdx = len(c.active)
-	oldCap := cap(c.active)
-	c.active = append(c.active, sc)
-	if newCap := cap(c.active); newCap != oldCap {
-		c.used += int64(newCap-oldCap) * ptrBytes
+	if len(c.active) == cap(c.active) {
+		oldCap := cap(c.active)
+		nextCap := max(oldCap*2, 1)
+		grown := make([]*streamCache, len(c.active), nextCap)
+		copy(grown, c.active)
+		c.active = grown
+		c.used += int64(nextCap-oldCap) * ptrBytes
 	}
+	c.active = append(c.active, sc)
 	c.heapUp(sc.heapIdx)
 }
 
@@ -734,6 +876,7 @@ func (c *entryCache) getOrCreateStream(stream uint64) *streamCache {
 		c.used += int64(len(c.streams)-c.mapPeak) * streamMapSlotBytes
 		c.mapPeak = len(c.streams)
 	}
+	c.trimWarmRings()
 	return sc
 }
 
@@ -772,9 +915,15 @@ func (c *entryCache) putInternal(stream uint64, ents []Entry, preSlabs []*cacheS
 		if sc.curSlab != nil && len(sc.curSlab.buf) == cap(sc.curSlab.buf) {
 			c.setCurSlab(sc, nil)
 		}
-		minCap := max(nextPow2(len(ents)), c.idleRingCap())
+		minCap := max(nextPow2(len(ents)), c.baseIdleRingCap())
 		if len(sc.slots) > minCap {
 			c.resizeSlots(sc, minCap)
+		}
+	}
+	if isContigEntries(ents) {
+		if wantN := sc.n + len(ents); wantN > len(sc.slots) {
+			minCap := max(c.baseIdleRingCap(), 1)
+			c.resizeSlots(sc, max(nextPow2(wantN), minCap))
 		}
 	}
 
@@ -791,39 +940,47 @@ func (c *entryCache) putInternal(stream uint64, ents []Entry, preSlabs []*cacheS
 	if preSlabs == nil && slabBytes > 0 && chunkLim > 0 && slabBytes <= inlineCacheSlabLimit {
 		useCurSlab = true
 		if sc.curSlab == nil || cap(sc.curSlab.buf)-len(sc.curSlab.buf) < slabBytes {
-			prevCap := 0
-			if sc.curSlab != nil {
+			prevCap := int(sc.slabGrowCap)
+			if sc.curSlab != nil && cap(sc.curSlab.buf) > prevCap {
 				prevCap = cap(sc.curSlab.buf)
 			}
 			nextCap := min(max(prevCap*2, 512), chunkLim)
 			nextCap = max(nextCap, max(nextPow2(slabBytes), slabBytes))
 			nextCap = min(nextCap, chunkLim)
 			nextCap = max(nextCap, slabBytes)
-			c.setCurSlab(sc, &cacheSlab{buf: make([]byte, 0, nextCap)})
+			sc.slabGrowCap = uint32(min(nextCap, chunkLim))
+			c.setCurSlab(sc, c.newSlab(make([]byte, 0, nextCap)))
 		}
 		off := len(sc.curSlab.buf)
 		sc.curSlab.buf = sc.curSlab.buf[:off+slabBytes]
 		curDst = sc.curSlab.buf[off : off+slabBytes : off+slabBytes]
 	}
 
-	var batchEnts []Entry
-	var batchSlabs []*cacheSlab
-	if preSlabs != nil {
-		batchEnts = ents
-		batchSlabs = preSlabs
-	} else if !useCurSlab && slabBytes > 0 {
-		batchEnts, batchSlabs = packLiveBatchSlow(ents, chunkLim)
-	} else {
-		batchEnts = ents
-	}
-
 	stamp := c.clock
 	c.clock++
 	curPos := 0
-	for i, e := range batchEnts {
+	var (
+		chunkSlab *cacheSlab
+		chunkBuf  []byte
+		chunkPos  int
+		chunkEnd  int
+	)
+	for i, e := range ents {
+		if sc.n > 0 && (e.Index < sc.base || e.Index-sc.base != uint64(sc.n)) {
+			// Replay can hand a single batch or consecutive batches an index
+			// jump legitimized by a later floor record; restart the window
+			// rather than ever representing a hole. Drain before allocating a
+			// fresh chunkSlab for e so draining prior slots never drops the
+			// newly assigned chunkSlab's refcount to zero.
+			c.drainWindowSlots(sc)
+		}
+		if sc.n == 0 {
+			sc.base = e.Index
+		}
+
 		var slotSlab *cacheSlab
-		if preSlabs != nil || (!useCurSlab && slabBytes > 0) {
-			slotSlab = batchSlabs[i]
+		if preSlabs != nil {
+			slotSlab = preSlabs[i]
 		} else if useCurSlab {
 			if n := len(e.Payload); n > 0 {
 				copy(curDst[curPos:curPos+n], e.Payload)
@@ -833,19 +990,43 @@ func (c *entryCache) putInternal(stream uint64, ents []Entry, preSlabs []*cacheS
 			} else {
 				e.Payload = nil
 			}
+		} else if slabBytes > 0 {
+			if n := len(e.Payload); n == 0 {
+				e.Payload = nil
+			} else if chunkLim <= 0 || n > chunkLim {
+				buf := make([]byte, n)
+				copy(buf, e.Payload)
+				e.Payload = buf[:n:n]
+				slotSlab = c.newSlab(buf)
+			} else {
+				if i >= chunkEnd {
+					runBytes := n
+					j := i + 1
+					for j < len(ents) {
+						if ents[j].Index != ents[j-1].Index+1 {
+							break
+						}
+						nj := len(ents[j].Payload)
+						if nj > 0 && runBytes+nj > chunkLim {
+							break
+						}
+						runBytes += nj
+						j++
+					}
+					chunkBuf = make([]byte, runBytes)
+					chunkSlab = c.newSlab(chunkBuf)
+					chunkPos = 0
+					chunkEnd = j
+				}
+				copy(chunkBuf[chunkPos:chunkPos+n], e.Payload)
+				e.Payload = chunkBuf[chunkPos : chunkPos+n : chunkPos+n]
+				chunkPos += n
+				slotSlab = chunkSlab
+			}
 		} else {
 			e.Payload = nil
 		}
 
-		if sc.n > 0 && (e.Index < sc.base || e.Index-sc.base != uint64(sc.n)) {
-			// Replay can hand a single batch or consecutive batches an index
-			// jump legitimized by a later floor record; restart the window
-			// rather than ever representing a hole.
-			c.drainWindowSlots(sc)
-		}
-		if sc.n == 0 {
-			sc.base = e.Index
-		}
 		c.retainSlab(slotSlab)
 		c.pushSlot(sc, cacheSlot{e: e, slab: slotSlab, stamp: stamp})
 	}
