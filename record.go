@@ -312,11 +312,12 @@ func parsePayloadInto(p []byte, entsScratch []Entry, onAppend func(appendRec) er
 		if len(p) < 4 {
 			return entsScratch, fmt.Errorf("wal: entry count truncated")
 		}
-		n := int(binary.LittleEndian.Uint32(p))
+		n64 := uint64(binary.LittleEndian.Uint32(p))
 		p = p[4:]
-		if n > len(p)/entHeaderLen {
+		if n64 > uint64(len(p)/entHeaderLen) {
 			return entsScratch, fmt.Errorf("wal: entry header truncated")
 		}
+		n := int(n64)
 		if onAppend != nil {
 			if cap(entsScratch) >= n {
 				r.ents = entsScratch[:0]
@@ -340,11 +341,12 @@ func parsePayloadInto(p []byte, entsScratch []Entry, onAppend func(appendRec) er
 				return entsScratch, fmt.Errorf("wal: non-contiguous or out-of-range entry index %d after %d", idx, prevIdx)
 			}
 			prevIdx = idx
-			dlen := int(binary.LittleEndian.Uint32(p[17:]))
-			if len(p)-entHeaderLen < dlen {
+			dlen64 := uint64(binary.LittleEndian.Uint32(p[17:]))
+			if uint64(len(p)-entHeaderLen) < dlen64 {
 				clear(r.ents)
 				return entsScratch, fmt.Errorf("wal: entry payload truncated")
 			}
+			dlen := int(dlen64)
 			if onAppend != nil {
 				e := Entry{
 					Index: idx,
@@ -399,10 +401,11 @@ func parsePayloadInto(p []byte, entsScratch []Entry, onAppend func(appendRec) er
 		if idx == 0 || idx == ^uint64(0) {
 			return entsScratch, fmt.Errorf("wal: floor record index %d out of range", idx)
 		}
-		mlen := int(binary.LittleEndian.Uint32(p[16:]))
-		if len(p)-20 != mlen {
-			return entsScratch, fmt.Errorf("wal: floor metadata length %d, have %d bytes", mlen, len(p)-20)
+		mlen64 := uint64(binary.LittleEndian.Uint32(p[16:]))
+		if uint64(len(p)-20) != mlen64 {
+			return entsScratch, fmt.Errorf("wal: floor metadata length %d, have %d bytes", mlen64, len(p)-20)
 		}
+		mlen := int(mlen64)
 		if onFloor == nil {
 			return entsScratch, nil
 		}
@@ -420,10 +423,11 @@ func parsePayloadInto(p []byte, entsScratch []Entry, onAppend func(appendRec) er
 		if idx == 0 || idx == ^uint64(0) {
 			return entsScratch, fmt.Errorf("wal: install record index %d out of range", idx)
 		}
-		mlen := int(binary.LittleEndian.Uint32(p[16:]))
-		if len(p)-20 != mlen {
-			return entsScratch, fmt.Errorf("wal: install metadata length %d, have %d bytes", mlen, len(p)-20)
+		mlen64 := uint64(binary.LittleEndian.Uint32(p[16:]))
+		if uint64(len(p)-20) != mlen64 {
+			return entsScratch, fmt.Errorf("wal: install metadata length %d, have %d bytes", mlen64, len(p)-20)
 		}
+		mlen := int(mlen64)
 		if onInstall == nil {
 			return entsScratch, nil
 		}

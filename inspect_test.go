@@ -896,7 +896,7 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 				segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
 				sort.Strings(segs)
 				raw, _ := os.ReadFile(segs[0])
-				binary.LittleEndian.PutUint16(raw[8:10], 2)
+				binary.LittleEndian.PutUint16(raw[8:10], 1)
 				_ = os.WriteFile(segs[0], raw, 0o644)
 			},
 		},
@@ -928,11 +928,11 @@ func TestInspectEncryptionAndCorruptionParity(t *testing.T) {
 				p := segs[len(segs)-1]
 				seq, _ := parseCanonicalSeqFile(p, ".seg")
 				raw := make([]byte, 1024)
-				binary.LittleEndian.PutUint64(raw[0:8], segMagic)
-				binary.LittleEndian.PutUint16(raw[8:10], formatVer)
-				binary.LittleEndian.PutUint64(raw[epochOff:], uint64(seq))
+				var hdr [headerLen]byte
+				encodeSegmentHeader(&hdr, false, nil, 0x4242, 1024, uint64(seq))
+				copy(raw, hdr[:])
 				frame := append(make([]byte, recHdrLen), 77, 1, 0, 0, 0, 0, 0, 0, 0)
-				frame, _ = sealFrame(frame, 0, uint64(seq))
+				frame, _ = sealFrame(frame, 0, initialChainSeed(0x4242, uint64(seq)))
 				copy(raw[headerLen:], frame)
 				_ = os.WriteFile(p, raw, 0o644)
 			},
@@ -1530,7 +1530,7 @@ func TestReplayParallelSealedEarlyErrorDrainsWorkersAndFiles(t *testing.T) {
 				t.Fatalf("sealed segment count = %d, want >= 4", nSealed)
 			}
 
-			// Corrupt sealed segment 0's record body while keeping its 64-byte
+			// Corrupt sealed segment 0's record body while keeping its 80-byte
 			// header intact so replay launches the parallel scanSealed pool.
 			raw0, err := os.ReadFile(segs[0])
 			if err != nil {

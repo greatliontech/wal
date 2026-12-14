@@ -347,7 +347,7 @@ func TestScrubActiveSegmentAndUnflushedUnpinSafety(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				dir := testStoreDir(t)
 				st, err := Open(context.Background(), dir, Options{
-					SegmentSize: 320,
+					SegmentSize: 336,
 				})
 				if err != nil {
 					t.Fatalf("open: %v", err)
@@ -414,7 +414,7 @@ func TestScrubActiveSegmentAndUnflushedUnpinSafety(t *testing.T) {
 		// prior sealed segment durably dead even though wseq2 is still unflushed.
 		// Scrub on the rotted prior segment must report Dead: true without poisoning.
 		dir := testStoreDir(t)
-		st, err := Open(context.Background(), dir, Options{SegmentSize: 320})
+		st, err := Open(context.Background(), dir, Options{SegmentSize: 336})
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}

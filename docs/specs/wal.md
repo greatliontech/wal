@@ -7,9 +7,9 @@ the cost of durability is paid per batch, not per stream. The store is
 consumer-agnostic: nothing in this contract names any particular
 replication or storage protocol.
 
-This is the top-tier contract for the store. Code conforms to this
-document, never the reverse; divergences route through the spec-amend
-channel.
+This is the top-tier contract for the store on 64-bit host platforms
+(Linux, macOS, FreeBSD, and Windows). Code conforms to this document,
+never the reverse; divergences route through the spec-amend channel.
 
 ## 1. Vocabulary
 
@@ -118,7 +118,7 @@ refuses it (REQ-wal-seal).
 
 **REQ-wal-record-size** (behavior): `Append`, `AppendAsync`, `SetFloor`,
 and `Install` MUST reject any record whose framed byte length `wireLen`
-exceeds `min(SegmentSize - 64, 12 + math.MaxUint32)` upfront with a
+exceeds `min(SegmentSize - 80, 12 + math.MaxUint32)` upfront with a
 typed, non-poisoning `ErrRecordTooLarge` before rotating segments or
 mutating state cells, provider index, entry cache, or stream metadata.
 The framed byte length `wireLen` comprises the 12-byte frame header,
@@ -220,11 +220,16 @@ recycle-pool rename is a latch site (REQ-wal-poison-latch), so the
 store may poison until reopen.
 
 **REQ-wal-seq-no-reuse** (invariant): segment seqs MUST NOT be reused
-across segment lives: seqs are assigned in increasing order, and the
-seq watermark taken at open covers `.pool` origins too, not just live
-`.seg` names — a pool file renamed back onto a seq it once held would
-carry a previous life whose chain verifies under its own old root,
-resurrecting reclaimed records (REQ-wal-previous-life's premise).
+across segment lives or allocated past the 16-digit decimal sequence
+range `[1, min(10^16 - 1, math.MaxInt - 1)]`: seqs are assigned in
+increasing order, the seq watermark taken at open covers `.pool` origins
+too, not just live `.seg` names — a pool file renamed back onto a seq it
+once held would carry a previous life whose chain verifies under its own
+old root, resurrecting reclaimed records (REQ-wal-previous-life's
+premise) — and once the watermark reaches `min(10^16 - 1, math.MaxInt -
+1)`, any attempt to provision or rotate to a successor segment refuses
+with a typed, non-poisoning `ErrSequenceExhausted` before sealing,
+closing, advancing the counter, or consuming pool or spare files.
 
 **REQ-wal-single-opener** (behavior): the store MUST enforce exactly
 one opener of the directory at a time: open takes a non-blocking
@@ -242,19 +247,21 @@ death, and refuses with `ErrLocked` when it is already held.
 ### 3.2 Segment header
 
 **REQ-wal-segment-header** (wire): a segment MUST begin with this
-64-byte header, whose epoch field equals the segment's filename seq:
+80-byte header, whose epoch field equals the segment's filename seq:
 
 | Offset | Field |
 |---|---|
 | 0 | `u64` magic `0x4C41574E4F494C47` ("GLIONWAL") |
-| 8 | `u16` format version = 1 (0 is reserved-invalid in EVERY generation) |
+| 8 | `u16` format version = 2 (0 is reserved-invalid in EVERY generation) |
 | 10 | `u8` recycled flag (0 = fresh file, 1 = recycled) |
 | 11 | `u8` encrypted flag (0 = unencrypted, 1 = XAES-256-GCM; REQ-wal-encryption) |
 | 12–15 | zero |
 | 16–31 | 16-byte `wal_id` — zero when unencrypted; store identifier when encrypted (REQ-wal-encryption) |
 | 32–47 | 16-byte `key_check` — zero when unencrypted; truncated HMAC-SHA256 key commitment when encrypted (REQ-wal-encryption) |
 | 48 | `u64` seal point — the record-area end stamped at seal; 0 = unsealed |
-| 56 | `u64` epoch — equals the segment's filename seq (placed last so a prefix-torn header write leaves the prior epoch intact under REQ-wal-residue-discard) |
+| 56 | `u64` chain seed — 64-bit CSPRNG seed minted fresh on every segment activation (fresh or recycled) |
+| 64 | `u64` segment size — the store's immutable segment size in bytes (`MinSegmentSize <= segment_size <= math.MaxInt64`) |
+| 72 | `u64` epoch — equals the segment's filename seq (placed last so a prefix-torn header write leaves the prior epoch intact under REQ-wal-residue-discard until `chain_seed` and `segment_size` have already been written) |
 
 **REQ-wal-seal-point** (wire): the seal point MUST be written when a
 segment is sealed (rotation, or the no-room adoption seal performed
@@ -278,7 +285,9 @@ construction, REQ-wal-chain).
 **REQ-wal-frame** (wire): each record after the header MUST be framed
 as `u32 plen | u64 digest | body (plen bytes)`, where `digest` is
 XXH3-64 of `body` seeded by the previous record's digest and the
-chain is rooted at the segment header's epoch value. When unencrypted,
+chain is rooted at `XXH3-64(le64(chain_seed) || le64(epoch))`, binding
+both the segment header's per-life CSPRNG `chain_seed` and its `epoch`.
+When unencrypted,
 `body` is the §3.4 record payload verbatim; when encrypted
 (REQ-wal-encryption), `body` is the `XAES-256-GCM` sealed record
 (`ciphertext || 16-byte tag || 24-byte nonce`, `plen = len(payload) + 40`).
@@ -360,12 +369,11 @@ records are never silently skipped; evolution is additive: new record
 kinds or fields arrive together with a version bump, so an old reader
 refuses loudly rather than misreading.
 
-> The format version stays 1 until the store has productive
-> consumers: every pre-consumer format change — the seal and install
-> record kinds included — is a clean break under the same number
-> (dev stores regenerate; an old reader meeting an unknown kind
-> already refuses as structural corruption). Version numbers begin
-> doing evolution work only when an installed base exists.
+> Format version 2 introduces the 80-byte segment header carrying the
+> per-life CSPRNG `chain_seed` and immutable store `segment_size`. Any
+> incompatible persisted-format change increments the header version so
+> readers of either generation refuse loudly rather than misreading or
+> discarding incompatible segments.
 
 ## 4. Durability model
 
@@ -502,9 +510,11 @@ with a live opener's lock) — returning an error wrapping
 `fs.ErrNotExist` when `dir` does not exist, an error when `dir` cannot
 be opened as a directory, `ErrInvalidKey` on key-length, key, or
 encryption-mode mismatch against a surviving segment
-(REQ-wal-encryption), and the same
-refusal errors as `Open` on format-version or corruption violations
-(REQ-wal-newer-version-refusal, REQ-wal-corruption-refusal), otherwise
+(REQ-wal-encryption), the same refusal errors as `Open` on
+format-version or corruption violations
+(REQ-wal-newer-version-refusal, REQ-wal-corruption-refusal), and
+`ErrSegmentSizeMismatch` when a non-zero `Options.SegmentSize` disagrees
+with a valid surviving store's persisted segment size, otherwise
 returning a `Summary` whose `Streams` reports each live
 (non-tombstoned) stream's `Last`, `Floor`, `Sealed`, and `Cell`
 (`HasCell`) — empty when no surviving segments or live streams exist —
@@ -540,10 +550,21 @@ fsync — so every segment that is non-final in a durable directory
 state carries an exact stamp, and every future open holds it to the
 exact-stop check (REQ-wal-corruption-refusal). An adopted segment
 without room for the mark seals immediately instead (rotation's
-fresh chain root breaks the reuse the same way). An open with
-nothing to adopt (an empty directory, or one whose only final
-segment fell to the residue judgment — pool and spare files adopt
-nothing, REQ-wal-residue-discard) provisions a fresh active segment.
+fresh chain root breaks the reuse the same way) — except when the
+sequence watermark has already reached the 16-digit ceiling
+(REQ-wal-seq-no-reuse), where `Open` retains the verified final segment
+active and unmarked for reads, scans, scrub, and close (because the mark
+is the shortest legal record frame, no subsequent write can extend the
+undiverged chain without hitting rotation's `ErrSequenceExhausted`
+refusal). An open with
+nothing to adopt (an empty directory, or one with no surviving segments
+after the residue judgment — pool and spare files adopt nothing,
+REQ-wal-residue-discard) provisions a fresh active segment (or refuses
+with `ErrSequenceExhausted` before mutating files if the sequence
+ceiling is already reached; when a final segment at the sequence ceiling
+falls to residue behind an already-sealed predecessor, `Open` discards
+the residue and adopts that predecessor so acknowledged durable records
+remain recoverable).
 
 **REQ-wal-residue-discard** (behavior): a final segment whose header
 does not carry this format's magic and a matching epoch is a crash
@@ -568,14 +589,16 @@ residue of rotation and MUST be discarded (removed, directory-fsynced)
   (stamped) segment, and the final header's integrity is protected
   only from the first record flush onward.
 
-**REQ-wal-newer-version-refusal** (behavior): a segment carrying the
-known magic with an unknown nonzero version MUST refuse the open (wrapping
-`ErrCorrupt`) at
-any position, final included — an old reader never destroys a newer format's
-segment (it may carry the very records, such as the seal, whose
-refusal semantics the version bump exists to protect); the magic is
-version-invariant (every future version keeps it), which is what makes
-newer-format segments and rotation residue distinguishable.
+**REQ-wal-newer-version-refusal** (behavior): any segment of at least
+10 bytes carrying the known magic with an unknown nonzero version (`v !=
+2 && v != 0`, older or newer) MUST refuse `Open` and `Inspect` (wrapping
+`ErrCorrupt`) at any position, final included, before any residue
+discard or file removal — a reader never destroys another format
+version's segment (it may carry the very records whose refusal semantics
+the version number protects); the magic is version-invariant (every
+generation keeps it), which is what makes incompatible-format segments
+and rotation residue distinguishable even on headers shorter than 80
+bytes.
 
 ### 5.3 Corruption refusal
 
@@ -608,7 +631,11 @@ data loss, never silently absorbed — on any of:
   disagrees with the store's established encryption identity
   (REQ-wal-encryption);
 - a non-canonical `.seg` or `.pool` filename in the store directory
-  (REQ-wal-dir-layout).
+  (REQ-wal-dir-layout);
+- a surviving segment whose declared `segment_size` lies outside
+  `[MinSegmentSize, math.MaxInt64]`, disagrees with an earlier surviving
+  segment's `segment_size`, or is smaller than the segment's physical
+  file length or sealed `seal_point`.
 
 The refusal guarantee is scoped to EVIDENCED corruption: damage that
 erases every trace of a stream — its records, cells, floors, and
@@ -653,9 +680,11 @@ REQ-wal-concurrency); bytes past a sealed segment's seal point or past
 the active segment's snapshotted `activeEnd` are not judged. A segment
 reclaimed while a pass runs is dead and judged by neither side — a
 finding is reported only against a segment still in service at report
-time. `Scrub(ctx)` returns a non-nil error whenever any finding or
-read failure is recorded (`len(rep.Findings) > 0 || len(rep.Errors) > 0`),
-wrapping `ErrCorrupt` whenever `len(rep.Findings) > 0`.
+time, whereas `fs.ErrNotExist` on a segment still in service is recorded
+in `rep.Errors` as a read failure. `Scrub(ctx)` returns a non-nil error
+whenever any finding or read failure is recorded
+(`len(rep.Findings) > 0 || len(rep.Errors) > 0`), wrapping `ErrCorrupt`
+whenever `len(rep.Findings) > 0`.
 
 **REQ-wal-scrub-verdict** (invariant): a scrub finding MUST latch
 the store (REQ-wal-poison-latch, with the finding as the original
@@ -741,11 +770,14 @@ TestStaleCellRefreshKeepsAuthoritativePin).
 **REQ-wal-recycle** (behavior): a rotation MUST prefer, in order: a
 pool file, a warmed spare (if pre-warming is on), an inline-created
 file — with fresh files preallocated and zero-filled before service,
-recycled files warm from their prior life and re-headered (new epoch,
-their stale contents unreadable by construction, REQ-wal-chain), and
-the pool never growing past its configured depth (`PoolDepth < 0`
-disables pooling, and `Open` unlinks any pre-existing `.pool` files
-above the configured depth after establishing the seq watermark).
+recycled files warm from their prior life and re-headered (fresh CSPRNG
+`chain_seed` and new `epoch`, their stale contents unreadable by
+construction, REQ-wal-chain), and the pool never growing past its
+configured depth (`PoolDepth < 0` disables pooling, and after
+establishing the seq watermark and validating the log `Open` unlinks any
+pre-existing `.pool` files whose origin seq collides with a surviving
+`.seg` file, whose physical size disagrees with the store's segment
+size, or that exceed the configured depth).
 
 ## 7. Concurrency contract
 
@@ -852,8 +884,9 @@ reopen-and-replay as the recovery:
   fsyncs that cover them, and the scrub's refuted-backing verdict (a
   finding against a segment still backing served state,
   REQ-wal-scrub-verdict).
-- Not on the path: upfront caller-input and `ErrRecordTooLarge`
-  refusals (REQ-wal-record-size); a failed warmed-spare rename
+- Not on the path: upfront caller-input, `ErrRecordTooLarge`
+  (REQ-wal-record-size), and `ErrSequenceExhausted`
+  (REQ-wal-seq-no-reuse) refusals; a failed warmed-spare rename
   (rotation falls back to inline creation); reclamation renames and
   removes (their errors are returned and the pass retried later,
   latching nothing — no acked durability rides a deferred
@@ -901,8 +934,11 @@ prewarm_served + warm_stalls`:
 
 **REQ-wal-config-scale-free** (behavior): every configuration knob
 MUST be a measured-tradeoff-curve choice with safe zero-value defaults:
-segment size (`0` defaults to `64 MiB`, `DefaultSegmentSize`, with a
-`256`-byte `MinSegmentSize` lower bound), sync mode, pre-warming, pool
+segment size (`0` inherits the persisted segment size when surviving
+segments exist and defaults to `64 MiB`, `DefaultSegmentSize`, on
+creation, with a `256`-byte `MinSegmentSize` lower bound and upfront
+zero-mutation `ErrSegmentSizeMismatch` refusal when a non-zero value
+disagrees with a valid surviving store), sync mode, pre-warming, pool
 depth (`0` defaults to `4`; `< 0` disables pooling), entry-cache
 budget (`0` defaults to `16 MiB`; `< 0` disables caching), the scrub
 cadence (zero = no background scrub; the pass stays callable either

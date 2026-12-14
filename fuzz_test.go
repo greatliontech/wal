@@ -189,14 +189,14 @@ func (f *memReadFile) TryLock() error { return nil }
 // passes on sealed segments.
 func FuzzWalkSealedAndScanFinal(f *testing.F) {
 	// Seed 1: valid unencrypted sealed segment with 2 records + zero sentinel.
+	const fuzzSegMaxSz int64 = 1 << 20
+	const fuzzChainSeed uint64 = 0x517cc1b727220a95
 	buildValidSeg := func(seq uint64, payloads ...[]byte) []byte {
 		var seg []byte
 		var hdr [headerLen]byte
-		binary.LittleEndian.PutUint64(hdr[:], segMagic)
-		binary.LittleEndian.PutUint16(hdr[8:], formatVer)
-		binary.LittleEndian.PutUint64(hdr[epochOff:], seq)
+		encodeSegmentHeader(&hdr, false, nil, fuzzChainSeed, fuzzSegMaxSz, seq)
 		seg = append(seg, hdr[:]...)
-		seed := seq
+		seed := initialChainSeed(fuzzChainSeed, seq)
 		for _, pl := range payloads {
 			start := len(seg)
 			seg = append(seg, make([]byte, recHdrLen)...)
@@ -224,26 +224,28 @@ func FuzzWalkSealedAndScanFinal(f *testing.F) {
 	var scratch []byte
 	f.Fuzz(func(t *testing.T, raw []byte, ForgeDigest bool) {
 		img := bytes.Clone(raw)
+		const maxSz = fuzzSegMaxSz
 		// Optionally forge a valid header + XXH3 digest on the first frame so
 		// the fuzzer reaches deep inside verified-frame parsing and stamp checks.
-		if ForgeDigest && len(img) >= headerLen+recHdrLen+1 {
-			binary.LittleEndian.PutUint64(img[0:8], segMagic)
-			binary.LittleEndian.PutUint16(img[8:10], formatVer)
-			img[10] &= 1
-			img[11] = 0
-			clear(img[12:48])
-			binary.LittleEndian.PutUint64(img[epochOff:], 1)
+		if ForgeDigest && len(img) >= headerLen+recHdrLen+1 && int64(len(img)) <= maxSz {
+			recycled := (img[10] & 1) == 1
+			cSeed := binary.LittleEndian.Uint64(img[chainSeedOff:segSizeOff])
+			sealKeep := binary.LittleEndian.Uint64(img[sealOff:chainSeedOff])
+			var hdr [headerLen]byte
+			encodeSegmentHeader(&hdr, recycled, nil, cSeed, maxSz, 1)
+			binary.LittleEndian.PutUint64(hdr[sealOff:chainSeedOff], sealKeep)
+			copy(img[:headerLen], hdr[:])
+			root := initialChainSeed(cSeed, 1)
 			maxPlen := len(img) - headerLen - recHdrLen
 			plen := int(binary.LittleEndian.Uint32(img[headerLen:])) % (maxPlen + 1)
 			if plen > 0 {
-				d := xxh3.HashSeed(img[headerLen+recHdrLen:headerLen+recHdrLen+plen], 1)
+				d := xxh3.HashSeed(img[headerLen+recHdrLen:headerLen+recHdrLen+plen], root)
 				binary.LittleEndian.PutUint32(img[headerLen:], uint32(plen))
 				binary.LittleEndian.PutUint64(img[headerLen+4:], d)
 			}
 		}
 
 		mfs := memReadFS{data: img}
-		const maxSz = 1 << 20
 		// Scrub (nil callbacks) vs replay (non-nil callbacks) must agree on
 		// acceptance and verified byte length, and every in-memory refutation
 		// must wrap ErrCorrupt.
@@ -269,7 +271,8 @@ func FuzzWalkSealedAndScanFinal(f *testing.F) {
 			mf := &memReadFile{r: bytes.NewReader(img)}
 			initCap := min(len(img)-headerLen, 256)
 			initial := bytes.Clone(img[headerLen : headerLen+initCap])
-			_, _, _, _, err := scanFinal(context.Background(), mf, 1, 1, nil, initial, headerLen+initCap >= len(img),
+			root := initialChainSeed(binary.LittleEndian.Uint64(img[chainSeedOff:segSizeOff]), 1)
+			_, _, _, _, err := scanFinal(context.Background(), mf, 1, root, nil, initial, headerLen+initCap >= len(img),
 				func(appendRec, int64, uint64, uint64) error { return nil },
 				func(floorRec) error { return nil },
 				func(uint64) error { return nil },
@@ -294,19 +297,19 @@ func FuzzWalkSealedAndScanFinal(f *testing.F) {
 		}
 		defer encCiph.zero()
 		encImg := bytes.Clone(raw)
-		if ForgeDigest && len(encImg) >= headerLen+recHdrLen+1 {
-			binary.LittleEndian.PutUint64(encImg[0:8], segMagic)
-			binary.LittleEndian.PutUint16(encImg[8:10], formatVer)
-			encImg[10] &= 1
-			encImg[11] = 1
-			clear(encImg[12:16])
-			copy(encImg[walIDOff:walIDOff+xaesWalIDSize], encCiph.walID[:])
-			copy(encImg[keyCheckOff:keyCheckOff+xaesKeyCheckSize], encCiph.keyCheck[:])
-			binary.LittleEndian.PutUint64(encImg[epochOff:], 1)
+		if ForgeDigest && len(encImg) >= headerLen+recHdrLen+1 && int64(len(encImg)) <= maxSz {
+			recycled := (encImg[10] & 1) == 1
+			cSeed := binary.LittleEndian.Uint64(encImg[chainSeedOff:segSizeOff])
+			sealKeep := binary.LittleEndian.Uint64(encImg[sealOff:chainSeedOff])
+			var hdr [headerLen]byte
+			encodeSegmentHeader(&hdr, recycled, encCiph, cSeed, maxSz, 1)
+			binary.LittleEndian.PutUint64(hdr[sealOff:chainSeedOff], sealKeep)
+			copy(encImg[:headerLen], hdr[:])
+			root := initialChainSeed(cSeed, 1)
 			maxPlen := len(encImg) - headerLen - recHdrLen
 			plen := int(binary.LittleEndian.Uint32(encImg[headerLen:])) % (maxPlen + 1)
 			if plen > 0 {
-				d := xxh3.HashSeed(encImg[headerLen+recHdrLen:headerLen+recHdrLen+plen], 1)
+				d := xxh3.HashSeed(encImg[headerLen+recHdrLen:headerLen+recHdrLen+plen], root)
 				binary.LittleEndian.PutUint32(encImg[headerLen:], uint32(plen))
 				binary.LittleEndian.PutUint64(encImg[headerLen+4:], d)
 				binary.LittleEndian.PutUint64(encImg[sealOff:], uint64(headerLen+recHdrLen+plen))
@@ -334,7 +337,8 @@ func FuzzWalkSealedAndScanFinal(f *testing.F) {
 			emf := &memReadFile{r: bytes.NewReader(encImg)}
 			initCap := min(len(encImg)-headerLen, 256)
 			initial := bytes.Clone(encImg[headerLen : headerLen+initCap])
-			_, _, _, _, err := scanFinal(context.Background(), emf, 1, 1, encCiph, initial, headerLen+initCap >= len(encImg),
+			root := initialChainSeed(binary.LittleEndian.Uint64(encImg[chainSeedOff:segSizeOff]), 1)
+			_, _, _, _, err := scanFinal(context.Background(), emf, 1, root, encCiph, initial, headerLen+initCap >= len(encImg),
 				func(appendRec, int64, uint64, uint64) error { return nil },
 				func(floorRec) error { return nil },
 				func(uint64) error { return nil },
@@ -400,16 +404,16 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 
 	// Also add a forged huge entry-count frame to pin OOM immunity.
 	forged := make([]byte, 1024)
-	binary.LittleEndian.PutUint64(forged[0:8], segMagic)
-	binary.LittleEndian.PutUint16(forged[8:10], formatVer)
-	binary.LittleEndian.PutUint64(forged[epochOff:], 1)
+	var forgedHdr [headerLen]byte
+	encodeSegmentHeader(&forgedHdr, false, nil, 0x9999, 1024, 1)
+	copy(forged, forgedHdr[:])
 	var pay []byte
 	pay = append(pay, kindAppend)
 	pay = binary.LittleEndian.AppendUint64(pay, 1)
 	pay = append(pay, 0) // hasCell = 0
 	pay = binary.LittleEndian.AppendUint32(pay, 0xffffffff)
 	frame := append(make([]byte, recHdrLen), pay...)
-	frame, _ = sealFrame(frame, 0, 1)
+	frame, _ = sealFrame(frame, 0, initialChainSeed(0x9999, 1))
 	copy(forged[headerLen:], frame)
 	f.Add(forged, byte(0))
 
@@ -419,61 +423,78 @@ func FuzzOpenUntrustedSegmentBytes(f *testing.F) {
 		}
 		dir := t.TempDir()
 		segSize := max(int64(len(segBytes)), MinSegmentSize)
+		if len(segBytes) >= headerLen {
+			if rawSz := binary.LittleEndian.Uint64(segBytes[segSizeOff:epochOff]); rawSz >= uint64(segSize) && rawSz <= 64<<10 {
+				segSize = int64(rawSz)
+			}
+		}
 		if err := os.WriteFile(filepath.Join(dir, "0000000000000001.seg"), segBytes, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		var encKey []byte
-		switch mode % 3 {
+		switch mode & 3 {
 		case 0:
 			encKey = nil
 		case 1:
 			encKey = key1
-		case 2:
+		default:
 			encKey = key2
 		}
 		twoSegs := (mode & 4) != 0
 		if twoSegs {
 			seg2 := make([]byte, segSize)
-			binary.LittleEndian.PutUint64(seg2[0:8], segMagic)
-			binary.LittleEndian.PutUint16(seg2[8:10], formatVer)
+			var hdr2 [headerLen]byte
+			var c2 *xaesCipher
 			if encKey != nil && len(segBytes) >= headerLen && segBytes[11] == 1 {
-				seg2[11] = 1
-				copy(seg2[walIDOff:sealOff], segBytes[walIDOff:sealOff])
+				c2, _ = newXAESCipher([32]byte(encKey), [xaesWalIDSize]byte(segBytes[walIDOff:walIDOff+xaesWalIDSize]))
+				encodeSegmentHeader(&hdr2, false, c2, 0x2222, segSize, 2)
+				copy(hdr2[walIDOff:sealOff], segBytes[walIDOff:sealOff])
 			} else if encKey != nil {
-				seg2[11] = 1
-				c2, _ := newXAESCipher([32]byte(encKey), [xaesWalIDSize]byte{1, 2, 3})
-				copy(seg2[walIDOff:walIDOff+xaesWalIDSize], c2.walID[:])
-				copy(seg2[keyCheckOff:keyCheckOff+xaesKeyCheckSize], c2.keyCheck[:])
+				c2, _ = newXAESCipher([32]byte(encKey), [xaesWalIDSize]byte{1, 2, 3})
+				encodeSegmentHeader(&hdr2, false, c2, 0x2222, segSize, 2)
+			} else {
+				encodeSegmentHeader(&hdr2, false, nil, 0x2222, segSize, 2)
 			}
-			binary.LittleEndian.PutUint64(seg2[epochOff:], 2)
+			copy(seg2, hdr2[:])
+			if c2 != nil {
+				c2.zero()
+			}
 			if err := os.WriteFile(filepath.Join(dir, "0000000000000002.seg"), seg2, 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
 
 		wantInvalidKey := false
-		if headerSurvives(segBytes[:min(len(segBytes), headerLen)], 1) {
-			segEncrypted := segBytes[11] == 1
+		pHdr1, cls1, _ := classifySegmentHeader(segBytes[:min(len(segBytes), headerLen)], 1)
+		if cls1 == headerOK && int64(len(segBytes)) <= pHdr1.segSize {
 			hasKey := encKey != nil
-			if segEncrypted != hasKey {
+			if pHdr1.encrypted != hasKey {
 				wantInvalidKey = true
-			} else if segEncrypted && hasKey {
+			} else if pHdr1.encrypted && hasKey {
 				wantCiph, cerr := newXAESCipher([32]byte(encKey), [xaesWalIDSize]byte(segBytes[walIDOff:walIDOff+xaesWalIDSize]))
-				if cerr == nil && !wantCiph.verifyKeyCheck(segBytes[keyCheckOff:keyCheckOff+xaesKeyCheckSize]) {
-					wantInvalidKey = true
+				if cerr == nil {
+					if !wantCiph.verifyKeyCheck(segBytes[keyCheckOff : keyCheckOff+xaesKeyCheckSize]) {
+						wantInvalidKey = true
+					}
+					wantCiph.zero()
 				}
 			}
 		}
 
+		reqSegSize := segSize
+		if (mode&16) != 0 && cls1 == headerOK && pHdr1.segSize <= 64<<10 && (pHdr1.encrypted || pHdr1.zeroIDs || encKey != nil) {
+			reqSegSize = 0
+		}
 		cacheBytes := int64(-1)
 		if (mode & 8) != 0 {
 			cacheBytes = 64 << 10
 		}
 		sum, ierr := Inspect(context.Background(), dir, testOptions(Options{
+			SegmentSize:   reqSegSize,
 			EncryptionKey: encKey,
 		}))
 		st, err := Open(context.Background(), dir, testOptions(Options{
-			SegmentSize:   segSize,
+			SegmentSize:   reqSegSize,
 			CacheBytes:    cacheBytes,
 			EncryptionKey: encKey,
 		}))

@@ -172,7 +172,28 @@ func (w *Store) Scrub(ctx context.Context) (ScrubReport, error) {
 				return rep, scrubAbortErr(rep, cerr)
 			}
 			if errors.Is(err, iofs.ErrNotExist) {
-				continue
+				s.mu.Lock()
+				if perr := s.poisonErr(); perr != nil {
+					s.mu.Unlock()
+					return rep, scrubAbortErr(rep, perr)
+				}
+				if s.f == nil || s.closed.Load() {
+					s.mu.Unlock()
+					return rep, scrubAbortErr(rep, ErrClosed)
+				}
+				inService := s.active != nil && s.active.seq == t.seq
+				if !inService {
+					for _, sm := range s.sealed {
+						if sm.seq == t.seq {
+							inService = true
+							break
+						}
+					}
+				}
+				s.mu.Unlock()
+				if !inService {
+					continue
+				}
 			}
 			rep.Errors = append(rep.Errors, fmt.Errorf("wal: scrub read of segment %q: %w", t.path, err))
 			continue

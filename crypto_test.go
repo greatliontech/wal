@@ -60,7 +60,7 @@ func TestXAES256GCMOfficialC2SPVectors(t *testing.T) {
 	}
 }
 
-// TestEncryptedWALGoldenAndConfidentiality verifies the 64-byte encrypted
+// TestEncryptedWALGoldenAndConfidentiality verifies the 80-byte encrypted
 // segment header layout, HMAC-SHA256 key commitment, caller key-buffer
 // isolation after Open, absence of plaintext canaries in persisted segment
 // files, and full state recovery across rotations and reopens.
@@ -126,7 +126,7 @@ func TestEncryptedWALGoldenAndConfidentiality(t *testing.T) {
 				t.Fatalf("segment %s leaked plaintext %q on disk", sp, needle)
 			}
 		}
-		if string(raw[0:8]) != "GLIONWAL" || binary.LittleEndian.Uint16(raw[8:10]) != 1 {
+		if string(raw[0:8]) != "GLIONWAL" || binary.LittleEndian.Uint16(raw[8:10]) != 2 {
 			t.Fatalf("segment %s bad magic/version", sp)
 		}
 		if raw[11] != 1 {
@@ -300,7 +300,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 
 	// Prefix-torn volatile final header on an encrypted store must discard as
 	// crash residue (never ErrInvalidKey!) at EVERY tear point k <= epochOff!
-	for _, tearLen := range []int{0, 8, 12, 24, 32, 40, 48, 56} {
+	for _, tearLen := range []int{0, 8, 12, 24, 32, 40, 48, 56, 64, 72} {
 		dir := testStoreDir(t)
 		st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 512, EncryptionKey: key1}))
 		if err != nil {
@@ -324,7 +324,8 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		valid, _, _, err := scan(bytes.Clone(rawLast[headerLen:]), uint64(lastSeq), 0, uint64(lastSeq), ciph, nil, nil, nil, nil, nil)
+		lastRoot := initialChainSeed(binary.LittleEndian.Uint64(rawLast[chainSeedOff:]), uint64(lastSeq))
+		valid, _, _, err := scan(bytes.Clone(rawLast[headerLen:]), uint64(lastSeq), 0, lastRoot, ciph, nil, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -334,12 +335,7 @@ func TestEncryptedWALKeyValidationAndIdentityRefusals(t *testing.T) {
 		}
 
 		var fullHdr [headerLen]byte
-		binary.LittleEndian.PutUint64(fullHdr[:], segMagic)
-		binary.LittleEndian.PutUint16(fullHdr[8:], formatVer)
-		fullHdr[11] = 1
-		copy(fullHdr[walIDOff:walIDOff+16], ciph.walID[:])
-		copy(fullHdr[keyCheckOff:keyCheckOff+16], ciph.keyCheck[:])
-		binary.LittleEndian.PutUint64(fullHdr[epochOff:], uint64(lastSeq+1))
+		encodeSegmentHeader(&fullHdr, false, ciph, 0x123456789abcdef0, 512, uint64(lastSeq+1))
 
 		tornSeg := make([]byte, 512)
 		copy(tornSeg, fullHdr[:tearLen])
@@ -575,18 +571,20 @@ func TestPropEncryptedIdentityDisagreementRefuses(t *testing.T) {
 			raw[11] = 1
 			copy(raw[walIDOff:sealOff], rapid.SliceOfN(rapid.Byte(), 32, 32).Draw(rt, "fakeId"))
 		} else {
-			switch rapid.IntRange(0, 2).Draw(rt, "mutation") {
-			case 0: // Flip encrypted flag 1 -> 0 and zero [walIDOff:sealOff) so headerSurvives holds!
+			switch rapid.IntRange(0, 3).Draw(rt, "mutation") {
+			case 0: // Flip encrypted flag 1 -> 0 and zero [walIDOff:sealOff).
 				raw[11] = 0
 				clear(raw[walIDOff:sealOff])
-			case 1: // Mutate wal_id (keeping valid or invalid key_check).
+			case 1: // Flip encrypted flag 1 -> 0 keeping non-zero [walIDOff:sealOff) intact!
+				raw[11] = 0
+			case 2: // Mutate wal_id (keeping valid or invalid key_check).
 				pos := rapid.IntRange(walIDOff, keyCheckOff-1).Draw(rt, "walPos")
 				raw[pos] ^= byte(rapid.IntRange(1, 255).Draw(rt, "bit"))
 				if rapid.Bool().Draw(rt, "recomputeHMAC") {
 					c2, _ := newXAESCipher([32]byte(key), [xaesWalIDSize]byte(raw[walIDOff:walIDOff+xaesWalIDSize]))
 					copy(raw[keyCheckOff:keyCheckOff+xaesKeyCheckSize], c2.keyCheck[:])
 				}
-			case 2: // Mutate key_check directly.
+			case 3: // Mutate key_check directly.
 				pos := rapid.IntRange(keyCheckOff, sealOff-1).Draw(rt, "kcPos")
 				raw[pos] ^= byte(rapid.IntRange(1, 255).Draw(rt, "bit"))
 			}

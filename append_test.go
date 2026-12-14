@@ -588,8 +588,8 @@ func TestRotationWaitsForInflightFlush(t *testing.T) {
 
 	rotDone := make(chan error, 1)
 	go func() {
-		// Big enough to force a rotation (160 + 395 = 555 > 512) while staying
-		// within the 448-byte single-record segment payload ceiling: the seal
+		// Big enough to force a rotation (175 + 395 = 570 > 512) while staying
+		// within the 420-byte single-record segment payload ceiling: the seal
 		// must fence on the parked leader instead of closing the fd under it.
 		rotDone <- st.Append(2, []Entry{ent(1, 1, make([]byte, 300))}, cellOf(1, 1, 1), Durable)
 	}()

@@ -82,6 +82,9 @@ func TestTornTail(t *testing.T) {
 				// truncation alone is always caught by the length check.
 				versionFlip := false
 				encryptedIdentityFlip := false
+				segSizeFlip := false
+				var flippedSegRaw uint64
+				var victimLen int64
 				flipPos := -1
 				if rapid.Bool().Draw(rt, "flip") {
 					data, err := os.ReadFile(victim)
@@ -94,7 +97,13 @@ func TestTornTail(t *testing.T) {
 					data[pos] ^= byte(rapid.IntRange(1, 255).Draw(rt, "flipbit"))
 					versionFlip = pos == 8 || pos == 9
 					encryptedIdentityFlip = (wasEncrypted && pos >= walIDOff && pos < sealOff) ||
+						(wasEncrypted && len(data) >= headerLen && pos == 11 && data[11] == 0) ||
 						(!wasEncrypted && len(data) >= headerLen && pos == 11 && data[11] == 1)
+					if len(data) >= headerLen && pos >= segSizeOff && pos < epochOff {
+						segSizeFlip = true
+						flippedSegRaw = binary.LittleEndian.Uint64(data[segSizeOff:epochOff])
+						victimLen = int64(len(data))
+					}
 					if err := os.WriteFile(victim, data, 0o644); err != nil {
 						rt.Fatalf("flip: %v", err)
 					}
@@ -118,6 +127,23 @@ func TestTornTail(t *testing.T) {
 					}
 					if len(segs) > 1 && errors.Is(err, ErrInvalidKey) {
 						rt.Fatalf("multi-segment identity flip err = %v, want corruption refusal (not ErrInvalidKey)", err)
+					}
+					return
+				}
+				if segSizeFlip {
+					if err == nil {
+						rt.Fatalf("segment_size flip at offset %d was silently accepted", flipPos)
+					}
+					wantMismatch := len(segs) == 1 &&
+						flippedSegRaw >= uint64(MinSegmentSize) &&
+						flippedSegRaw <= math.MaxInt64 &&
+						victimLen <= int64(flippedSegRaw)
+					if wantMismatch {
+						if !errors.Is(err, ErrSegmentSizeMismatch) {
+							rt.Fatalf("single-segment valid segment_size flip err = %v, want ErrSegmentSizeMismatch", err)
+						}
+					} else if !errors.Is(err, ErrCorrupt) {
+						rt.Fatalf("corrupt/conflicting segment_size flip err = %v, want ErrCorrupt", err)
 					}
 					return
 				}

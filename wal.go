@@ -66,9 +66,17 @@ const (
 	ErrInvalidKey Error = "wal: invalid encryption key"
 	// ErrRecordTooLarge is returned by Append, AppendAsync, SetFloor, and
 	// Install when a record's framed byte length exceeds
-	// min(SegmentSize - 64, 12 + math.MaxUint32). The refusal precedes segment
+	// min(SegmentSize - 80, 12 + math.MaxUint32). The refusal precedes segment
 	// rotation and all state mutations and does not poison the store.
 	ErrRecordTooLarge Error = "wal: record exceeds maximum segment payload size"
+	// ErrSegmentSizeMismatch is returned by Open and Inspect when a non-zero
+	// Options.SegmentSize disagrees with the store's persisted segment size.
+	// The refusal precedes all segment, spare, and pool mutations.
+	ErrSegmentSizeMismatch Error = "wal: segment size does not match store"
+	// ErrSequenceExhausted is returned without poisoning when provisioning or
+	// rotating to a new segment would exceed the 16-digit decimal segment
+	// sequence limit.
+	ErrSequenceExhausted Error = "wal: segment sequence space exhausted"
 	// ErrCorrupt is wrapped by structural corruption refusals across Open,
 	// Inspect, cold reads, ScanLive, and Scrub findings.
 	ErrCorrupt Error = "wal: corrupt log data"

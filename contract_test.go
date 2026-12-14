@@ -214,7 +214,8 @@ func TestOpenRequiresSegmentSize(t *testing.T) {
 			t.Fatalf("Inspect(SegmentSize=%d): err=%v, want loud SegmentSize refusal", sz, err)
 		}
 	}
-	stMin, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: MinSegmentSize}))
+	minDir := testStoreDir(t)
+	stMin, err := Open(context.Background(), minDir, testOptions(Options{SegmentSize: MinSegmentSize}))
 	if err != nil {
 		t.Fatalf("Open(MinSegmentSize=%d): %v", MinSegmentSize, err)
 	}
@@ -222,6 +223,23 @@ func TestOpenRequiresSegmentSize(t *testing.T) {
 		t.Fatalf("MinSegmentSize maxSize = %d, want %d", stMin.seg.maxSize, MinSegmentSize)
 	}
 	_ = stMin.Close()
+
+	// Reopening an existing store with SegmentSize == 0 inherits its persisted
+	// SegmentSize, whereas a mismatched non-zero SegmentSize refuses upfront.
+	stInh, err := Open(context.Background(), minDir, testOptions(Options{}))
+	if err != nil {
+		t.Fatalf("Open(inherit SegmentSize=0): %v", err)
+	}
+	if stInh.seg.maxSize != MinSegmentSize {
+		t.Fatalf("inherited maxSize = %d, want %d", stInh.seg.maxSize, MinSegmentSize)
+	}
+	_ = stInh.Close()
+	if _, err := Open(context.Background(), minDir, testOptions(Options{SegmentSize: MinSegmentSize * 2})); !errors.Is(err, ErrSegmentSizeMismatch) {
+		t.Fatalf("Open(mismatched SegmentSize) = %v, want ErrSegmentSizeMismatch", err)
+	}
+	if _, err := Inspect(context.Background(), minDir, testOptions(Options{SegmentSize: MinSegmentSize * 2})); !errors.Is(err, ErrSegmentSizeMismatch) {
+		t.Fatalf("Inspect(mismatched SegmentSize) = %v, want ErrSegmentSizeMismatch", err)
+	}
 
 	// Verify SegmentSize == 0 defaults to DefaultSegmentSize (64 MiB) using an
 	// in-memory/no-sync seam without zero-filling 64 MiB on physical disk twice.

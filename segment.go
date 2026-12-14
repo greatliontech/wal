@@ -34,13 +34,14 @@ import (
 //   - Recycling: reclaimed segment files return to a bounded pool and are
 //     renamed back into service instead of created fresh.
 //   - Chained digests: each record carries an XXH3-64 digest seeded by the
-//     previous record's digest, with the chain rooted in the segment epoch
-//     from the file header (epoch = segment seq). A recycled file's stale
-//     records from its previous life carry digests computed under the old
-//     chain and cannot verify under the new one — stale-record rejection
-//     with zero per-record epoch bytes. A zeroed (preallocated) tail reads
-//     as plen==0, the explicit end-of-log sentinel, and XXH3 of anything is
-//     nonzero-seeded here so zeroes can't fake a record either.
+//     previous record's digest, with the chain rooted at
+//     XXH3-64(le64(chain_seed) || le64(epoch)) from the 80-byte file header
+//     (chain_seed = 64-bit CSPRNG draw per segment activation, epoch = segment
+//     seq). Neither stale records from a recycled file's previous life nor
+//     verbatim frame bytes copied from another WAL or life can verify under
+//     the fresh root — stale-record rejection with zero per-record epoch bytes
+//     and zero recycle erasure. A zeroed (preallocated) tail reads as plen==0,
+//     the explicit end-of-log sentinel.
 //   - Sync modes: a group-commit wave led by an appender, or "pipe" — a
 //     work-driven flusher goroutine that issues fdatasyncs back-to-back
 //     with no leader-handoff rendezvous between them. The flusher is not
@@ -50,14 +51,20 @@ import (
 // Torn-tail recovery needs no truncation: the chain stop is
 // deterministic, so repeated opens agree without mutating the file.
 const (
-	segMagic    = 0x4c41574e4f494c47 // "GLIONWAL"
-	headerLen   = 64
-	recHdrLen   = 12 // u32 plen | u64 chained digest
-	formatVer   = 1  // stays 1 until productive consumers exist: pre-consumer format changes are clean breaks under the same number
-	walIDOff    = 16 // 16-byte store identifier (0 when unencrypted)
-	keyCheckOff = 32 // 16-byte truncated HMAC-SHA256 key commitment (0 when unencrypted)
-	sealOff     = 48 // header offset of the u64 seal point (record-area end, 0 = unsealed)
-	epochOff    = 56 // header offset of the u64 epoch (= filename seq, placed last so prefix tears leave old epoch intact)
+	segMagic     = 0x4c41574e4f494c47 // "GLIONWAL"
+	headerLen    = 80
+	minVerHdrLen = 10 // u64 segMagic | u16 formatVer
+	recHdrLen    = 12 // u32 plen | u64 chained digest
+	formatVer    = 2
+	walIDOff     = 16 // 16-byte store identifier (0 when unencrypted)
+	keyCheckOff  = 32 // 16-byte truncated HMAC-SHA256 key commitment (0 when unencrypted)
+	sealOff      = 48 // header offset of the u64 seal point (record-area end, 0 = unsealed)
+	chainSeedOff = 56 // header offset of the u64 per-life CSPRNG chain seed
+	segSizeOff   = 64 // header offset of the u64 immutable store segment size
+	epochOff     = 72 // header offset of the u64 epoch (= filename seq, placed last so prefix tears leave old epoch intact)
+
+	maxSegSeqUint64 uint64 = min(uint64(9_999_999_999_999_999), uint64(math.MaxInt-1))
+	maxSegSeq       int    = int(maxSegSeqUint64)
 
 	defaultPoolDepth     = 4
 	defaultCacheBytes    = 16 << 20
@@ -69,10 +76,12 @@ const (
 // Options is the store's configuration surface. Every knob is a measured-
 // tradeoff choice, never an assumed deployment size.
 type Options struct {
-	// SegmentSize is the fixed, preallocated segment size in bytes.
-	// 0 defaults to DefaultSegmentSize (64 MiB) in Open (and uses the default
-	// bounded scan window in Inspect), and non-zero values must be at least
-	// MinSegmentSize (256 bytes).
+	// SegmentSize is the store's immutable preallocated segment size in bytes.
+	// 0 inherits the persisted segment size when surviving segments exist and
+	// defaults to DefaultSegmentSize (64 MiB) when creating a store, while
+	// non-zero values must be at least MinSegmentSize (256 bytes) and match any
+	// existing store's persisted segment size (or Open and Inspect fail upfront
+	// with ErrSegmentSizeMismatch without mutating files).
 	SegmentSize int64
 	// Pipe selects the flusher-pipelined sync mode, whereas the zero value is
 	// the group-commit wave. Measured across an AppendAsync pipelined workload
@@ -666,23 +675,97 @@ func isAllZero(b []byte) bool {
 	return true
 }
 
-// headerSurvives is the header judgment shared by the replay
-// loop and the fill-window peek — one fact, one predicate: known
-// magic, this format's version, valid flags and reserved zero bytes,
-// and epoch equal to the filename seq.
-func headerSurvives(hdr []byte, seq int) bool {
+func initialChainSeed(chainSeed, epoch uint64) uint64 {
+	var b [16]byte
+	binary.LittleEndian.PutUint64(b[0:8], chainSeed)
+	binary.LittleEndian.PutUint64(b[8:16], epoch)
+	return xxh3.Hash(b[:])
+}
+
+func encodeSegmentHeader(dst *[headerLen]byte, recycled bool, ciph *xaesCipher, chainSeed uint64, segSize int64, epoch uint64) {
+	*dst = [headerLen]byte{}
+	binary.LittleEndian.PutUint64(dst[0:8], segMagic)
+	binary.LittleEndian.PutUint16(dst[8:10], formatVer)
+	if recycled {
+		dst[10] = 1
+	}
+	if ciph != nil {
+		dst[11] = 1
+		copy(dst[walIDOff:walIDOff+xaesWalIDSize], ciph.walID[:])
+		copy(dst[keyCheckOff:keyCheckOff+xaesKeyCheckSize], ciph.keyCheck[:])
+	}
+	binary.LittleEndian.PutUint64(dst[chainSeedOff:segSizeOff], chainSeed)
+	binary.LittleEndian.PutUint64(dst[segSizeOff:epochOff], uint64(segSize))
+	binary.LittleEndian.PutUint64(dst[epochOff:headerLen], epoch)
+}
+
+type headerClass uint8
+
+const (
+	headerOK headerClass = iota
+	headerResidueOrBad
+	headerUnknownVersion
+	headerBadSegmentSize
+)
+
+type parsedHeader struct {
+	recycled  bool
+	encrypted bool
+	zeroIDs   bool
+	sealRaw   uint64
+	chainSeed uint64
+	segSize   int64
+	segRaw    uint64
+	epoch     uint64
+	rootSeed  uint64
+}
+
+// classifySegmentHeader is the single segment-header decoder and classifier
+// shared across open, inspect, fill-window peeking, and online scrub:
+//   - any >=10-byte prefix with segMagic and a non-zero version != formatVer
+//     refuses unconditionally as headerUnknownVersion (even on short or final
+//     files, before any residue discard);
+//   - short headers (< 80 bytes), version 0, wrong magic, invalid flag or
+//     reserved bytes, or epoch != filename seq classify as headerResidueOrBad
+//     (rotation residue on a final segment, corruption on non-final segments);
+//   - surviving headers whose declared segment_size lies outside
+//     [MinSegmentSize, math.MaxInt64] refuse unconditionally as
+//     headerBadSegmentSize.
+//
+// Cipher identity and unencrypted zero-IDs checks run immediately after
+// classification so an encrypted store whose final segment's encrypted flag
+// flipped 1 -> 0 refuses via cipher identity rather than discarding as residue.
+func classifySegmentHeader(hdr []byte, seq int) (parsedHeader, headerClass, uint16) {
+	if len(hdr) >= minVerHdrLen && binary.LittleEndian.Uint64(hdr[:8]) == segMagic {
+		if v := binary.LittleEndian.Uint16(hdr[8:10]); v != formatVer && v != 0 {
+			return parsedHeader{}, headerUnknownVersion, v
+		}
+	}
 	if len(hdr) < headerLen ||
-		binary.LittleEndian.Uint64(hdr) != segMagic ||
-		binary.LittleEndian.Uint16(hdr[8:]) != formatVer ||
+		binary.LittleEndian.Uint64(hdr[:8]) != segMagic ||
+		binary.LittleEndian.Uint16(hdr[8:10]) != formatVer ||
 		hdr[10] > 1 || hdr[11] > 1 ||
 		!isAllZero(hdr[12:16]) ||
-		binary.LittleEndian.Uint64(hdr[epochOff:]) != uint64(seq) {
-		return false
+		binary.LittleEndian.Uint64(hdr[epochOff:headerLen]) != uint64(seq) {
+		return parsedHeader{}, headerResidueOrBad, 0
 	}
-	if hdr[11] == 0 && !isAllZero(hdr[walIDOff:sealOff]) {
-		return false
+	segRaw := binary.LittleEndian.Uint64(hdr[segSizeOff:epochOff])
+	if segRaw < uint64(MinSegmentSize) || segRaw > math.MaxInt64 {
+		return parsedHeader{segRaw: segRaw}, headerBadSegmentSize, 0
 	}
-	return true
+	chainSeed := binary.LittleEndian.Uint64(hdr[chainSeedOff:segSizeOff])
+	epoch := uint64(seq)
+	return parsedHeader{
+		recycled:  hdr[10] == 1,
+		encrypted: hdr[11] == 1,
+		zeroIDs:   isAllZero(hdr[walIDOff:sealOff]),
+		sealRaw:   binary.LittleEndian.Uint64(hdr[sealOff:chainSeedOff]),
+		chainSeed: chainSeed,
+		segSize:   int64(segRaw),
+		segRaw:    segRaw,
+		epoch:     epoch,
+		rootSeed:  initialChainSeed(chainSeed, epoch),
+	}, headerOK, 0
 }
 
 func establishCipherFromHeader(hdr []byte, hasKey bool, keyVal [xaesKeySize]byte, path string) (*xaesCipher, error) {
@@ -964,14 +1047,15 @@ func scan(data []byte, segEpoch, recSeq, seed uint64, ciph *xaesCipher, onAppend
 		if len(data)-off < recHdrLen {
 			return off, seed, recSeq, nil
 		}
-		plen := int(binary.LittleEndian.Uint32(data[off:]))
-		if plen == 0 {
+		plen64 := uint64(binary.LittleEndian.Uint32(data[off:]))
+		if plen64 == 0 {
 			return off, seed, recSeq, nil
 		}
 		d := binary.LittleEndian.Uint64(data[off+4:])
-		if len(data)-off-recHdrLen < plen {
+		if uint64(len(data)-off-recHdrLen) < plen64 {
 			return off, seed, recSeq, nil
 		}
+		plen := int(plen64)
 		payload := data[off+recHdrLen : off+recHdrLen+plen]
 		if xxh3.HashSeed(payload, seed) != d {
 			return off, seed, recSeq, nil
@@ -1030,6 +1114,8 @@ type segOp struct {
 // regardless of worker completion order.
 type segScan struct {
 	valid    int
+	chain    uint64
+	recCount uint64
 	ops      []segOp
 	entsSlab []Entry
 	err      error
@@ -1078,8 +1164,9 @@ func walkSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ci
 	onFloor func(floorRec) error,
 	onTombstone, onSeal func(uint64) error,
 	onInstall func(installRec) error) (int, error) {
-	return walkSegmentPrefix(ctx, fs, p, seq, maxSize, 0, true, ciph, bufScratch,
+	valid, _, _, err := walkSegmentPrefix(ctx, fs, p, seq, maxSize, 0, true, ciph, bufScratch,
 		onAppend, onFloor, onTombstone, onSeal, onInstall)
+	return valid, err
 }
 
 // walkActivePrefix verifies the active segment's snapshotted written prefix
@@ -1087,30 +1174,34 @@ func walkSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ci
 // through activeEnd, and per-record AEAD/payload validity, without probing or
 // constraining concurrent appends written at or past activeEnd.
 func walkActivePrefix(ctx context.Context, fs FS, p string, seq int, activeEnd, maxSize int64, ciph *xaesCipher, bufScratch *[]byte) (int, error) {
-	return walkSegmentPrefix(ctx, fs, p, seq, maxSize, activeEnd, false, ciph, bufScratch,
+	valid, _, _, err := walkSegmentPrefix(ctx, fs, p, seq, maxSize, activeEnd, false, ciph, bufScratch,
 		nil, nil, nil, nil, nil)
+	return valid, err
 }
 
 func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, exactStop int64, sealed bool, ciph *xaesCipher, bufScratch *[]byte,
 	onAppend func(appendRec, int64, uint64, uint64) error,
 	onFloor func(floorRec) error,
 	onTombstone, onSeal func(uint64) error,
-	onInstall func(installRec) error) (int, error) {
+	onInstall func(installRec) error) (int, uint64, uint64, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, 0, 0, err
 		}
 	}
 	sf, err := fs.OpenRead(p)
 	if err != nil {
-		return 0, err
+		return 0, 0, 0, err
 	}
 	defer func() { _ = sf.Close() }()
 	specBound := maxSize
+	if sealed && specBound < int64(replayChunk) {
+		specBound++
+	}
 	if !sealed && exactStop < specBound {
 		specBound = exactStop
 	}
-	specCap := int(min(max(specBound, headerLen), replayChunk))
+	specCap := int(min(max(specBound, headerLen), int64(replayChunk)))
 	var spec []byte
 	if bufScratch != nil {
 		if cap(*bufScratch) < specCap {
@@ -1122,40 +1213,63 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 	}
 	sn, err := readAtFull(sf, spec, 0)
 	if err != nil {
-		return 0, err
+		return 0, 0, 0, err
 	}
 	specEOF := sn < len(spec)
 	spec = spec[:sn]
-	magicOK := sn >= headerLen && binary.LittleEndian.Uint64(spec) == segMagic
-	if magicOK {
-		if v := binary.LittleEndian.Uint16(spec[8:]); v != formatVer && v != 0 {
-			return 0, refutedf("wal: segment %q carries unknown format version %d", p, v)
-		}
-	}
 	role := "active"
 	if sealed {
 		role = "sealed"
 	}
-	if !headerSurvives(spec[:min(sn, headerLen)], seq) {
-		return 0, refutedf("wal: bad header in %s segment %q", role, p)
+	pHdr, cls, badVer := classifySegmentHeader(spec[:min(sn, headerLen)], seq)
+	switch cls {
+	case headerUnknownVersion:
+		return 0, 0, 0, refutedf("wal: segment %q carries unknown format version %d", p, badVer)
+	case headerResidueOrBad:
+		return 0, 0, 0, refutedf("wal: bad header in %s segment %q", role, p)
+	case headerBadSegmentSize:
+		return 0, 0, 0, refutedf("wal: corrupt segment size %d in %s segment %q", pHdr.segRaw, role, p)
+	}
+	if pHdr.segSize != maxSize {
+		return 0, 0, 0, refutedf("wal: segment %q declares segment size %d, store has %d", p, pHdr.segSize, maxSize)
+	}
+	if int64(sn) > pHdr.segSize {
+		return 0, 0, 0, refutedf("wal: segment %q exceeds declared segment size %d", p, pHdr.segSize)
+	}
+	if (!specEOF || !sealed) && int64(sn) <= pHdr.segSize && pHdr.segSize < math.MaxInt64 {
+		var over [1]byte
+		on, oerr := readAtFull(sf, over[:], pHdr.segSize)
+		if oerr != nil {
+			return 0, 0, 0, oerr
+		}
+		if on > 0 {
+			return 0, 0, 0, refutedf("wal: segment %q exceeds declared segment size %d", p, pHdr.segSize)
+		}
 	}
 	if verr := verifyHeaderCipher(spec[:headerLen], ciph, p); verr != nil {
-		return 0, verr
+		return 0, 0, 0, verr
+	}
+	if !pHdr.encrypted && !pHdr.zeroIDs {
+		return 0, 0, 0, refutedf("wal: bad header in %s segment %q", role, p)
 	}
 	var sealPt, need int64
 	if sealed {
-		sealRaw := binary.LittleEndian.Uint64(spec[sealOff:])
+		sealRaw := pHdr.sealRaw
 		if sealRaw == 0 {
-			return 0, refutedf("wal: sealed segment %q carries no seal point", p)
+			return 0, 0, 0, refutedf("wal: sealed segment %q carries no seal point", p)
 		}
-		if sealRaw < headerLen || sealRaw > uint64(math.MaxInt64-recHdrLen) {
-			return 0, refutedf("wal: corrupt seal point %d in sealed segment %q", sealRaw, p)
+		if sealRaw < headerLen || sealRaw > uint64(pHdr.segSize) {
+			return 0, 0, 0, refutedf("wal: corrupt seal point %d in sealed segment %q", sealRaw, p)
 		}
 		sealPt = int64(sealRaw)
-		need = sealPt + recHdrLen
+		if sealPt <= pHdr.segSize-recHdrLen {
+			need = sealPt + recHdrLen
+		} else {
+			need = pHdr.segSize
+		}
 	} else {
-		if exactStop < headerLen {
-			return 0, refutedf("wal: corrupt active end %d in segment %q", exactStop, p)
+		if exactStop < headerLen || exactStop > pHdr.segSize {
+			return 0, 0, 0, refutedf("wal: corrupt active end %d in segment %q", exactStop, p)
 		}
 		sealPt = exactStop
 		need = exactStop
@@ -1163,7 +1277,7 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 	var fhBuf [recHdrLen]byte
 	var fh []byte
 	var valid int
-	var chain uint64
+	var chain, recCount uint64
 
 	if specEOF || int64(sn) >= need {
 		if sealed && int64(sn) > sealPt {
@@ -1171,7 +1285,7 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 		}
 		scanEnd := max(min(int64(sn), sealPt), headerLen)
 		var serr error
-		valid, chain, _, serr = scan(spec[headerLen:scanEnd], uint64(seq), 0, uint64(seq), ciph,
+		valid, chain, recCount, serr = scan(spec[headerLen:scanEnd], uint64(seq), 0, pHdr.rootSeed, ciph,
 			onAppend, onFloor, onTombstone, onSeal, onInstall)
 		if bufScratch != nil {
 			if cap(spec) <= maxRetainedScanBuf {
@@ -1181,13 +1295,13 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 			}
 		}
 		if serr != nil {
-			return 0, wrapRefutation(serr)
+			return 0, 0, 0, wrapRefutation(serr)
 		}
 		if int64(headerLen)+int64(valid) != sealPt {
 			if sealed {
-				return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+valid, sealPt)
+				return 0, 0, 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+valid, sealPt)
 			}
-			return 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+valid, sealPt)
+			return 0, 0, 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+valid, sealPt)
 		}
 	} else {
 		targetValid := sealPt - headerLen
@@ -1196,7 +1310,7 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 		work := spec[:rem0]
 		var base int64
 		var recSeq uint64
-		chain = uint64(seq)
+		chain = pHdr.rootSeed
 		eof := false
 		for base < targetValid {
 			if ctx != nil {
@@ -1204,7 +1318,7 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 					if bufScratch != nil && cap(work) > maxRetainedScanBuf {
 						*bufScratch = nil
 					}
-					return 0, err
+					return 0, 0, 0, err
 				}
 			}
 			availRec := int(min(int64(len(work)), targetValid-base))
@@ -1221,7 +1335,7 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 				if bufScratch != nil && cap(work) > maxRetainedScanBuf {
 					*bufScratch = nil
 				}
-				return 0, wrapRefutation(serr)
+				return 0, 0, 0, wrapRefutation(serr)
 			}
 			chain = sd
 			recSeq = nextSeq
@@ -1239,9 +1353,9 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 						*bufScratch = nil
 					}
 					if sealed {
-						return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+base, sealPt)
+						return 0, 0, 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+base, sealPt)
 					}
-					return 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+base, sealPt)
+					return 0, 0, 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+base, sealPt)
 				}
 			}
 			if eof {
@@ -1249,9 +1363,9 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 					*bufScratch = nil
 				}
 				if sealed {
-					return 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+base, sealPt)
+					return 0, 0, 0, refutedf("wal: corrupt record in sealed segment %q: chain stops at %d, sealed at %d", p, headerLen+base, sealPt)
 				}
-				return 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+base, sealPt)
+				return 0, 0, 0, refutedf("wal: corrupt record in active segment %q: chain stops at %d, expected %d", p, headerLen+base, sealPt)
 			}
 			want := int(min(need-fileOff, int64(replayChunk)))
 			start := len(work)
@@ -1273,7 +1387,7 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 				if bufScratch != nil && cap(work) > maxRetainedScanBuf {
 					*bufScratch = nil
 				}
-				return 0, rerr
+				return 0, 0, 0, rerr
 			}
 			if got < want || fileOff >= need {
 				eof = true
@@ -1290,17 +1404,18 @@ func walkSegmentPrefix(ctx context.Context, fs FS, p string, seq int, maxSize, e
 			}
 		}
 		valid = int(base)
+		recCount = recSeq
 	}
 	if sealed {
 		regressed, rerr := stampRegressed(ctx, sf, sealPt, chain, fh, bufScratch)
 		if rerr != nil {
-			return 0, rerr
+			return 0, 0, 0, rerr
 		}
 		if regressed {
-			return 0, refutedf("wal: sealed segment %q carries verifying records past its seal point %d", p, sealPt)
+			return 0, 0, 0, refutedf("wal: sealed segment %q carries verifying records past its seal point %d", p, sealPt)
 		}
 	}
-	return valid, nil
+	return valid, chain, recCount, nil
 }
 
 func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ciph *xaesCipher, fill bool, admitLimit int64, bufScratch *[]byte, sc *segScan) *segScan {
@@ -1312,7 +1427,7 @@ func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ci
 	if fill && admitLimit > 0 {
 		payChunkCap = int(min(int64(maxStreamSlabCap), max(admitLimit, int64(inlineCacheSlabLimit))))
 	}
-	valid, err := walkSealed(ctx, fs, p, seq, maxSize, ciph, bufScratch,
+	valid, chain, recCount, err := walkSegmentPrefix(ctx, fs, p, seq, maxSize, 0, true, ciph, bufScratch,
 		func(r appendRec, off int64, seed, recSeq uint64) error {
 			// Detach from the scan buffer: payloads survive only for
 			// batches admitted by the tail cache, whereas non-cached segments
@@ -1377,6 +1492,8 @@ func scanSealed(ctx context.Context, fs FS, p string, seq int, maxSize int64, ci
 		return sc
 	}
 	sc.valid = valid
+	sc.chain = chain
+	sc.recCount = recCount
 	return sc
 }
 
@@ -1482,10 +1599,9 @@ func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map
 	if hasKey {
 		defer clear(keyVal[:])
 	}
-	if o.SegmentSize == 0 {
-		o.SegmentSize = DefaultSegmentSize
-	} else if o.SegmentSize < MinSegmentSize {
-		return nil, nil, nil, fmt.Errorf("wal: Options.SegmentSize (%d) must be 0 (default %d) or at least %d bytes", o.SegmentSize, DefaultSegmentSize, MinSegmentSize)
+	requestedSegSize := o.SegmentSize
+	if requestedSegSize != 0 && requestedSegSize < MinSegmentSize {
+		return nil, nil, nil, fmt.Errorf("wal: Options.SegmentSize (%d) must be 0 (default %d) or at least %d bytes", requestedSegSize, DefaultSegmentSize, MinSegmentSize)
 	}
 	o.FS = applyNoFullFsync(o.FS, o.NoFullFsync)
 	if err := o.FS.MkdirAll(dir); err != nil {
@@ -1527,7 +1643,7 @@ func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map
 		dir:           dir,
 		cleanDir:      filepath.Clean(dir),
 		dirf:          dirf,
-		maxSize:       o.SegmentSize,
+		maxSize:       requestedSegSize,
 		pipe:          o.Pipe,
 		syncWindow:    o.SyncWindow,
 		poolDepth:     o.PoolDepth,
@@ -1572,14 +1688,8 @@ func open(ctx context.Context, dir string, o Options) (sg *segments, cellsRS map
 		}
 	}
 	s.sp.cond = sync.NewCond(&s.sp.mu)
-	// Stale spares from a previous life have unknown warmth and are rebuilt.
-	if stale, err := o.FS.Glob(filepath.Join(dir, "*.spare")); err == nil {
-		for _, sp := range stale {
-			_ = o.FS.Remove(sp)
-		}
-	}
 
-	cellsRS, adopted, cipherEstablished, _, err := s.replay(ctx, ix, cacheBytes, hasKey, keyVal, false)
+	cellsRS, adopted, cipherEstablished, _, err := s.replay(ctx, ix, cacheBytes, requestedSegSize, hasKey, keyVal, false)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1649,16 +1759,12 @@ func inspect(ctx context.Context, dir string, o Options) (Summary, error) {
 	if fsys == nil {
 		fsys = osFS{}
 	}
-	scanMaxSize := o.SegmentSize
-	if scanMaxSize == 0 {
-		scanMaxSize = replayChunk
-	}
 	ix := newIndex(dir, 0, fsys)
 	s := &segments{
 		fs:       fsys,
 		dir:      dir,
 		cleanDir: filepath.Clean(dir),
-		maxSize:  scanMaxSize,
+		maxSize:  o.SegmentSize,
 		epoch:    time.Now().Add(-time.Nanosecond),
 		streams:  map[uint64]*streamState{},
 	}
@@ -1670,7 +1776,7 @@ func inspect(ctx context.Context, dir string, o Options) (Summary, error) {
 			s.cipher.zero()
 		}
 	}()
-	cellsRS, _, _, tornTail, err := s.replay(ctx, ix, 0, hasKey, keyVal, true)
+	cellsRS, _, _, tornTail, err := s.replay(ctx, ix, 0, o.SegmentSize, hasKey, keyVal, true)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -1715,11 +1821,54 @@ func inspect(ctx context.Context, dir string, o Options) (Summary, error) {
 	}, nil
 }
 
+type adoptedFinal struct {
+	path     string
+	seq      int
+	meta     *segMeta
+	valid    int
+	chain    uint64
+	recCount uint64
+}
+
+func probeExactPoolSize(fsys FS, path string, wantSize int64) (ok, exists bool, err error) {
+	pf, oerr := fsys.OpenRead(path)
+	if oerr != nil {
+		if errors.Is(oerr, fs.ErrNotExist) {
+			return false, false, nil
+		}
+		return false, false, oerr
+	}
+	defer func() { _ = pf.Close() }()
+	var b [1]byte
+	n1, rerr := readAtFull(pf, b[:], wantSize-1)
+	if rerr != nil {
+		return false, true, rerr
+	}
+	if n1 != 1 {
+		return false, true, nil
+	}
+	if wantSize < math.MaxInt64 {
+		n2, rerr2 := readAtFull(pf, b[:], wantSize)
+		if rerr2 != nil {
+			return false, true, rerr2
+		}
+		if n2 != 0 {
+			return false, true, nil
+		}
+	}
+	return true, true, nil
+}
+
 // replay scans and folds existing segments in s.dir into s, ix, and cellsRS.
 // When readOnly is true (Inspect), replay performs only Glob and OpenRead
 // operations — never removing residue files, opening segment write handles,
 // writing adoption marks, sealing segments, or syncing directory handles.
-func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasKey bool, keyVal [xaesKeySize]byte, readOnly bool) (cellsRS map[uint64]replayCell, adopted, cipherEstablished, tornTail bool, err error) {
+// On Open (!readOnly), all directory and segment mutations (stale-spare
+// removal, final-residue discard, colliding/unusable/excess .pool cleanup, and
+// final-segment adoption or no-room seal) are deferred until after all segment
+// headers, physical sizes, chains, payloads, provider contiguity, SegmentSize
+// matching, and sequence bounds have passed validation.
+func (s *segments) replay(ctx context.Context, ix *index, cacheBytes, requestedSegSize int64, hasKey bool, keyVal [xaesKeySize]byte, readOnly bool) (cellsRS map[uint64]replayCell, adopted, cipherEstablished, tornTail bool, err error) {
 	defer clear(keyVal[:])
 	if err := ctx.Err(); err != nil {
 		return nil, false, false, false, err
@@ -1729,19 +1878,19 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 		return nil, false, false, false, err
 	}
 	sort.Strings(pool)
-	s.pool = pool
 	// The seq watermark MUST cover pool origins, not just .seg files: a
 	// crash after the crash-residue discard durably removes the highest
 	// .seg before its replacement exists, and a pool file renamed back
-	// onto its own old seq would reuse its old epoch — the old life's
-	// chain would verify and resurrect reclaimed records.
+	// onto its own old seq would reuse its old epoch.
+	poolSeqs := make([]int, len(pool))
 	prevPoolSeq := 0
-	for _, pp := range pool {
+	for i, pp := range pool {
 		pseq, perr := parseCanonicalSeqFile(pp, ".pool")
 		if perr != nil || pseq <= prevPoolSeq {
 			return nil, false, false, false, refutedf("wal: bad pool name %q", pp)
 		}
 		prevPoolSeq = pseq
+		poolSeqs[i] = pseq
 		if pseq > s.seq {
 			s.seq = pseq
 		}
@@ -1769,47 +1918,20 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 	}
 
 	cellsRS = map[uint64]replayCell{}
-	// Replay-time cache fill, bounded to the tail the budget can keep:
-	// the catch-up scan that follows recovery reads exactly the bytes
-	// replay just verified, and without the fill every stream's cold
-	// scan re-reads and re-hashes the whole interleaved tail — total
-	// work streams x bytes. Only the last budget-worth of segments
-	// fill, and fallocated size bounds live size, so the window over-
-	// admits up to one segment's worth and FIFO eviction trims —
-	// transient copy churn is bounded by the window plus one segment,
-	// never the log. The window counts only segments that will
-	// survive the residue judgment: a final segment about to be
-	// discarded must not occupy the tail slot, or the crash
-	// that discarded it would also leave the catch-up cold — one
-	// header peek decides.
-	fillFrom := 0
-	if cacheBytes > 0 {
-		survivors := len(paths)
-		if n := len(paths); n > 0 {
-			if pf, perr := s.fs.OpenRead(paths[n-1]); perr == nil {
-				var hdr [headerLen]byte
-				hn, _ := readAtFull(pf, hdr[:], 0)
-				_ = pf.Close()
-				if !headerSurvives(hdr[:hn], seqs[n-1]) {
-					survivors--
-				}
-			}
-		}
-		fillFrom = survivors - int(cacheBytes/s.maxSize) - 1
-	}
+	var (
+		hasSurvivor        bool
+		diskSegSize        int64
+		finalResiduePath   string
+		finalAdopt         *adoptedFinal
+		lastSealedChain    uint64
+		lastSealedRecCount uint64
+	)
 
 	// Sealed segments scan in parallel — every chain is independently
-	// seeded by its seq, so verification needs nothing from its
-	// neighbors and workers only read and buffer. Admission is WINDOWED:
-	// a worker launches only when fewer than GOMAXPROCS segments sit
-	// buffered ahead of the applier, and the applier folds each
-	// segment's ops the moment its turn arrives — memory rides at a
-	// window of segments' fold ops plus the running workers' read
-	// buffers, never the whole log's. Folds still apply strictly in
-	// seq order and the lowest-seq refusal wins
-	// regardless of completion order. A worker panic (a parser bug —
-	// none is reachable today) translates to that segment's refusal:
-	// corruption never panics the open.
+	// seeded by its header's (chain_seed, epoch), so verification needs
+	// nothing from its neighbors and workers only read and buffer.
+	// Establish store identity (diskSegSize and cipher) from paths[0]
+	// first so fillFrom and worker buffers size against diskSegSize.
 	nSealed := max(len(paths)-1, 0)
 	if nSealed > 0 {
 		sf0, oerr := s.fs.OpenRead(paths[0])
@@ -1818,26 +1940,71 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 		}
 		var hdr0 [headerLen]byte
 		hn0, rerr := readAtFull(sf0, hdr0[:], 0)
-		_ = sf0.Close()
 		if rerr != nil {
+			_ = sf0.Close()
 			return nil, false, false, false, rerr
 		}
-		if hn0 >= headerLen && binary.LittleEndian.Uint64(hdr0[:]) == segMagic {
-			if v := binary.LittleEndian.Uint16(hdr0[8:]); v != formatVer && v != 0 {
-				return nil, false, false, false, refutedf("wal: segment %q carries unknown format version %d", paths[0], v)
+		pHdr0, cls0, badVer0 := classifySegmentHeader(hdr0[:hn0], seqs[0])
+		switch cls0 {
+		case headerUnknownVersion:
+			_ = sf0.Close()
+			return nil, false, false, false, refutedf("wal: segment %q carries unknown format version %d", paths[0], badVer0)
+		case headerResidueOrBad:
+			_ = sf0.Close()
+			return nil, false, false, false, refutedf("wal: bad header in sealed segment %q", paths[0])
+		case headerBadSegmentSize:
+			_ = sf0.Close()
+			return nil, false, false, false, refutedf("wal: corrupt segment size %d in sealed segment %q", pHdr0.segRaw, paths[0])
+		}
+		if pHdr0.segSize < math.MaxInt64 {
+			var over0 [1]byte
+			on0, oerr0 := readAtFull(sf0, over0[:], pHdr0.segSize)
+			if oerr0 != nil {
+				_ = sf0.Close()
+				return nil, false, false, false, oerr0
+			}
+			if on0 > 0 {
+				_ = sf0.Close()
+				return nil, false, false, false, refutedf("wal: segment %q exceeds declared segment size %d", paths[0], pHdr0.segSize)
 			}
 		}
-		if !headerSurvives(hdr0[:hn0], seqs[0]) {
-			return nil, false, false, false, refutedf("wal: bad header in sealed segment %q", paths[0])
-		}
+		_ = sf0.Close()
 		ciph, cerr := establishCipherFromHeader(hdr0[:], hasKey, keyVal, paths[0])
 		if cerr != nil {
 			return nil, false, false, false, cerr
 		}
+		if !pHdr0.encrypted && !pHdr0.zeroIDs {
+			return nil, false, false, false, refutedf("wal: bad header in sealed segment %q", paths[0])
+		}
 		s.cipher = ciph
 		ix.cipher = ciph
 		cipherEstablished = true
+		diskSegSize = pHdr0.segSize
+		s.maxSize = diskSegSize
+		hasSurvivor = true
 	}
+
+	// Replay-time cache fill, bounded to the tail the budget can keep:
+	// when nSealed == 0, at most one segment exists and always sits inside
+	// the tail window; when nSealed > 0, s.maxSize is already diskSegSize
+	// and one header peek excludes a final residue segment from occupying
+	// a tail slot.
+	fillFrom := 0
+	if cacheBytes > 0 && nSealed > 0 {
+		survivors := len(paths)
+		n := len(paths)
+		if pf, perr := s.fs.OpenRead(paths[n-1]); perr == nil {
+			var hdr [headerLen]byte
+			hn, _ := readAtFull(pf, hdr[:], 0)
+			_ = pf.Close()
+			pHdr, cls, _ := classifySegmentHeader(hdr[:hn], seqs[n-1])
+			if cls == headerResidueOrBad || (cls == headerOK && s.cipher == nil && !pHdr.encrypted && !pHdr.zeroIDs) {
+				survivors--
+			}
+		}
+		fillFrom = survivors - int(min(cacheBytes/s.maxSize, int64(survivors))) - 1
+	}
+
 	admitLimit := cacheAdmitLimit(cacheBytes)
 	var scanBufPool sync.Pool
 	if nSealed > 0 {
@@ -1855,8 +2022,12 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 		defer wg.Wait()
 		cancel := make(chan struct{})
 		defer close(cancel)
+		bufCap := int(replayChunk)
+		if s.maxSize < int64(replayChunk) {
+			bufCap = int(s.maxSize + 1)
+		}
 		scanBufPool.New = func() any {
-			b := make([]byte, 0, min(s.maxSize, replayChunk))
+			b := make([]byte, 0, bufCap)
 			return &b
 		}
 		var segScanPool sync.Pool
@@ -1928,6 +2099,10 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 			meta.size = int64(headerLen + sc.valid)
 			s.liveBytes.Add(meta.size)
 			s.sealed = append(s.sealed, meta)
+			if i == nSealed-1 {
+				lastSealedChain = sc.chain
+				lastSealedRecCount = sc.recCount
+			}
 			scans[i] = nil // free the ops before admitting the next worker
 			if cap(sc.ops) <= 65536 && cap(sc.entsSlab) <= 65536 {
 				clear(sc.ops)
@@ -1935,6 +2110,8 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 				clear(sc.entsSlab)
 				sc.entsSlab = sc.entsSlab[:0]
 				sc.valid = 0
+				sc.chain = 0
+				sc.recCount = 0
 				sc.err = nil
 				segScanPool.Put(sc)
 			}
@@ -1942,9 +2119,9 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 		}
 	}
 
-	// The final segment runs sequentially: its judgment can mutate the
-	// directory (residue discard) and its adoption takes the write
-	// handle (unless readOnly is true).
+	// The final segment runs sequentially: scan and classify strictly
+	// read-only first; any residue removal or adoption write waits until
+	// whole-log validation and SegmentSize matching succeed.
 	if n := len(paths); n > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, false, false, false, err
@@ -1955,10 +2132,10 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 		if err != nil {
 			return nil, false, false, false, err
 		}
-		// One speculative read serves header, prefix, and — for
-		// segments up to replayChunk — the whole record area in a
-		// single syscall. Reuse a sealed worker's scan buffer when available.
-		specCap := int(min(s.maxSize, replayChunk))
+		specCap := int(replayChunk)
+		if hasSurvivor && diskSegSize < int64(replayChunk) {
+			specCap = int(diskSegSize + 1)
+		}
 		var spec []byte
 		if nSealed > 0 {
 			bp := scanBufPool.Get().(*[]byte)
@@ -1976,52 +2153,77 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 		}
 		specEOF := sn < len(spec)
 		spec = spec[:sn]
-		magicOK := sn >= headerLen && binary.LittleEndian.Uint64(spec) == segMagic
-		if magicOK {
-			// A newer format's segment refuses at ANY position, final
-			// included — the magic is version-invariant, so destroying it
-			// could erase the very records whose refusal semantics the
-			// version bump protects. Version 0 is the one exception:
-			// reserved-invalid in EVERY generation (versions start at 1),
-			// it is producible only by a header write torn at exactly the
-			// magic/version boundary — rotation residue under any format,
-			// never acked — so it falls to the residue rules below.
-			if v := binary.LittleEndian.Uint16(spec[8:]); v != formatVer && v != 0 {
-				_ = sf.Close()
-				return nil, false, false, false, refutedf("wal: segment %q carries unknown format version %d", p, v)
-			}
-		}
-		if !headerSurvives(spec[:min(sn, headerLen)], seq) {
-			// Rotation-crash residue: discard on Open,
-			// or ignore zero-write with TornTail=true on Inspect.
+		pHdr, cls, badVer := classifySegmentHeader(spec[:min(sn, headerLen)], seq)
+		switch cls {
+		case headerUnknownVersion:
+			_ = sf.Close()
+			return nil, false, false, false, refutedf("wal: segment %q carries unknown format version %d", p, badVer)
+		case headerBadSegmentSize:
+			_ = sf.Close()
+			return nil, false, false, false, refutedf("wal: corrupt segment size %d in final segment %q", pHdr.segRaw, p)
+		case headerResidueOrBad:
 			_ = sf.Close()
 			tornTail = true
-			if !readOnly {
-				if err := s.fs.Remove(p); err != nil {
-					return nil, false, false, false, err
+			finalResiduePath = p
+		case headerOK:
+			if hasSurvivor && pHdr.segSize != diskSegSize {
+				_ = sf.Close()
+				return nil, false, false, false, refutedf("wal: segment %q declares segment size %d, store has %d", p, pHdr.segSize, diskSegSize)
+			}
+			if int64(sn) > pHdr.segSize {
+				_ = sf.Close()
+				return nil, false, false, false, refutedf("wal: segment %q exceeds declared segment size %d", p, pHdr.segSize)
+			}
+			if !specEOF && int64(sn) <= pHdr.segSize && pHdr.segSize < math.MaxInt64 {
+				var over [1]byte
+				on, oerr := readAtFull(sf, over[:], pHdr.segSize)
+				if oerr != nil {
+					_ = sf.Close()
+					return nil, false, false, false, oerr
 				}
-				if err := s.syncDir(s.dirf); err != nil {
-					return nil, false, false, false, err
+				if on > 0 {
+					_ = sf.Close()
+					return nil, false, false, false, refutedf("wal: segment %q exceeds declared segment size %d", p, pHdr.segSize)
 				}
 			}
-		} else {
 			if !cipherEstablished {
 				ciph, cerr := establishCipherFromHeader(spec[:headerLen], hasKey, keyVal, p)
 				if cerr != nil {
 					_ = sf.Close()
 					return nil, false, false, false, cerr
 				}
+				if !pHdr.encrypted && !pHdr.zeroIDs {
+					// Unencrypted store with non-zero reserved ID bytes on its
+					// final segment: rotation-crash residue / final-header rot.
+					_ = sf.Close()
+					tornTail = true
+					finalResiduePath = p
+					break
+				}
 				s.cipher = ciph
 				ix.cipher = ciph
 				cipherEstablished = true
-			} else if verr := verifyHeaderCipher(spec[:headerLen], s.cipher, p); verr != nil {
-				_ = sf.Close()
-				return nil, false, false, false, verr
+			} else {
+				if verr := verifyHeaderCipher(spec[:headerLen], s.cipher, p); verr != nil {
+					_ = sf.Close()
+					return nil, false, false, false, verr
+				}
+				if !pHdr.encrypted && !pHdr.zeroIDs {
+					_ = sf.Close()
+					tornTail = true
+					finalResiduePath = p
+					break
+				}
+			}
+			if !hasSurvivor {
+				diskSegSize = pHdr.segSize
+				s.maxSize = diskSegSize
+				hasSurvivor = true
 			}
 			meta := newSegMeta(seq, p)
 			var chain, recCount uint64
 			var valid int
-			valid, chain, recCount, tornTail, err = scanFinal(ctx, sf, uint64(seq), uint64(seq), s.cipher, spec[headerLen:], specEOF,
+			valid, chain, recCount, tornTail, err = scanFinal(ctx, sf, uint64(seq), pHdr.rootSeed, s.cipher, spec[headerLen:], specEOF,
 				func(r appendRec, off int64, seed, recSeq uint64) error {
 					op := segOp{
 						kind:    'a',
@@ -2059,89 +2261,20 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 					applyOp(s, ix, cellsRS, meta, seq, fillCache, admitLimit, false, nil, segOp{kind: 'i', stream: r.stream, seed: r.index, recSeq: r.epoch, meta: r.meta})
 					return nil
 				})
+			_ = sf.Close()
 			if err != nil {
-				_ = sf.Close()
 				return nil, false, false, false, err
 			}
-			if readOnly {
-				_ = sf.Close()
-			} else {
-				// Adoption: the final segment IS the
-				// active segment — appends resume at the chain stop under
-				// the replayed chain value. Bytes above the stop were never
-				// acked, and the adoption mark below is what makes them dead
-				// (same chain root, same offsets — without the divergence a
-				// byte-identical backfill could revalidate them). The
-				// segment seals once, at its eventual rotation, while its stamp
-				// stays untrusted until then. The
-				// replayed meta carries the segment's stream footprints,
-				// exactly as live writes would have accrued them.
-				wf, werr := s.fs.OpenWrite(p)
-				if werr != nil {
-					_ = sf.Close()
-					return nil, false, false, false, werr
-				}
-				s.setActiveFileLocked(wf)
-				s.size = int64(headerLen + valid)
-				s.chain = chain
-				s.recCount = recCount
-				s.active = meta
-				adopted = true
-				// Persist the new chain seed before allowing even a lazy
-				// write. Otherwise a crash can lose the mark but keep a
-				// suffix that completes a torn record from the prior life.
-				var nb [8]byte
-				if _, rerr := rand.Read(nb[:]); rerr != nil {
-					_ = sf.Close()
-					_ = s.f.Close()
-					s.setActiveFileLocked(nil)
-					return nil, false, false, false, fmt.Errorf("wal: adoption nonce: %w", rerr)
-				}
-				markCap := controlWireLen(s.cipher != nil)
-				markBuf := adoptPayload(make([]byte, recHdrLen, markCap), binary.LittleEndian.Uint64(nb[:]))
-				if s.cipher != nil {
-					var serr error
-					markBuf, serr = s.cipher.sealRecord(markBuf[:recHdrLen], markBuf[recHdrLen:], uint64(seq), s.recCount)
-					if serr != nil {
-						_ = sf.Close()
-						_ = s.f.Close()
-						s.setActiveFileLocked(nil)
-						return nil, false, false, false, serr
-					}
-				}
-				mark, d := sealFrame(markBuf, 0, s.chain)
-				if s.size+int64(len(mark)) > s.maxSize {
-					// No room for the mark: seal now, exactly as rotation
-					// would — stamp, flush, close — and fall through to
-					// fresh provisioning, ensuring the successor's dirent fsync
-					// happens strictly after this flush (rotation order).
-					werr := s.stampSeal()
-					cerr := s.f.Close()
-					s.setActiveFileLocked(nil)
-					if werr == nil {
-						werr = cerr
-					}
-					if werr != nil {
-						_ = sf.Close()
-						return nil, false, false, false, werr
-					}
-					s.sealed = append(s.sealed, meta)
-					adopted = false
-				} else {
-					if werr := s.writeBoundary(mark, s.size); werr != nil {
-						_ = sf.Close()
-						_ = s.f.Close()
-						s.setActiveFileLocked(nil)
-						return nil, false, false, false, werr
-					}
-					s.size += int64(len(mark))
-					s.chain = d
-					s.recCount++
-					s.liveBytes.Add(int64(len(mark)))
-				}
-				_ = sf.Close()
-				meta.size = int64(headerLen + valid)
-				s.liveBytes.Add(meta.size)
+			if int64(headerLen)+int64(valid) > pHdr.segSize {
+				return nil, false, false, false, refutedf("wal: final segment %q chain stop %d exceeds segment size %d", p, headerLen+valid, pHdr.segSize)
+			}
+			finalAdopt = &adoptedFinal{
+				path:     p,
+				seq:      seq,
+				meta:     meta,
+				valid:    valid,
+				chain:    chain,
+				recCount: recCount,
 			}
 		}
 	}
@@ -2149,33 +2282,177 @@ func (s *segments) replay(ctx context.Context, ix *index, cacheBytes int64, hasK
 	// The contradiction judgment, after the whole replay: every
 	// stream's live window must be contiguously provided.
 	if err := ix.validate(); err != nil {
-		if s.f != nil {
-			_ = s.f.Close() // the adopted active segment's write handle
-			s.setActiveFileLocked(nil)
-		}
 		return nil, false, false, false, err
 	}
-	// Trim any pre-existing .pool files exceeding the configured PoolDepth
-	// after establishing the seq watermark and validating the log.
-	if !readOnly && len(s.pool) > s.poolDepth {
-		excess := len(s.pool) - s.poolDepth
-		for _, pp := range s.pool[:excess] {
-			if rerr := s.fs.Remove(pp); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-				if s.f != nil {
-					_ = s.f.Close()
-					s.setActiveFileLocked(nil)
-				}
-				return nil, false, false, false, rerr
-			}
+
+	if hasSurvivor {
+		if requestedSegSize > 0 && requestedSegSize != diskSegSize {
+			return nil, false, false, false, fmt.Errorf("%w: requested %d, store has %d", ErrSegmentSizeMismatch, requestedSegSize, diskSegSize)
 		}
-		s.pool = append([]string(nil), s.pool[excess:]...)
-		if derr := s.syncDir(s.dirf); derr != nil {
-			if s.f != nil {
-				_ = s.f.Close()
-				s.setActiveFileLocked(nil)
+		s.maxSize = diskSegSize
+	} else {
+		if requestedSegSize > 0 {
+			s.maxSize = requestedSegSize
+		} else {
+			s.maxSize = DefaultSegmentSize
+		}
+	}
+
+	if readOnly {
+		return cellsRS, false, cipherEstablished, tornTail, nil
+	}
+	if finalAdopt == nil && s.seq >= maxSegSeq {
+		if len(s.sealed) == 0 {
+			return nil, false, false, false, ErrSequenceExhausted
+		}
+		// Rotation to maxSegSeq crashed before persisting maxSegSeq.seg's
+		// header: once finalResiduePath is unlinked below, the preceding sealed
+		// segment becomes the final .seg file on disk and is adopted in place
+		// so acknowledged durable records remain recoverable.
+		last := s.sealed[len(s.sealed)-1]
+		s.sealed = s.sealed[:len(s.sealed)-1]
+		s.liveBytes.Add(-last.size)
+		finalAdopt = &adoptedFinal{
+			path:     last.path,
+			seq:      last.seq,
+			meta:     last,
+			valid:    int(last.size - headerLen),
+			chain:    lastSealedChain,
+			recCount: lastSealedRecCount,
+		}
+	}
+
+	// Validation succeeded: apply directory cleanup and adoption mutations.
+	if stale, gerr := s.fs.Glob(filepath.Join(s.dir, "*.spare")); gerr == nil {
+		for _, sp := range stale {
+			_ = s.fs.Remove(sp)
+		}
+	}
+
+	needDirSync := false
+	if finalResiduePath != "" {
+		if err := s.fs.Remove(finalResiduePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, false, false, false, err
+		}
+		needDirSync = true
+	}
+
+	if len(pool) > 0 {
+		survivingSeqs := make(map[int]struct{}, len(s.sealed)+1)
+		for _, sm := range s.sealed {
+			survivingSeqs[sm.seq] = struct{}{}
+		}
+		if finalAdopt != nil {
+			survivingSeqs[finalAdopt.seq] = struct{}{}
+		}
+		keptRev := make([]string, 0, min(len(pool), s.poolDepth))
+		for k := len(pool) - 1; k >= 0; k-- {
+			pp, pseq := pool[k], poolSeqs[k]
+			_, collides := survivingSeqs[pseq]
+			if collides || len(keptRev) >= s.poolDepth {
+				if rerr := s.fs.Remove(pp); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+					return nil, false, false, false, rerr
+				}
+				needDirSync = true
+				continue
 			}
+			sizeOK, exists, perr := probeExactPoolSize(s.fs, pp, s.maxSize)
+			if perr != nil {
+				return nil, false, false, false, perr
+			}
+			if !exists {
+				continue
+			}
+			if !sizeOK {
+				if rerr := s.fs.Remove(pp); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+					return nil, false, false, false, rerr
+				}
+				needDirSync = true
+				continue
+			}
+			keptRev = append(keptRev, pp)
+		}
+		for l, r := 0, len(keptRev)-1; l < r; l, r = l+1, r-1 {
+			keptRev[l], keptRev[r] = keptRev[r], keptRev[l]
+		}
+		s.pool = keptRev
+	}
+
+	if needDirSync {
+		if derr := s.syncDir(s.dirf); derr != nil {
 			return nil, false, false, false, derr
 		}
+	}
+
+	if finalAdopt != nil {
+		// Adoption: the final segment IS the active segment — appends resume
+		// at the chain stop under the replayed chain value. Bytes above the
+		// stop were never acked, and the adoption mark below makes them dead.
+		wf, werr := s.fs.OpenWrite(finalAdopt.path)
+		if werr != nil {
+			return nil, false, false, false, werr
+		}
+		s.setActiveFileLocked(wf)
+		s.size = int64(headerLen + finalAdopt.valid)
+		s.chain = finalAdopt.chain
+		s.recCount = finalAdopt.recCount
+		s.active = finalAdopt.meta
+		adopted = true
+
+		var nb [8]byte
+		if _, rerr := rand.Read(nb[:]); rerr != nil {
+			_ = s.f.Close()
+			s.setActiveFileLocked(nil)
+			return nil, false, false, false, fmt.Errorf("wal: adoption nonce: %w", rerr)
+		}
+		markCap := controlWireLen(s.cipher != nil)
+		markBuf := adoptPayload(make([]byte, recHdrLen, markCap), binary.LittleEndian.Uint64(nb[:]))
+		if s.cipher != nil {
+			var serr error
+			markBuf, serr = s.cipher.sealRecord(markBuf[:recHdrLen], markBuf[recHdrLen:], uint64(finalAdopt.seq), s.recCount)
+			if serr != nil {
+				_ = s.f.Close()
+				s.setActiveFileLocked(nil)
+				return nil, false, false, false, serr
+			}
+		}
+		mark, d := sealFrame(markBuf, 0, s.chain)
+		if int64(len(mark)) > s.maxSize-s.size {
+			if s.seq >= maxSegSeq {
+				// Terminal sequence ceiling reached with fewer bytes left than
+				// the shortest legal record frame: retain the verified segment
+				// active and unmarked for reads, scans, scrub, and close while
+				// every future write refuses rotation with ErrSequenceExhausted.
+			} else {
+				// No room for the mark: seal now, exactly as rotation would —
+				// stamp, flush, close — and fall through to fresh provisioning,
+				// ensuring the successor's dirent fsync happens strictly after
+				// this flush (rotation order).
+				werr := s.stampSeal()
+				cerr := s.f.Close()
+				s.setActiveFileLocked(nil)
+				if werr == nil {
+					werr = cerr
+				}
+				if werr != nil {
+					return nil, false, false, false, werr
+				}
+				s.sealed = append(s.sealed, finalAdopt.meta)
+				adopted = false
+			}
+		} else {
+			if werr := s.writeBoundary(mark, s.size); werr != nil {
+				_ = s.f.Close()
+				s.setActiveFileLocked(nil)
+				return nil, false, false, false, werr
+			}
+			s.size += int64(len(mark))
+			s.chain = d
+			s.recCount++
+			s.liveBytes.Add(int64(len(mark)))
+		}
+		finalAdopt.meta.size = int64(headerLen + finalAdopt.valid)
+		s.liveBytes.Add(finalAdopt.meta.size)
 	}
 	return cellsRS, adopted, cipherEstablished, tornTail, nil
 }
@@ -2281,6 +2558,9 @@ func (s *segments) rotateLocked() error {
 }
 
 func (s *segments) rotateWithContextLocked(ctx context.Context) error {
+	if s.seq >= maxSegSeq {
+		return ErrSequenceExhausted
+	}
 	fail := func(err error) error {
 		if s.f == nil {
 			s.vectoredHint.Store(false)
@@ -2288,6 +2568,11 @@ func (s *segments) rotateWithContextLocked(ctx context.Context) error {
 		s.poison(err)
 		return err
 	}
+	var seedBytes [8]byte
+	if _, err := rand.Read(seedBytes[:]); err != nil {
+		return fail(fmt.Errorf("wal: segment chain seed: %w", err))
+	}
+	chainSeed := binary.LittleEndian.Uint64(seedBytes[:])
 	if s.f != nil {
 		if err := s.waitForFlushLocked(); err != nil {
 			return err
@@ -2322,14 +2607,14 @@ func (s *segments) rotateWithContextLocked(ctx context.Context) error {
 	s.seq++
 	path := segFilePath(s.cleanDir, s.seq)
 	var f File
-	recycled := byte(0)
+	recycled := false
 	// leg is which path served this rotation, counted at the SUCCESS
 	// point below together with rotations, so the identity Rotations ==
 	// Recycles + PrewarmServed + WarmStalls holds unconditionally — a
 	// failed (poisoning) rotation counts nowhere.
 	var leg *atomic.Int64
 	if n := len(s.pool); n > 0 {
-		recycled = 1
+		recycled = true
 		leg = &s.recycles
 		src := s.pool[n-1]
 		s.pool = s.pool[:n-1]
@@ -2363,22 +2648,14 @@ func (s *segments) rotateWithContextLocked(ctx context.Context) error {
 		return fail(err)
 	}
 	var hdr [headerLen]byte
-	binary.LittleEndian.PutUint64(hdr[:], segMagic)
-	binary.LittleEndian.PutUint16(hdr[8:], formatVer)
-	hdr[10] = recycled
-	if s.cipher != nil {
-		hdr[11] = 1
-		copy(hdr[walIDOff:walIDOff+xaesWalIDSize], s.cipher.walID[:])
-		copy(hdr[keyCheckOff:keyCheckOff+xaesKeyCheckSize], s.cipher.keyCheck[:])
-	}
-	binary.LittleEndian.PutUint64(hdr[epochOff:], uint64(s.seq))
+	encodeSegmentHeader(&hdr, recycled, s.cipher, chainSeed, s.maxSize, uint64(s.seq))
 	if _, err := f.WriteAt(hdr[:], 0); err != nil {
 		_ = f.Close()
 		return fail(err)
 	}
 	s.setActiveFileLocked(f)
 	s.size = headerLen
-	s.chain = uint64(s.seq)
+	s.chain = initialChainSeed(chainSeed, uint64(s.seq))
 	s.recCount = 0
 	s.active = newSegMeta(s.seq, path)
 	s.liveBytes.Add(headerLen)
@@ -2625,7 +2902,7 @@ func (s *segments) precheckAndRotateLocked(wireLen int64) error {
 	if wireLen > s.maxRecordWireLen() {
 		return ErrRecordTooLarge
 	}
-	if s.size > headerLen && s.size+wireLen > s.maxSize {
+	if s.size > headerLen && wireLen > s.maxSize-s.size {
 		if err := s.rotateLocked(); err != nil {
 			return err
 		}
@@ -2897,15 +3174,25 @@ func (s *segments) writeBatch(rawSlab []byte, items []batchRecord) error {
 		encOver = xaesOverhead
 	}
 	maxWire := s.maxRecordWireLen()
+	simSeq := s.seq
+	simSize := s.size
 	for i := range items {
 		wlen := int64(recHdrLen+(items[i].end-items[i].off)) + encOver
 		if wlen > maxWire {
 			return ErrRecordTooLarge
 		}
+		if simSize > headerLen && wlen > s.maxSize-simSize {
+			if simSeq >= maxSegSeq {
+				return ErrSequenceExhausted
+			}
+			simSeq++
+			simSize = headerLen
+		}
+		simSize += wlen
 	}
 	for i := 0; i < len(items); {
 		w0 := int64(recHdrLen+(items[i].end-items[i].off)) + encOver
-		if s.size > headerLen && s.size+w0 > s.maxSize {
+		if s.size > headerLen && w0 > s.maxSize-s.size {
 			if err := s.rotateLocked(); err != nil {
 				return err
 			}
@@ -2914,7 +3201,7 @@ func (s *segments) writeBatch(rawSlab []byte, items []batchRecord) error {
 		j := i + 1
 		for j < len(items) {
 			wj := int64(recHdrLen+(items[j].end-items[j].off)) + encOver
-			if s.size+subWire+wj > s.maxSize || subWire+wj > maxRetainedScratch {
+			if wj > s.maxSize-s.size-subWire || wj > maxRetainedScratch-subWire {
 				break
 			}
 			subWire += wj
@@ -3344,8 +3631,8 @@ func (r *pinReport) resetForPool() {
 }
 
 // parseCanonicalSeqFile enforces the canonical %016d<suffix> directory naming
-// contract: exactly 16 ASCII decimal digits followed by
-// suffix, representing a strictly positive segment seq in [1, math.MaxInt-1].
+// contract: exactly 16 ASCII decimal digits followed by suffix, representing
+// a strictly positive segment seq in [1, maxSegSeq].
 func parseCanonicalSeqFile(path, suffix string) (int, error) {
 	base := filepath.Base(path)
 	if len(base) != 16+len(suffix) || !strings.HasSuffix(base, suffix) {
@@ -3358,7 +3645,7 @@ func parseCanonicalSeqFile(path, suffix string) (int, error) {
 		}
 	}
 	u, err := strconv.ParseUint(digits, 10, 64)
-	if err != nil || u == 0 || u > uint64(math.MaxInt-1) {
+	if err != nil || u == 0 || u > maxSegSeqUint64 {
 		return 0, fmt.Errorf("seq out of range in %q", base)
 	}
 	return int(u), nil

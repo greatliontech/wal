@@ -416,8 +416,8 @@ func TestScanLiveSameSegmentRewindsEarlyStopAndConcurrency(t *testing.T) {
 			// Cross-segment cursor guard (lr.seg != seg): place stream 1's [1..4]
 			// and superseded [5..10] at high offsets (> 40 KiB) in the older segment
 			// followed by stream 4's live entry [2], then trigger rotation on stream 1's
-			// rewind [5..8] (epoch 9) so it lands at headerLen (off=64) in the newer
-			// segment (startOff=64 < recFileOff in the older segment). Without
+			// rewind [5..8] (epoch 9) so it lands at headerLen (off=80) in the newer
+			// segment (startOff=80 < recFileOff in the older segment). Without
 			// lr.seg != seg, recFileOff < lr.startOff would be false and ScanLive
 			// would serve stale epoch-1 bytes from the older segment!
 			if err := st.Remove(1); err != nil {

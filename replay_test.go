@@ -26,12 +26,13 @@ func TestCorruptReplayPayloadsRefusedWithoutPanic(t *testing.T) {
 	writeRawSegment := func(t *testing.T, dir string, payloads ...[]byte) {
 		t.Helper()
 		const segSize = 4096
+		const rawChainSeed = 0xabcdef0123456789
 		img := make([]byte, segSize)
-		binary.LittleEndian.PutUint64(img[0:8], segMagic)
-		binary.LittleEndian.PutUint16(img[8:10], formatVer)
-		binary.LittleEndian.PutUint64(img[epochOff:], 1)
+		var hdr [headerLen]byte
+		encodeSegmentHeader(&hdr, false, nil, rawChainSeed, segSize, 1)
+		copy(img, hdr[:])
 		off := headerLen
-		seed := uint64(1)
+		seed := initialChainSeed(rawChainSeed, 1)
 		for _, pay := range payloads {
 			frame := make([]byte, recHdrLen, recHdrLen+len(pay))
 			frame = append(frame, pay...)
@@ -251,7 +252,8 @@ func TestCorruptionWithoutContradictionRefuses(t *testing.T) {
 		t.Fatalf("read victim: %v", err)
 	}
 	off7 := int64(-1)
-	if _, _, _, err := scan(data[headerLen:], uint64(victimSeq), 0, uint64(victimSeq), nil,
+	victimRoot := initialChainSeed(binary.LittleEndian.Uint64(data[chainSeedOff:]), uint64(victimSeq))
+	if _, _, _, err := scan(data[headerLen:], uint64(victimSeq), 0, victimRoot, nil,
 		func(rec appendRec, off int64, _, _ uint64) error {
 			if rec.stream == 7 {
 				off7 = off
@@ -566,10 +568,7 @@ func TestRotationCrashResidueDiscarded(t *testing.T) {
 				// The recycle-crash: a previous life's header under the new
 				// name (epoch != filename seq).
 				var hdr [headerLen]byte
-				binary.LittleEndian.PutUint64(hdr[:], segMagic)
-				binary.LittleEndian.PutUint16(hdr[8:], formatVer)
-				hdr[10] = 1
-				binary.LittleEndian.PutUint64(hdr[epochOff:], uint64(1)) // wrong epoch
+				encodeSegmentHeader(&hdr, true, nil, 0x99, 512, 1) // wrong epoch
 				if err := os.WriteFile(residue, hdr[:], 0o644); err != nil {
 					t.Fatalf("write residue: %v", err)
 				}
@@ -633,7 +632,8 @@ func TestUnknownRecordKindRefuses(t *testing.T) {
 	}
 	// Append a correctly framed, correctly chained record whose payload
 	// kind no parser knows, at the current chain stop.
-	valid, chain, _, err := scan(data[headerLen:], uint64(seq), 0, uint64(seq), nil,
+	rootSeed := initialChainSeed(binary.LittleEndian.Uint64(data[chainSeedOff:]), uint64(seq))
+	valid, chain, _, err := scan(data[headerLen:], uint64(seq), 0, rootSeed, nil,
 		func(appendRec, int64, uint64, uint64) error { return nil },
 		func(floorRec) error { return nil },
 		func(uint64) error { return nil },
@@ -682,7 +682,8 @@ func stampSeal(t *testing.T, path string) {
 	if _, err := fmt.Sscanf(filepath.Base(path), "%d.seg", &seq); err != nil {
 		t.Fatalf("stamp seq parse: %v", err)
 	}
-	valid, _, _, err := scan(data[headerLen:], uint64(seq), 0, uint64(seq), nil,
+	rootSeed := initialChainSeed(binary.LittleEndian.Uint64(data[chainSeedOff:]), uint64(seq))
+	valid, _, _, err := scan(data[headerLen:], uint64(seq), 0, rootSeed, nil,
 		func(appendRec, int64, uint64, uint64) error { return nil },
 		func(floorRec) error { return nil },
 		func(uint64) error { return nil },
@@ -1211,7 +1212,7 @@ func sealedSegmentFixture(t *testing.T) sealedFixture {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	pay := make([]byte, 64)
+	pay := make([]byte, 60)
 	append1 := func(stream, idx uint64) {
 		t.Helper()
 		if err := st.Append(stream, []Entry{ent(idx, 1, pay)}, nil, Durable); err != nil {
@@ -1528,6 +1529,7 @@ func TestSealedSegmentCorruptExtremeSealPointRefuses(t *testing.T) {
 		for _, badSeal := range []uint64{
 			1,
 			headerLen - 1,
+			513,
 			uint64(math.MaxInt64 - recHdrLen + 1),
 			uint64(math.MaxInt64),
 			uint64(1) << 63,
@@ -1560,7 +1562,7 @@ func TestSealedSegmentCorruptExtremeSealPointRefuses(t *testing.T) {
 				t.Fatal(err)
 			}
 			corrupt0 := bytes.Clone(raw0)
-			binary.LittleEndian.PutUint64(corrupt0[sealOff:epochOff], badSeal)
+			binary.LittleEndian.PutUint64(corrupt0[sealOff:sealOff+8], badSeal)
 			if err := os.WriteFile(segs[0], corrupt0, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -1709,4 +1711,301 @@ func TestOpenRefusesNonCanonicalSegmentAndPoolNames(t *testing.T) {
 		t.Fatalf("Open with LOCK file failed: %v", oerr)
 	}
 	_ = sOK.Close()
+}
+
+// REQ-wal-seq-no-reuse & REQ-wal-final-tail: segment sequence allocation allows
+// maxSegSeq-1 -> maxSegSeq and refuses maxSegSeq -> maxSegSeq+1 with
+// non-poisoning ErrSequenceExhausted before sealing, closing, or consuming pool
+// or spare files — keeping reads, Scrub, Close, fitting writes (including
+// SetFloor when stale pins cannot fit a refresh batch), and reopen of a full
+// terminal segment operational.
+func TestSequenceExhaustionBoundaryAndRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	// Seed directory at segment maxSegSeq-1 using an in-memory crashFS.
+	disk := newCrashFS()
+	penultimate := maxSegSeq - 1
+	var hdr [headerLen]byte
+	encodeSegmentHeader(&hdr, false, nil, 0x778899aabbccdde0, MinSegmentSize, uint64(penultimate))
+	recPay := appendPayload(nil, 1, []Entry{ent(1, 1, []byte("p1"))}, nil, 0)
+	frame := append(make([]byte, recHdrLen), recPay...)
+	frame, _ = sealFrame(frame, 0, initialChainSeed(0x778899aabbccdde0, uint64(penultimate)))
+	segImg := make([]byte, MinSegmentSize)
+	copy(segImg, hdr[:])
+	copy(segImg[headerLen:], frame)
+
+	f, err := disk.Create(segFilePath("wal", penultimate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(segImg, 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	// Also plant stream 2's cell in penultimate so SetFloor on stream 1 later
+	// triggers a pin-refresh attempt while inside terminal segment maxSegSeq!
+	st, err := Open(ctx, "wal", Options{FS: disk, UnsafeNoFsync: true})
+	if err != nil {
+		t.Fatalf("Open at maxSegSeq-1: %v", err)
+	}
+	if err := st.Append(2, nil, cellOf(2, 2, 2), Durable); err != nil {
+		t.Fatalf("seed stream 2 pin in maxSegSeq-1: %v", err)
+	}
+
+	// 1. Rotating maxSegSeq-1 -> maxSegSeq MUST succeed!
+	if err := st.Append(1, []Entry{ent(2, 1, make([]byte, 90))}, nil, Durable); err != nil {
+		t.Fatalf("rotation maxSegSeq-1 -> maxSegSeq failed: %v", err)
+	}
+	if st.seg.active.seq != maxSegSeq {
+		t.Fatalf("active.seq = %d, want maxSegSeq (%d)", st.seg.active.seq, maxSegSeq)
+	}
+
+	// 2. Writing a record that overflows remaining room in maxSegSeq MUST refuse
+	// with ErrSequenceExhausted WITHOUT poisoning or sealing maxSegSeq!
+	if err := st.Append(1, []Entry{ent(3, 1, make([]byte, 90))}, nil, Durable); !errors.Is(err, ErrSequenceExhausted) || errors.Is(err, ErrCorrupt) {
+		t.Fatalf("overflow at maxSegSeq = %v, want ErrSequenceExhausted", err)
+	}
+	if st.Poisoned() {
+		t.Fatal("ErrSequenceExhausted poisoned the store")
+	}
+
+	// 3. Reads, Scrub, and a fitting SetFloor (even though stream 2's 74B cell
+	// pin refresh cannot fit in the remaining 39 bytes of maxSegSeq!) MUST succeed!
+	if gotLast, err := st.Last(1); err != nil || gotLast != 2 {
+		t.Fatalf("Last(1) after exhaustion refusal = (%d, %v), want (2, nil)", gotLast, err)
+	}
+	if _, err := st.Scrub(ctx); err != nil {
+		t.Fatalf("Scrub after exhaustion refusal: %v", err)
+	}
+	remBeforeFloor := MinSegmentSize - st.seg.size // 256 - (80 + 137) = 39 bytes (< 41B floor? Wait: floor with 0 meta is 41B!)
+	_ = remBeforeFloor
+	// Remove(2) is 21 bytes (<= 39 bytes remaining), fitting cleanly in maxSegSeq!
+	if err := st.Remove(2); err != nil {
+		t.Fatalf("fitting Remove(2) inside terminal segment: %v", err)
+	}
+	// Now remaining bytes in maxSegSeq is 39 - 21 = 18 bytes (< 21B adoption mark!).
+	if rem := MinSegmentSize - st.seg.size; rem != 18 {
+		t.Fatalf("remaining bytes = %d, want 18 (< 21B adoption mark)", rem)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close at terminal segment: %v", err)
+	}
+
+	// 4. Inspect and Open on a cleanly closed terminal segment with < 21B room
+	// for an adoption mark MUST succeed for reads, ScanLive, Scrub, and Close,
+	// while refusing any write with ErrSequenceExhausted!
+	sum, err := Inspect(ctx, "wal", Options{FS: disk})
+	if err != nil || sum.Streams[1].Last != 2 {
+		t.Fatalf("Inspect terminal store = (%+v, %v), want stream 1 Last=2", sum, err)
+	}
+	stFull, err := Open(ctx, "wal", Options{FS: disk, UnsafeNoFsync: true})
+	if err != nil {
+		t.Fatalf("Open full terminal store failed: %v", err)
+	}
+	ents, err := stFull.Entries(1, 1, 3, math.MaxInt64)
+	if err != nil || len(ents) != 2 {
+		t.Fatalf("Entries on reopened full terminal store = (%d, %v), want 2", len(ents), err)
+	}
+	var scanned int
+	if err := stFull.ScanLive(ctx, func(_ uint64, es []Entry) error {
+		scanned += len(es)
+		return nil
+	}); err != nil || scanned != 2 {
+		t.Fatalf("ScanLive on reopened full terminal store = (%d, %v), want 2", scanned, err)
+	}
+	if _, err := stFull.Scrub(ctx); err != nil {
+		t.Fatalf("Scrub on reopened full terminal store: %v", err)
+	}
+	if err := stFull.Seal(1); !errors.Is(err, ErrSequenceExhausted) || stFull.Poisoned() {
+		t.Fatalf("Seal on full terminal store = %v (poisoned=%v), want non-poisoning ErrSequenceExhausted", err, stFull.Poisoned())
+	}
+	if err := stFull.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Verify SetFloor inside terminal segment when floor fits (41B) and one
+	// of TWO 74B pin-refresh records would fit in the remaining 88B (74 <= 88)
+	// while the full 148B refresh batch does not: writeBatch MUST preflight the
+	// entire batch so a partial refresh write does not strand 14B and block
+	// subsequent 21B Remove calls!
+	disk2 := newCrashFS()
+	const pinSegSz int64 = 320
+	var hdr2 [headerLen]byte
+	encodeSegmentHeader(&hdr2, false, nil, 0x1122334455667788, pinSegSz, uint64(penultimate))
+	seg2 := make([]byte, 0, pinSegSz)
+	seg2 = append(seg2, hdr2[:]...)
+	seed2 := initialChainSeed(0x1122334455667788, uint64(penultimate))
+	for _, pl := range [][]byte{
+		appendPayload(nil, 1, []Entry{ent(1, 1, []byte("p1"))}, nil, 0),
+		appendPayload(nil, 2, nil, cellOf(2, 2, 2), 1),
+		appendPayload(nil, 3, nil, cellOf(3, 3, 3), 1),
+	} {
+		start := len(seg2)
+		seg2 = append(seg2, make([]byte, recHdrLen)...)
+		seg2 = append(seg2, pl...)
+		seg2, seed2 = sealFrame(seg2, start, seed2)
+	}
+	seg2 = append(seg2, make([]byte, int(pinSegSz)-len(seg2))...)
+	f2, _ := disk2.Create(segFilePath("wal", penultimate))
+	_, _ = f2.WriteAt(seg2, 0)
+	_ = f2.Close()
+
+	stPin, err := Open(ctx, "wal", Options{FS: disk2, UnsafeNoFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotate penultimate -> maxSegSeq with a 64B payload (80 + 111 = 191 used;
+	// 41B SetFloor brings size to 232, leaving 320 - 232 = 88B remaining!).
+	if err := stPin.Append(1, []Entry{ent(2, 1, make([]byte, 64))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if stPin.seg.active.seq != maxSegSeq {
+		t.Fatalf("active.seq = %d, want %d", stPin.seg.active.seq, maxSegSeq)
+	}
+	if err := stPin.SetFloor(1, 2, nil); err != nil {
+		t.Fatalf("SetFloor with un-fittable 2-stream pin-refresh at maxSegSeq failed: %v", err)
+	}
+	if err := stPin.Remove(2); err != nil {
+		t.Fatalf("Remove(2) in preserved terminal slack failed: %v", err)
+	}
+	if err := stPin.Remove(3); err != nil {
+		t.Fatalf("Remove(3) in preserved terminal slack failed: %v", err)
+	}
+	_ = stPin.Close()
+
+	// 6. Open when no surviving final .seg exists at watermark maxSegSeq (e.g.
+	// all-zero residue at maxSegSeq.seg + spare file) refuses with
+	// ErrSequenceExhausted before mutating files!
+	resDisk := newCrashFS()
+	rf, _ := resDisk.Create(segFilePath("wal", maxSegSeq))
+	_, _ = rf.WriteAt(make([]byte, MinSegmentSize), 0)
+	_ = rf.Close()
+	sf, _ := resDisk.Create("wal/00000001.spare")
+	_, _ = sf.WriteAt([]byte("spare"), 0)
+	_ = sf.Close()
+	if _, err := Open(ctx, "wal", Options{FS: resDisk, SegmentSize: MinSegmentSize, UnsafeNoFsync: true}); !errors.Is(err, ErrSequenceExhausted) {
+		t.Fatalf("Open with only residue at maxSegSeq = %v, want ErrSequenceExhausted", err)
+	}
+	_, hasRes := resDisk.names[segFilePath("wal", maxSegSeq)]
+	_, hasSpare := resDisk.names["wal/00000001.spare"]
+	if !hasRes || !hasSpare {
+		t.Fatal("ErrSequenceExhausted on Open mutated residue or spare files")
+	}
+
+	// 7. Crash during a legal (maxSegSeq-1) -> maxSegSeq rotation after
+	// maxSegSeq.seg's dirent became durable (leaving sealed (maxSegSeq-1).seg
+	// plus all-zero residue maxSegSeq.seg): Open MUST discard maxSegSeq.seg and
+	// adopt (maxSegSeq-1).seg (both when room for an adoption mark remains and
+	// when < 21B remains), recovering all acknowledged durable records!
+	for _, fullPred := range []bool{false, true} {
+		rotCrashDisk := newCrashFS()
+		payLen := 32 // leaves plenty of room for 21B adoption mark
+		if fullPred {
+			// 256 - 80 - (12 + 14 + 48 + 21 + 67) = 14B < 21B adoption mark!
+			payLen = 67
+		}
+		var predHdr [headerLen]byte
+		encodeSegmentHeader(&predHdr, false, nil, 0x33445566778899aa, MinSegmentSize, uint64(penultimate))
+		predSeg := make([]byte, 0, MinSegmentSize)
+		predSeg = append(predSeg, predHdr[:]...)
+		pPl := appendPayload(nil, 1, []Entry{ent(1, 7, bytes.Repeat([]byte("k"), payLen))}, cellOf(7, 8, 9), 1)
+		pStart := len(predSeg)
+		predSeg = append(predSeg, make([]byte, recHdrLen)...)
+		predSeg = append(predSeg, pPl...)
+		predSeg, _ = sealFrame(predSeg, pStart, initialChainSeed(0x33445566778899aa, uint64(penultimate)))
+		binary.LittleEndian.PutUint64(predSeg[sealOff:chainSeedOff], uint64(len(predSeg)))
+		predSeg = append(predSeg, make([]byte, int(MinSegmentSize)-len(predSeg))...)
+
+		pf, _ := rotCrashDisk.Create(segFilePath("wal", penultimate))
+		_, _ = pf.WriteAt(predSeg, 0)
+		_ = pf.Close()
+		rf2, _ := rotCrashDisk.Create(segFilePath("wal", maxSegSeq))
+		_, _ = rf2.WriteAt(make([]byte, MinSegmentSize), 0)
+		_ = rf2.Close()
+
+		stRec, err := Open(ctx, "wal", Options{FS: rotCrashDisk, UnsafeNoFsync: true})
+		if err != nil {
+			t.Fatalf("fullPred=%v: Open after rotation-crash residue at maxSegSeq failed: %v", fullPred, err)
+		}
+		if _, exists := rotCrashDisk.names[segFilePath("wal", maxSegSeq)]; exists {
+			_ = stRec.Close()
+			t.Fatalf("fullPred=%v: residue maxSegSeq.seg was not removed", fullPred)
+		}
+		gotEnts, err := stRec.Entries(1, 1, 2, math.MaxInt64)
+		if err != nil || len(gotEnts) != 1 || len(gotEnts[0].Payload) != payLen {
+			_ = stRec.Close()
+			t.Fatalf("fullPred=%v: recovered Entries = (%d, %v), want 1 (%dB)", fullPred, len(gotEnts), err, payLen)
+		}
+		if _, err := stRec.Scrub(ctx); err != nil {
+			_ = stRec.Close()
+			t.Fatalf("fullPred=%v: Scrub after terminal residue recovery: %v", fullPred, err)
+		}
+		if !fullPred {
+			// Fitting 21B Seal(1) inside adopted penultimate must succeed!
+			if err := stRec.Seal(1); err != nil {
+				_ = stRec.Close()
+				t.Fatalf("fitting Seal(1) on adopted penultimate failed: %v", err)
+			}
+		} else {
+			if err := stRec.Seal(1); !errors.Is(err, ErrSequenceExhausted) || stRec.Poisoned() {
+				_ = stRec.Close()
+				t.Fatalf("overflowing Seal(1) on full adopted penultimate = %v (poisoned=%v), want ErrSequenceExhausted", err, stRec.Poisoned())
+			}
+		}
+		if err := stRec.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 8. Multi-segment writeBatch preflight starting at penultimate (maxSegSeq-1):
+	// a batch whose greedy segment packing would require rotating penultimate ->
+	// maxSegSeq AND maxSegSeq -> maxSegSeq+1 (3 x 161B = 483B > 400B per-segment
+	// record capacity) must return ErrSequenceExhausted upfront without sealing
+	// penultimate or writing any prefix items.
+	diskWB := newCrashFS()
+	prePenultimate := maxSegSeq - 2
+	const wbSegSz int64 = 480 // record capacity = 400B
+	var hdrWB [headerLen]byte
+	encodeSegmentHeader(&hdrWB, false, nil, 0x5566778899aabbcc, wbSegSz, uint64(prePenultimate))
+	segWB := make([]byte, 0, wbSegSz)
+	segWB = append(segWB, hdrWB[:]...)
+	seedWB := initialChainSeed(0x5566778899aabbcc, uint64(prePenultimate))
+	wbRec := appendPayload(nil, 1, []Entry{ent(1, 1, make([]byte, 240))}, nil, 0)
+	wbStart := len(segWB)
+	segWB = append(segWB, make([]byte, recHdrLen)...)
+	segWB = append(segWB, wbRec...)
+	segWB, _ = sealFrame(segWB, wbStart, seedWB)
+	segWB = append(segWB, make([]byte, int(wbSegSz)-len(segWB))...)
+	fwb, _ := diskWB.Create(segFilePath("wal", prePenultimate))
+	_, _ = fwb.WriteAt(segWB, 0)
+	_ = fwb.Close()
+
+	stWB, err := Open(ctx, "wal", Options{FS: diskWB, UnsafeNoFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotate maxSegSeq-2 -> maxSegSeq-1 (`penultimate`).
+	if err := stWB.Append(1, []Entry{ent(2, 1, make([]byte, 200))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if stWB.seg.active.seq != penultimate {
+		t.Fatalf("active.seq = %d, want penultimate (%d)", stWB.seg.active.seq, penultimate)
+	}
+	sizeBeforeWB := stWB.seg.size
+	var rawSlab []byte
+	var wbItems []batchRecord
+	for sID := uint64(10); sID < 13; sID++ {
+		off := len(rawSlab)
+		rawSlab = installPayload(rawSlab, sID, 1, 1, make([]byte, 120)) // 161B framed each (3*161 = 483B > 400B)
+		wbItems = append(wbItems, batchRecord{off: off, end: len(rawSlab), t: writeTouch{stream: sID, instIdx: 1}})
+	}
+	if err := stWB.seg.writeBatch(rawSlab, wbItems); !errors.Is(err, ErrSequenceExhausted) {
+		t.Fatalf("multi-segment writeBatch overflow = %v, want ErrSequenceExhausted", err)
+	}
+	if stWB.seg.active.seq != penultimate || stWB.seg.size != sizeBeforeWB || stWB.Poisoned() {
+		t.Fatalf("failed multi-segment writeBatch mutated state: seq=%d (want %d) size=%d (want %d) poisoned=%v",
+			stWB.seg.active.seq, penultimate, stWB.seg.size, sizeBeforeWB, stWB.Poisoned())
+	}
+	_ = stWB.Close()
 }

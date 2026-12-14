@@ -2,6 +2,7 @@ package wal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -145,19 +146,21 @@ func Open(ctx context.Context, dir string, o Options) (*Store, error) {
 // Glob, and OpenRead on the filesystem seam, without creating directories,
 // opening writable handles, acquiring exclusive directory locks, removing
 // residue or spare files, or issuing device flushes. Only Options.FS,
-// Options.EncryptionKey, and Options.SegmentSize (optional buffer-sizing hint,
-// where 0 uses the default bounded scan window) are consulted.
+// Options.EncryptionKey, and Options.SegmentSize (0 inherits the store's
+// persisted segment size; a non-zero value must match any surviving segment's
+// persisted size or Inspect returns ErrSegmentSizeMismatch) are consulted.
 //
 // Inspect returns an error wrapping fs.ErrNotExist when dir does not exist, an
 // error when dir cannot be opened as a directory (for example, a regular file
 // path), ErrInvalidKey on encryption key length, key, or mode mismatch against
-// a surviving segment, and the same refusal errors as Open on format-version
-// or corruption violations (wrapping ErrCorrupt). Otherwise Summary.Streams
-// maps each live stream to its recovered metadata (empty when no surviving
-// segments or live streams exist) and Summary.TornTail reports whether the
-// final .seg file fell to rotation-crash residue (including when it is the
-// sole .seg file) or stopped at non-zero bytes rather than EOF or the
-// zeroed-tail sentinel.
+// a surviving segment, ErrSegmentSizeMismatch when a non-zero
+// Options.SegmentSize disagrees with a valid surviving store, and the same
+// refusal errors as Open on format-version or corruption violations (wrapping
+// ErrCorrupt). Otherwise Summary.Streams maps each live stream to its recovered
+// metadata (empty when no surviving segments or live streams exist) and
+// Summary.TornTail reports whether the final .seg file fell to rotation-crash
+// residue (including when it is the sole .seg file) or stopped at non-zero
+// bytes rather than EOF or the zeroed-tail sentinel.
 func Inspect(ctx context.Context, dir string, o Options) (Summary, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -396,6 +399,9 @@ func (w *Store) reclaim() error {
 			return nil
 		}
 		if err := w.refreshPins(*rep); err != nil {
+			if errors.Is(err, ErrSequenceExhausted) {
+				return nil
+			}
 			return err
 		}
 	}

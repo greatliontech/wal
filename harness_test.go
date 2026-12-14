@@ -382,7 +382,7 @@ func testEncKey(b byte) []byte {
 }
 
 func rehashSegmentChain(raw []byte, seq uint64) {
-	seed := seq
+	seed := initialChainSeed(binary.LittleEndian.Uint64(raw[chainSeedOff:]), seq)
 	off := headerLen
 	sealPt := int(binary.LittleEndian.Uint64(raw[sealOff:]))
 	limit := len(raw)

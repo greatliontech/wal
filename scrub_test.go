@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -325,43 +326,95 @@ func TestScrubReadFailureReportsAndNeverLatches(t *testing.T) {
 	}
 }
 
-// TestScrubSkipsVanishedSegment pins the reclaimed-mid-pass clause's
-// read side (REQ-wal-scrub: judged by neither side): a target whose
-// file is gone by the time the pass reads it — reclamation renamed
-// it away — is skipped silently: no finding, no error, no latch.
+// TestScrubSkipsVanishedSegment pins the reclaimed-mid-pass read side
+// (REQ-wal-scrub): a target whose file disappears because reclamation
+// genuinely retired it from service is skipped silently (no finding, no
+// error, no latch), whereas fs.ErrNotExist on a sealed or active segment
+// that is STILL in service is recorded in rep.Errors and returned as a read
+// failure without latching.
 func TestScrubSkipsVanishedSegment(t *testing.T) {
-	dir := testStoreDir(t)
-	ffs := newFaultFS()
-	w, err := Open(context.Background(), dir, Options{SegmentSize: 4096, FS: ffs})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	payload := make([]byte, 512)
-	for i := uint64(1); i <= 24; i++ {
-		if err := w.Append(7, []Entry{{Index: i, Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+	t.Run("retired-by-reclamation-skipped", func(t *testing.T) {
+		dir := testStoreDir(t)
+		ffs := newFaultFS()
+		w, err := Open(context.Background(), dir, Options{SegmentSize: 4096, FS: ffs})
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	sealed := sealedSegPaths(t, dir)
-	ffs.arm("openread", func(name string) error {
-		if name == sealed[0] {
-			return fmt.Errorf("%w: reclaimed under the pass", iofs.ErrNotExist)
+		t.Cleanup(func() { _ = w.Close() })
+		payload := make([]byte, 512)
+		for i := uint64(1); i <= 24; i++ {
+			if err := w.Append(7, []Entry{{Index: i, Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
 		}
-		return nil
+		sealed := sealedSegPaths(t, dir)
+		var retiredOnce sync.Once
+		ffs.arm("openread", func(name string) error {
+			if name == sealed[0] {
+				retiredOnce.Do(func() {
+					if rerr := w.Remove(7); rerr != nil {
+						t.Errorf("concurrent Remove(7): %v", rerr)
+					}
+				})
+			}
+			return nil
+		})
+		rep, err := w.Scrub(context.Background())
+		if err != nil {
+			t.Fatalf("scrub with retired segment: %v (report %+v)", err, rep)
+		}
+		if len(rep.Findings) != 0 || len(rep.Errors) != 0 {
+			t.Fatalf("report: %+v, want retired segments judged by neither side", rep)
+		}
+		if rep.Segments != 1 {
+			t.Fatalf("segments verified: %d, want 1 (active segment only after sealed retirement)", rep.Segments)
+		}
+		if w.Poisoned() {
+			t.Fatal("a retired segment latched the store")
+		}
 	})
-	rep, err := w.Scrub(context.Background())
-	if err != nil {
-		t.Fatalf("scrub with vanished segment: %v", err)
-	}
-	if len(rep.Findings) != 0 || len(rep.Errors) != 0 {
-		t.Fatalf("report: %+v, want the vanished segment judged by neither side", rep)
-	}
-	if rep.Segments != len(sealed) {
-		t.Fatalf("segments verified: %d, want %d (active plus sealed minus the vanished one)", rep.Segments, len(sealed))
-	}
-	if w.Poisoned() {
-		t.Fatal("a vanished segment latched the store")
+
+	for _, activeTarget := range []bool{false, true} {
+		name := "still-in-service-sealed-reports-error"
+		if activeTarget {
+			name = "still-in-service-active-reports-error"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			w, err := Open(context.Background(), dir, Options{SegmentSize: 4096})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = w.Close() })
+			payload := make([]byte, 512)
+			for i := uint64(1); i <= 24; i++ {
+				if err := w.Append(7, []Entry{{Index: i, Epoch: 1, Payload: payload}}, nil, Durable); err != nil {
+					t.Fatal(err)
+				}
+			}
+			segs, gerr := filepath.Glob(filepath.Join(dir, "*.seg"))
+			if gerr != nil || len(segs) < 2 {
+				t.Fatalf("Glob segs = %v, %v", segs, gerr)
+			}
+			sort.Strings(segs)
+			victim := segs[0]
+			if activeTarget {
+				victim = segs[len(segs)-1]
+			}
+			if rerr := os.Remove(victim); rerr != nil {
+				t.Fatal(rerr)
+			}
+			rep, err := w.Scrub(context.Background())
+			if !errors.Is(err, iofs.ErrNotExist) || errors.Is(err, ErrCorrupt) {
+				t.Fatalf("scrub vanished in-service segment err = %v, want iofs.ErrNotExist without ErrCorrupt", err)
+			}
+			if len(rep.Errors) != 1 || len(rep.Findings) != 0 {
+				t.Fatalf("report = %+v, want 1 read error and 0 findings", rep)
+			}
+			if w.Poisoned() {
+				t.Fatal("vanished in-service segment read error latched the store")
+			}
+		})
 	}
 }
 

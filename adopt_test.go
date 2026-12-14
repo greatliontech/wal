@@ -453,11 +453,11 @@ func TestAdoptionNoRoomSealsImmediately(t *testing.T) {
 		key     []byte
 	}{
 		// Unencrypted: four 111-byte records leave fewer than the 21-byte
-		// mark free: 64 + 4*111 = 508, 522-508 = 14 < 21.
-		{name: "plain", segSize: 522},
+		// mark free: 80 + 4*111 = 524, 538-524 = 14 < 21.
+		{name: "plain", segSize: 538},
 		// Encrypted: each record adds 40B XAES-256-GCM overhead (151B vs 111B,
-		// 61B mark vs 21B): 64 + 4*151 = 668, 682-668 = 14 < 61.
-		{name: "encrypted", segSize: 682, key: func() []byte {
+		// 61B mark vs 21B): 80 + 4*151 = 684, 698-684 = 14 < 61.
+		{name: "encrypted", segSize: 698, key: func() []byte {
 			k := make([]byte, 32)
 			for i := range k {
 				k[i] = byte(0x70 + i)

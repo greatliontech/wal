@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -14,8 +15,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 // Reopening a recycled encrypted active segment whose stale previous-life tail
@@ -1452,4 +1456,279 @@ func TestPartialFloorMultiStreamRotationPreservesLivePrefixAcrossReopen(t *testi
 			}
 		})
 	}
+}
+
+// REQ-wal-seq-no-reuse & REQ-wal-recycle: Open counts all .pool origins toward
+// the sequence watermark, unlinks .pool files whose origin seq collides with a
+// surviving sealed or active .seg file (preventing duplicate s.pool paths and
+// second-recycle ENOENT poisoning), unlinks .pool files whose physical length
+// disagrees with SegmentSize (preserving older valid .pool files within
+// PoolDepth), retains non-colliding .pool files when a same-seq final .seg was
+// discarded as rotation residue while keeping the residue watermark, and
+// propagates real I/O errors encountered during pool size probing.
+func TestPoolOriginOverlapAndSizeExclusion(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Overlapping .pool with surviving sealed and active .seg files: Open
+	// removes colliding .pool files so reclaiming 1.seg -> 1.pool and rotating
+	// twice never pops 1.pool twice.
+	dir := testStoreDir(t)
+	st, err := Open(ctx, dir, testOptions(Options{SegmentSize: 512, PoolDepth: 4}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := uint64(1); i <= 8; i++ {
+		if err := st.Append(1, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+	sort.Strings(segs)
+	if len(segs) < 2 {
+		t.Fatalf("expected >= 2 segments, got %d", len(segs))
+	}
+	// 1a. Overlapping .pool with surviving sealed and active .seg files under
+	// ample PoolDepth (no newer non-colliding pool files masking them behind
+	// depth trimming): Open MUST unlink both colliding .pool files so s.pool
+	// starts empty and reclaiming 1.seg -> 1.pool followed by rotations never
+	// enqueues 1.pool twice!
+	overlapDir := testStoreDir(t)
+	copyDirContents(t, dir, overlapDir)
+	firstSeq, _ := parseCanonicalSeqFile(segs[0], ".seg")
+	lastSeq, _ := parseCanonicalSeqFile(segs[len(segs)-1], ".seg")
+	for _, cseq := range []int{firstSeq, lastSeq} {
+		if err := os.WriteFile(filepath.Join(overlapDir, fmt.Sprintf("%016d.pool", cseq)), make([]byte, 512), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stOverlap, err := Open(ctx, overlapDir, testOptions(Options{PoolDepth: 4}))
+	if err != nil {
+		t.Fatalf("Open with colliding .pool files: %v", err)
+	}
+	if len(stOverlap.seg.pool) != 0 {
+		t.Fatalf("colliding .pool files survived into s.pool: %v", stOverlap.seg.pool)
+	}
+	if onDisk, _ := filepath.Glob(filepath.Join(overlapDir, "*.pool")); len(onDisk) != 0 {
+		t.Fatalf("colliding .pool files remained on disk: %v", onDisk)
+	}
+	if err := stOverlap.SetFloor(1, 8, nil); err != nil {
+		t.Fatalf("SetFloor reclaim after collision cleanup: %v", err)
+	}
+	for i := uint64(9); i <= 24; i++ {
+		if err := stOverlap.Append(1, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+			t.Fatalf("post-collision Append %d: %v", i, err)
+		}
+	}
+	if err := stOverlap.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1b. Wrong-size newer .pool files + valid older non-colliding .pool under
+	// PoolDepth=1: watermark covers all .pool origins (lastSeq+3), wrong-size
+	// newer files are unlinked first, and the older valid 512B pool file survives!
+	for _, cseq := range []int{firstSeq, lastSeq} {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%016d.pool", cseq)), make([]byte, 512), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%016d.pool", lastSeq+1)), make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%016d.pool", lastSeq+2)), make([]byte, 256), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%016d.pool", lastSeq+3)), make([]byte, 513), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(ctx, dir, testOptions(Options{PoolDepth: 1}))
+	if err != nil {
+		t.Fatalf("Open with colliding and wrong-size .pool files: %v", err)
+	}
+	// Watermark must cover all .pool origins (lastSeq+3), while only the single
+	// valid non-colliding 512B pool file (lastSeq+1) survives into s.pool!
+	if st2.seg.seq != lastSeq+3 {
+		t.Fatalf("watermark seq = %d, want %d", st2.seg.seq, lastSeq+3)
+	}
+	if len(st2.seg.pool) != 1 || filepath.Base(st2.seg.pool[0]) != fmt.Sprintf("%016d.pool", lastSeq+1) {
+		t.Fatalf("retained s.pool = %v, want [%016d.pool]", st2.seg.pool, lastSeq+1)
+	}
+	onDisk2, _ := filepath.Glob(filepath.Join(dir, "*.pool"))
+	sort.Strings(onDisk2)
+	if !slices.Equal(onDisk2, st2.seg.pool) {
+		t.Fatalf("on-disk .pool files = %v, want %v", onDisk2, st2.seg.pool)
+	}
+	// Reclaim sealed segments and drive multiple rotations to confirm zero
+	// duplicate pool-path ENOENT poison!
+	if err := st2.SetFloor(1, 8, nil); err != nil {
+		t.Fatalf("SetFloor reclaim: %v", err)
+	}
+	for i := uint64(9); i <= 24; i++ {
+		if err := st2.Append(1, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+			t.Fatalf("post-reopen Append %d: %v", i, err)
+		}
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Discarded final residue N.seg + valid N.pool: residue N.seg does not
+	// survive, so N.pool is not a live duplicate and may recycle into (N+1).seg
+	// while the watermark stays >= N!
+	resDir := testStoreDir(t)
+	if err := os.WriteFile(filepath.Join(resDir, "0000000000000007.pool"), make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "0000000000000007.seg"), make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stRes, err := Open(ctx, resDir, testOptions(Options{SegmentSize: 512, PoolDepth: 2}))
+	if err != nil {
+		t.Fatalf("Open residue+same-seq-pool: %v", err)
+	}
+	if stRes.seg.active.seq != 8 || stRes.Metrics().Recycles != 1 || stRes.Metrics().PoolDepth != 0 {
+		t.Fatalf("residue+same-seq-pool state: activeSeq=%d recycles=%d pool=%d, want 8, 1, 0",
+			stRes.seg.active.seq, stRes.Metrics().Recycles, stRes.Metrics().PoolDepth)
+	}
+	_ = stRes.Close()
+
+	// 3. Real I/O error during .pool size probing refuses Open with original cause.
+	ioDir := testStoreDir(t)
+	poolFile := filepath.Join(ioDir, "0000000000000002.pool")
+	if err := os.MkdirAll(ioDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(poolFile, make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ffs := newFaultFS()
+	ffs.arm("readat", func(name string) error {
+		if filepath.Clean(name) == filepath.Clean(poolFile) {
+			return syscall.EIO
+		}
+		return nil
+	})
+	if _, err := Open(ctx, ioDir, Options{FS: ffs, SegmentSize: 512, PoolDepth: 2}); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Open with pool ReadAt EIO = %v, want EIO", err)
+	}
+}
+
+func TestPoolEligibilityAndWatermarkProperty(t *testing.T) {
+	ctx := context.Background()
+	rapid.Check(t, func(rt *rapid.T) {
+		disk := newCrashFS()
+		const segSz int64 = MinSegmentSize
+		st, err := Open(ctx, "wal", Options{FS: disk, SegmentSize: segSz, UnsafeNoFsync: true})
+		if err != nil {
+			rt.Fatal(err)
+		}
+		nApp := rapid.IntRange(1, 5).Draw(rt, "nApp")
+		for i := 1; i <= nApp; i++ {
+			if err := st.Append(1, []Entry{ent(uint64(i), 1, make([]byte, 64))}, nil, Durable); err != nil {
+				rt.Fatal(err)
+			}
+		}
+		if err := st.Close(); err != nil {
+			rt.Fatal(err)
+		}
+
+		segs, _ := disk.Glob("wal/*.seg")
+		sort.Strings(segs)
+		surviving := map[int]bool{}
+		maxOrigin := 0
+		for _, sp := range segs {
+			sq, _ := parseCanonicalSeqFile(sp, ".seg")
+			surviving[sq] = true
+			if sq > maxOrigin {
+				maxOrigin = sq
+			}
+		}
+
+		// Optionally add a trailing all-zero residue .seg at maxOrigin+1.
+		if rapid.Bool().Draw(rt, "trailingResidue") {
+			stampPath := segs[len(segs)-1]
+			id := disk.names[stampPath]
+			sq, _ := parseCanonicalSeqFile(stampPath, ".seg")
+			root := initialChainSeed(binary.LittleEndian.Uint64(disk.content[id][chainSeedOff:]), uint64(sq))
+			v, _, _, serr := scan(bytes.Clone(disk.content[id][headerLen:]), uint64(sq), 0, root, nil, nil, nil, nil, nil, nil)
+			if serr != nil {
+				rt.Fatal(serr)
+			}
+			binary.LittleEndian.PutUint64(disk.content[id][sealOff:], uint64(headerLen+v))
+			maxOrigin++
+			rf, _ := disk.Create(segFilePath("wal", maxOrigin))
+			_, _ = rf.WriteAt(make([]byte, segSz), 0)
+			_ = rf.Close()
+		}
+
+		poolDepth := rapid.IntRange(0, 4).Draw(rt, "poolDepth")
+		var validNonColliding []int
+		nPools := rapid.IntRange(1, 6).Draw(rt, "nPools")
+		usedPoolSeq := map[int]bool{}
+		for i := 0; i < nPools; i++ {
+			pseq := rapid.IntRange(1, maxOrigin+4).Draw(rt, fmt.Sprintf("pseq%d", i))
+			if usedPoolSeq[pseq] {
+				continue
+			}
+			usedPoolSeq[pseq] = true
+			if pseq > maxOrigin {
+				maxOrigin = pseq
+			}
+			psz := rapid.SampledFrom([]int64{0, segSz - 1, segSz, segSz + 1}).Draw(rt, fmt.Sprintf("psz%d", i))
+			pf, err := disk.Create(filepath.Join("wal", fmt.Sprintf("%016d.pool", pseq)))
+			if err != nil {
+				rt.Fatal(err)
+			}
+			if psz > 0 {
+				_, _ = pf.WriteAt(make([]byte, psz), 0)
+			}
+			_ = pf.Close()
+			if !surviving[pseq] && psz == segSz {
+				validNonColliding = append(validNonColliding, pseq)
+			}
+		}
+		sort.Ints(validNonColliding)
+		wantRetained := min(len(validNonColliding), poolDepth)
+
+		optDepth := poolDepth
+		if poolDepth == 0 {
+			optDepth = -1
+		}
+		st2, err := Open(ctx, "wal", Options{FS: disk, PoolDepth: optDepth, UnsafeNoFsync: true})
+		if err != nil {
+			rt.Fatalf("reopen failed: %v", err)
+		}
+		if st2.seg.seq < maxOrigin {
+			_ = st2.Close()
+			rt.Fatalf("seq watermark %d < maxOrigin %d", st2.seg.seq, maxOrigin)
+		}
+		if got := len(st2.seg.pool) + int(st2.Metrics().Recycles); got != wantRetained {
+			_ = st2.Close()
+			rt.Fatalf("len(s.pool)+Recycles = %d+%d = %d, want exact %d",
+				len(st2.seg.pool), st2.Metrics().Recycles, got, wantRetained)
+		}
+		diskPools, _ := disk.Glob("wal/*.pool")
+		sort.Strings(diskPools)
+		if !slices.Equal(diskPools, st2.seg.pool) {
+			_ = st2.Close()
+			rt.Fatalf("on-disk .pool files %v != s.pool %v", diskPools, st2.seg.pool)
+		}
+		// Compact and rotate twice to prove zero duplicate pool path hazard.
+		if err := st2.SetFloor(1, uint64(nApp), nil); err != nil {
+			_ = st2.Close()
+			rt.Fatalf("SetFloor: %v", err)
+		}
+		for k := 1; k <= 4; k++ {
+			if err := st2.Append(1, []Entry{ent(uint64(nApp+k), 1, make([]byte, 80))}, nil, Durable); err != nil {
+				_ = st2.Close()
+				rt.Fatalf("Append post-reclaim: %v", err)
+			}
+		}
+		if err := st2.Close(); err != nil {
+			rt.Fatal(err)
+		}
+	})
 }

@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"testing"
 
@@ -60,11 +61,11 @@ func TestPersistedFormatGoldenBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Header (64 bytes).
+	// Header (80 bytes, Format v2).
 	if got, want := raw[0:8], []byte("GLIONWAL"); !bytes.Equal(got, want) {
 		t.Fatalf("magic bytes = %q, want %q", got, want)
 	}
-	if got, want := raw[8:10], []byte{1, 0}; !bytes.Equal(got, want) {
+	if got, want := raw[8:10], []byte{2, 0}; !bytes.Equal(got, want) {
 		t.Fatalf("version bytes = %v, want %v", got, want)
 	}
 	if raw[10] != 0 {
@@ -84,7 +85,11 @@ func TestPersistedFormatGoldenBytes(t *testing.T) {
 	if got, want := raw[48:56], le64(0); !bytes.Equal(got, want) {
 		t.Fatalf("seal point bytes = %v, want unsealed %v", got, want)
 	}
-	if got, want := raw[56:64], le64(seq); !bytes.Equal(got, want) {
+	chainSeedBytes := raw[56:64]
+	if got, want := raw[64:72], le64(4096); !bytes.Equal(got, want) {
+		t.Fatalf("header segment_size bytes = %v, want 4096 LE %v", got, want)
+	}
+	if got, want := raw[72:80], le64(seq); !bytes.Equal(got, want) {
 		t.Fatalf("header epoch bytes = %v, want seq %d LE %v", got, seq, want)
 	}
 
@@ -109,13 +114,17 @@ func TestPersistedFormatGoldenBytes(t *testing.T) {
 	p = append(p, le32(4)...)
 	p = append(p, 0xde, 0xad, 0xbe, 0xef)
 
-	rec := raw[64:]
+	rec := raw[80:]
 	if got, want := rec[0:4], le32(uint32(len(p))); !bytes.Equal(got, want) {
 		t.Fatalf("plen bytes = %v, want %v", got, want)
 	}
-	// Chain root is the header epoch (the seq); digest is XXH3-64 of the
-	// payload seeded by it, stored LE.
-	if got, want := rec[4:12], le64(xxh3.HashSeed(p, seq)); !bytes.Equal(got, want) {
+	// Chain root is XXH3-64(le64(chain_seed) || le64(epoch)); digest is
+	// XXH3-64 of the payload seeded by that root, stored LE.
+	var rootIn []byte
+	rootIn = append(rootIn, chainSeedBytes...)
+	rootIn = append(rootIn, le64(seq)...)
+	rootSeed := xxh3.Hash(rootIn)
+	if got, want := rec[4:12], le64(xxh3.HashSeed(p, rootSeed)); !bytes.Equal(got, want) {
 		t.Fatalf("digest bytes = %v, want %v", got, want)
 	}
 	if got := rec[12 : 12+len(p)]; !bytes.Equal(got, p) {
@@ -179,8 +188,8 @@ func TestFloorRecordGoldenBytes(t *testing.T) {
 	le32 := func(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
 
 	// Walk past the append record's frame to the floor record.
-	plen1 := binary.LittleEndian.Uint32(raw[64:])
-	rec := raw[64+12+int(plen1):]
+	plen1 := binary.LittleEndian.Uint32(raw[80:])
+	rec := raw[80+12+int(plen1):]
 
 	// u8 kind=2 floor | u64 stream | u64 index | u64 epoch | u32 len |
 	// bytes meta.
@@ -197,7 +206,7 @@ func TestFloorRecordGoldenBytes(t *testing.T) {
 	}
 	// The digest chains from the prior record: seed is the append
 	// frame's stored digest.
-	prevDigest := binary.LittleEndian.Uint64(raw[64+4:])
+	prevDigest := binary.LittleEndian.Uint64(raw[80+4:])
 	if got, want := rec[4:12], le64(xxh3.HashSeed(p, prevDigest)); !bytes.Equal(got, want) {
 		t.Fatalf("floor digest bytes = %v, want %v", got, want)
 	}
@@ -326,9 +335,9 @@ func TestRecordTooLargeBoundaries(t *testing.T) {
 		t.Fatal("encrypted floorWireLen accepted ciphertext exceeding math.MaxUint32")
 	}
 
-	// 2. End-to-end Store boundary matrix on SegmentSize = 1024 (maxWire = 960).
+	// 2. End-to-end Store boundary matrix on SegmentSize = 1024 (maxWire = 944).
 	const segSize = 1024
-	const maxWire = segSize - headerLen // 960
+	const maxWire = segSize - headerLen // 944
 
 	for _, enc := range []struct {
 		name string
@@ -605,5 +614,610 @@ func TestPropVectoredFrameAndHasherBitExactParity(t *testing.T) {
 		if !bytes.Equal(gotBuf, wantBuf) {
 			rt.Fatalf("framed wire mismatch: len got=%d want=%d", len(gotBuf), len(wantBuf))
 		}
+	})
+}
+
+// REQ-wal-frame, REQ-wal-chain, REQ-wal-previous-life: verbatim payload bytes
+// copied from another WAL at the same segment seq and record prefix cannot
+// resurrect as a valid control record after .pool recycling, across both
+// clean-close and torn-adoption length-completion shapes — paired with a
+// deterministic-seed control proving the exact frame-alignment geometry.
+func TestCrossWALCopiedFrameCannotResurrectAfterRecycle(t *testing.T) {
+	ctx := context.Background()
+	leadEnt := ent(3, 1, []byte("shared-prefix"))
+	leadWire, ok := appendWireLen([]Entry{leadEnt}, false, false)
+	if !ok {
+		t.Fatal("appendWireLen failed")
+	}
+	stopOff := int(headerLen + leadWire)
+
+	// Build donor store B through segment 3 with leadEnt + Remove(1) tombstone
+	// sitting at exact file offset stopOff inside 0000000000000003.seg.
+	donorDir := testStoreDir(t)
+	donor, err := Open(ctx, donorDir, testOptions(Options{SegmentSize: MinSegmentSize, PoolDepth: -1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fill seg 1 and rotate to seg 2, then seg 3.
+	if err := donor.Append(1, []Entry{ent(1, 1, make([]byte, 100))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := donor.Append(1, []Entry{ent(2, 1, make([]byte, 100))}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := donor.Append(1, []Entry{leadEnt}, nil, Durable); err != nil {
+		t.Fatal(err)
+	}
+	if err := donor.Remove(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := donor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	donorSeg3, err := os.ReadFile(filepath.Join(donorDir, "0000000000000003.seg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	donorSeed := binary.LittleEndian.Uint64(donorSeg3[chainSeedOff:segSizeOff])
+	tombLen := int(controlWireLen(false)) // 21 bytes
+	copiedTombFrame := bytes.Clone(donorSeg3[stopOff : stopOff+tombLen])
+	if gotPlen := binary.LittleEndian.Uint32(copiedTombFrame[:4]); gotPlen != 9 {
+		t.Fatalf("donor tombstone plen = %d, want 9", gotPlen)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		tornLength4B bool
+	}{
+		{name: "clean-close-full-frame", tornLength4B: false},
+		{name: "torn-adoption-4byte-length", tornLength4B: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// In seg 1 of target store A, append(1, [ent(1, 1, payload)]) starts
+			// payload bytes at headerLen + recHdrLen + appendPayloadHeaderLen + entHeaderLen = 80 + 12 + 14 + 21 = 127.
+			const payFileOff = headerLen + recHdrLen + appendPayloadHeaderLen + entHeaderLen
+			if stopOff < payFileOff {
+				t.Fatalf("stopOff %d < payFileOff %d", stopOff, payFileOff)
+			}
+			pad := stopOff - payFileOff
+			var poisonPayload []byte
+			if !tc.tornLength4B {
+				poisonPayload = make([]byte, pad+len(copiedTombFrame))
+				copy(poisonPayload[pad:], copiedTombFrame)
+			} else {
+				// Omit the 4-byte plen word in seg 1's payload; plant only
+				// [digest || body] at stopOff+4, then simulate a 4-byte torn
+				// write of uint32(9) at stopOff!
+				poisonPayload = make([]byte, pad+4+len(copiedTombFrame)-4)
+				copy(poisonPayload[pad+4:], copiedTombFrame[4:])
+			}
+
+			targetDir := testStoreDir(t)
+			st, err := Open(ctx, targetDir, testOptions(Options{SegmentSize: MinSegmentSize, PoolDepth: 1}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Append(1, []Entry{ent(1, 1, poisonPayload)}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			// Rotate to seg 2 (leaving room for the 41B floor record in seg 2!)
+			// and compact stream 1 through index 2 so seg 1 enters .pool.
+			if err := st.Append(1, []Entry{ent(2, 1, make([]byte, 60))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetFloor(1, 2, nil); err != nil {
+				t.Fatal(err)
+			}
+			if gotPool := st.Metrics().PoolDepth; gotPool != 1 {
+				t.Fatalf("PoolDepth = %d, want 1", gotPool)
+			}
+			// Next append rotates seg 2 -> seg 3 by recycling 1.pool WITHOUT zeroing,
+			// writing leadEnt so seg 3's valid chain stops at exact offset stopOff!
+			if err := st.Append(1, []Entry{leadEnt}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			seg3Path := filepath.Join(targetDir, "0000000000000003.seg")
+			raw3, err := os.ReadFile(seg3Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.tornLength4B {
+				binary.LittleEndian.PutUint32(raw3[stopOff:stopOff+4], 9)
+				if err := os.WriteFile(seg3Path, raw3, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !bytes.Equal(raw3[stopOff:stopOff+tombLen], copiedTombFrame) {
+				t.Fatalf("recycled tail at %d did not align with donor tombstone frame", stopOff)
+			}
+
+			// Under Format v2's per-life CSPRNG chain_seed, both Inspect and Open
+			// must reject the recycled bytes at stopOff and keep stream 1 alive at Last=3.
+			sum, err := Inspect(ctx, targetDir, Options{})
+			if err != nil {
+				t.Fatalf("Inspect: %v", err)
+			}
+			if s1, ok := sum.Streams[1]; !ok || s1.Last != 3 {
+				t.Fatalf("Inspect resurrected donor tombstone: Streams=%+v, want stream 1 Last=3", sum.Streams)
+			}
+
+			controlDir := testStoreDir(t)
+			copyDirContents(t, targetDir, controlDir)
+
+			stReopen, err := Open(ctx, targetDir, testOptions(Options{}))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			gotLast, err := stReopen.Last(1)
+			_ = stReopen.Close()
+			if err != nil || gotLast != 3 {
+				t.Fatalf("reopened Last(1) = (%d, %v), want (3, nil)", gotLast, err)
+			}
+
+			// Causal control: overwrite controlDir's seg 3 chain_seed with donorSeed
+			// and rehash only the first record [headerLen:stopOff] under donorSeed.
+			// That reproduces Format v1's deterministic-seed collision and proves the
+			// planted tombstone at stopOff immediately erases stream 1!
+			ctrlSeg3Path := filepath.Join(controlDir, "0000000000000003.seg")
+			ctrlRaw, err := os.ReadFile(ctrlSeg3Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			binary.LittleEndian.PutUint64(ctrlRaw[chainSeedOff:segSizeOff], donorSeed)
+			d0 := xxh3.HashSeed(ctrlRaw[headerLen+recHdrLen:stopOff], initialChainSeed(donorSeed, 3))
+			binary.LittleEndian.PutUint64(ctrlRaw[headerLen+4:headerLen+12], d0)
+			if err := os.WriteFile(ctrlSeg3Path, ctrlRaw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ctrlSum, err := Inspect(ctx, controlDir, Options{})
+			if err != nil {
+				t.Fatalf("causal control Inspect: %v", err)
+			}
+			if _, ok := ctrlSum.Streams[1]; ok {
+				t.Fatalf("causal control failed to trigger tombstone at offset %d: %+v", stopOff, ctrlSum.Streams)
+			}
+		})
+	}
+}
+
+// REQ-wal-frame & REQ-wal-segment-header: the initial chain root binds BOTH
+// the per-life CSPRNG chain_seed and the segment epoch so neither mutating
+// chain_seed nor relocating an unencrypted segment to a new seq with a patched
+// epoch header can verify existing frames.
+func TestInitialChainSeedBindsBothRandomSeedAndEpochProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		seq := rapid.IntRange(1, 1<<20).Draw(rt, "seq")
+		altSeq := seq + rapid.IntRange(1, 1000).Draw(rt, "seqDelta")
+		cSeed := rapid.Uint64().Draw(rt, "chainSeed")
+		seedDelta := rapid.Uint64Range(1, math.MaxUint64).Draw(rt, "seedDelta")
+		payBytes := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "payload")
+
+		const segSz int64 = 512
+		img := make([]byte, segSz)
+		var hdr [headerLen]byte
+		encodeSegmentHeader(&hdr, false, nil, cSeed, segSz, uint64(seq))
+		copy(img, hdr[:])
+
+		recPay := appendPayload(nil, 1, []Entry{ent(1, 1, payBytes)}, nil, 0)
+		frame := append(make([]byte, recHdrLen), recPay...)
+		frame, _ = sealFrame(frame, 0, initialChainSeed(cSeed, uint64(seq)))
+		copy(img[headerLen:], frame)
+		sealPt := uint64(headerLen + len(frame))
+		binary.LittleEndian.PutUint64(img[sealOff:chainSeedOff], sealPt)
+
+		// Positive control: valid (chainSeed, seq) verifies cleanly.
+		var scratch []byte
+		valid, err := walkSealed(context.Background(), memReadFS{data: img}, segName(seq), seq, segSz, nil, &scratch, nil, nil, nil, nil, nil)
+		if err != nil || valid != len(frame) {
+			rt.Fatalf("positive walkSealed = (%d, %v), want (%d, nil)", valid, err, len(frame))
+		}
+
+		// Negative control 1: changed chain_seed under same epoch fails chain verification.
+		mutSeed := bytes.Clone(img)
+		binary.LittleEndian.PutUint64(mutSeed[chainSeedOff:segSizeOff], cSeed^seedDelta)
+		if _, err := walkSealed(context.Background(), memReadFS{data: mutSeed}, segName(seq), seq, segSz, nil, &scratch, nil, nil, nil, nil, nil); !errors.Is(err, ErrCorrupt) {
+			rt.Fatalf("walkSealed accepted mutated chain_seed: %v", err)
+		}
+		mf1 := &memReadFile{r: bytes.NewReader(mutSeed)}
+		v1, _, _, torn1, err1 := scanFinal(context.Background(), mf1, uint64(seq), initialChainSeed(cSeed^seedDelta, uint64(seq)), nil, bytes.Clone(mutSeed[headerLen:]), true,
+			func(appendRec, int64, uint64, uint64) error { return nil }, nil, nil, nil, nil)
+		if err1 != nil || v1 != 0 || !torn1 {
+			rt.Fatalf("scanFinal mutated chain_seed = (v=%d, torn=%v, err=%v), want (0, true, nil)", v1, torn1, err1)
+		}
+
+		// Negative control 2: segment relocated to altSeq with patched epoch but
+		// identical chain_seed fails chain verification.
+		reloc := bytes.Clone(img)
+		binary.LittleEndian.PutUint64(reloc[epochOff:headerLen], uint64(altSeq))
+		if _, err := walkSealed(context.Background(), memReadFS{data: reloc}, segName(altSeq), altSeq, segSz, nil, &scratch, nil, nil, nil, nil, nil); !errors.Is(err, ErrCorrupt) {
+			rt.Fatalf("walkSealed accepted relocated segment with identical chain_seed: %v", err)
+		}
+		mf2 := &memReadFile{r: bytes.NewReader(reloc)}
+		v2, _, _, torn2, err2 := scanFinal(context.Background(), mf2, uint64(altSeq), initialChainSeed(cSeed, uint64(altSeq)), nil, bytes.Clone(reloc[headerLen:]), true,
+			func(appendRec, int64, uint64, uint64) error { return nil }, nil, nil, nil, nil)
+		if err2 != nil || v2 != 0 || !torn2 {
+			rt.Fatalf("scanFinal relocated epoch = (v=%d, torn=%v, err=%v), want (0, true, nil)", v2, torn2, err2)
+		}
+	})
+}
+
+// REQ-wal-newer-version-refusal & REQ-wal-residue-discard: any >=10-byte
+// segment carrying segMagic and a nonzero version != formatVer (v=1 older
+// format and v>=3 newer formats alike, including 10..79-byte short headers and
+// 64-byte v1 headers) refuses Open and Inspect with ErrCorrupt at any position
+// without deleting the segment, stale spares, or pool files, whereas version 0
+// or <10-byte prefixes in final position discard as rotation residue.
+func TestFormatVersionRefusalAndShortHeaderProperty(t *testing.T) {
+	ctx := context.Background()
+	rapid.Check(t, func(rt *rapid.T) {
+		ver := rapid.SampledFrom([]uint16{
+			0,
+			1, // legacy Format v1
+			3,
+			uint16(rapid.Uint16Range(4, 65535).Draw(rt, "highVer")),
+		}).Draw(rt, "ver")
+		fileLen := rapid.SampledFrom([]int{
+			0, 4, 8, 9, 10, 11, 64, 79, 80, int(MinSegmentSize),
+		}).Draw(rt, "fileLen")
+		hasSealedPrefix := rapid.Bool().Draw(rt, "hasSealedPrefix")
+		targetSealed := hasSealedPrefix && rapid.Bool().Draw(rt, "targetSealed")
+
+		dir := testStoreDir(t)
+		defer os.RemoveAll(dir)
+		if hasSealedPrefix {
+			st, err := Open(ctx, dir, testOptions(Options{SegmentSize: MinSegmentSize}))
+			if err != nil {
+				rt.Fatal(err)
+			}
+			for i := uint64(1); i <= 4; i++ {
+				if err := st.Append(1, []Entry{ent(i, 1, make([]byte, 64))}, nil, Durable); err != nil {
+					rt.Fatal(err)
+				}
+			}
+			if err := st.Close(); err != nil {
+				rt.Fatal(err)
+			}
+		}
+
+		raw := make([]byte, fileLen)
+		var full [headerLen]byte
+		binary.LittleEndian.PutUint64(full[0:8], segMagic)
+		binary.LittleEndian.PutUint16(full[8:10], ver)
+		binary.LittleEndian.PutUint64(full[segSizeOff:epochOff], uint64(MinSegmentSize))
+		targetPath := filepath.Join(dir, "0000000000000001.seg")
+		targetSeq := 1
+		if hasSealedPrefix {
+			segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+			sort.Strings(segs)
+			if targetSealed {
+				targetPath = segs[0]
+				targetSeq, _ = parseCanonicalSeqFile(targetPath, ".seg")
+			} else {
+				stampSeal(t, segs[len(segs)-1])
+				lastSeq, _ := parseCanonicalSeqFile(segs[len(segs)-1], ".seg")
+				targetSeq = lastSeq + 1
+				targetPath = filepath.Join(dir, segName(targetSeq))
+			}
+		}
+		binary.LittleEndian.PutUint64(full[epochOff:headerLen], uint64(targetSeq))
+		copy(raw, full[:min(fileLen, headerLen)])
+		if err := os.WriteFile(targetPath, raw, 0o644); err != nil {
+			rt.Fatal(err)
+		}
+		sparePath := filepath.Join(dir, "00000001.spare")
+		if err := os.WriteFile(sparePath, []byte("spare"), 0o644); err != nil {
+			rt.Fatal(err)
+		}
+
+		wantRefuse := targetSealed || (fileLen >= minVerHdrLen && ver != 0)
+		beforeInspect := snapshotDirBytes(t, dir)
+
+		sum, ierr := Inspect(ctx, dir, Options{})
+		if wantRefuse {
+			if !errors.Is(ierr, ErrCorrupt) {
+				rt.Fatalf("Inspect(ver=%d, len=%d, sealed=%v) = %v, want ErrCorrupt", ver, fileLen, targetSealed, ierr)
+			}
+			assertDirBytesUnchanged(t, dir, beforeInspect)
+			// Pre-seed LOCK before Open so Windows TryLock's LOCK creation does
+			// not mask verification that Open leaves all segments/spares untouched.
+			lockPath := filepath.Join(dir, "LOCK")
+			if _, lerr := os.Stat(lockPath); os.IsNotExist(lerr) {
+				if werr := os.WriteFile(lockPath, nil, 0o644); werr != nil {
+					rt.Fatal(werr)
+				}
+			}
+			beforeOpen := snapshotDirBytes(t, dir)
+			st, oerr := Open(ctx, dir, testOptions(Options{}))
+			if st != nil {
+				_ = st.Close()
+			}
+			if !errors.Is(oerr, ErrCorrupt) {
+				rt.Fatalf("Open(ver=%d, len=%d, sealed=%v) = %v, want ErrCorrupt", ver, fileLen, targetSealed, oerr)
+			}
+			assertDirBytesUnchanged(t, dir, beforeOpen)
+			return
+		}
+
+		if ierr != nil || !sum.TornTail {
+			rt.Fatalf("Inspect final residue(ver=%d, len=%d) = (%+v, %v), want TornTail=true", ver, fileLen, sum, ierr)
+		}
+		st, oerr := Open(ctx, dir, testOptions(Options{SegmentSize: MinSegmentSize}))
+		if oerr != nil {
+			rt.Fatalf("Open final residue(ver=%d, len=%d) failed: %v", ver, fileLen, oerr)
+		}
+		_ = st.Close()
+	})
+}
+
+// REQ-wal-config-scale-free & REQ-wal-corruption-refusal: Options.SegmentSize == 0
+// inherits a surviving store's persisted segment_size across reopens, rotations,
+// and pin refreshes; explicit mismatches refuse upfront with ErrSegmentSizeMismatch
+// and zero file mutations; and corrupt/conflicting segment_size declarations,
+// physical over-length files, and wrong keys take precedence over mismatch.
+func TestSegmentSizePersistenceMismatchAndPrecedence(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Reopen inheritance (SegmentSize=0) preserves 1024B geometry across
+	// pin refresh of 300B Install metadata, whereas 256B or 2048B refuses upfront
+	// with zero directory mutations.
+	dir := testStoreDir(t)
+	st, err := Open(ctx, dir, testOptions(Options{SegmentSize: 1024}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigMeta := bytes.Repeat([]byte("M"), 300)
+	if err := st.Install(1, 5, 1, bigMeta); err != nil {
+		t.Fatal(err)
+	}
+	for i := uint64(1); i <= 6; i++ {
+		if err := st.Append(2, []Entry{ent(i, 1, make([]byte, 220))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a stale spare, a trailing residue .seg, and an excess .pool file to
+	// prove ErrSegmentSizeMismatch performs ZERO cleanup or adoption writes!
+	segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+	sort.Strings(segs)
+	lastSeq, _ := parseCanonicalSeqFile(segs[len(segs)-1], ".seg")
+	stampSeal(t, segs[len(segs)-1])
+	if err := os.WriteFile(filepath.Join(dir, segName(lastSeq+1)), make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "00000001.spare"), []byte("keep-spare"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%016d.pool", lastSeq+2)), make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeMismatch := snapshotDirBytes(t, dir)
+
+	for _, badReq := range []int64{MinSegmentSize, 512, 2048} {
+		if _, err := Inspect(ctx, dir, Options{SegmentSize: badReq}); !errors.Is(err, ErrSegmentSizeMismatch) || errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Inspect(SegmentSize=%d) = %v, want ErrSegmentSizeMismatch", badReq, err)
+		}
+		sBad, oerr := Open(ctx, dir, testOptions(Options{SegmentSize: badReq, PoolDepth: -1}))
+		if sBad != nil {
+			_ = sBad.Close()
+		}
+		if !errors.Is(oerr, ErrSegmentSizeMismatch) || errors.Is(oerr, ErrCorrupt) {
+			t.Fatalf("Open(SegmentSize=%d) = %v, want ErrSegmentSizeMismatch", badReq, oerr)
+		}
+		assertDirBytesUnchanged(t, dir, beforeMismatch)
+	}
+
+	// Now reopen with SegmentSize: 0 -> inherits 1024, discards residue and
+	// wrong-sized 512B pool, compacts stream 2, and refreshes stream 1's 300B
+	// install metadata cleanly!
+	stInh, err := Open(ctx, dir, testOptions(Options{}))
+	if err != nil {
+		t.Fatalf("Open(SegmentSize=0 inherit): %v", err)
+	}
+	if stInh.seg.maxSize != 1024 {
+		t.Fatalf("inherited maxSize = %d, want 1024", stInh.seg.maxSize)
+	}
+	if err := stInh.SetFloor(2, 6, []byte("f6")); err != nil {
+		t.Fatalf("SetFloor triggering 300B install pin refresh under inherited size: %v", err)
+	}
+	gotMeta, ok, err := stInh.FloorMeta(1)
+	if err != nil || !ok || !bytes.Equal(gotMeta, bigMeta) {
+		t.Fatalf("FloorMeta(1) = (%dB, %v, %v), want 300B", len(gotMeta), ok, err)
+	}
+	if err := stInh.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Directory with ONLY residue .seg and old-sized .pool establishes new
+	// requested SegmentSize without inheriting from discarded/inert files.
+	inertDir := testStoreDir(t)
+	if err := os.WriteFile(filepath.Join(inertDir, "0000000000000004.pool"), make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inertDir, "0000000000000005.seg"), make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stFresh, err := Open(ctx, inertDir, testOptions(Options{SegmentSize: 1024}))
+	if err != nil {
+		t.Fatalf("Open over inert+residue with new SegmentSize: %v", err)
+	}
+	if stFresh.seg.maxSize != 1024 || stFresh.seg.seq != 6 || stFresh.Metrics().PoolDepth != 0 {
+		t.Fatalf("inert+residue Open state: maxSize=%d seq=%d pool=%d, want 1024, 6, 0",
+			stFresh.seg.maxSize, stFresh.seg.seq, stFresh.Metrics().PoolDepth)
+	}
+	_ = stFresh.Close()
+
+	// 3. Disk-corruption & key precedence over ErrSegmentSizeMismatch (including
+	// physical over-length > replayChunk where the 1-byte probe past specEOF runs!).
+	key := testEncKey(0x61)
+	wrongKey := testEncKey(0x62)
+	t.Run("wrong-key-precedes-size-mismatch", func(t *testing.T) {
+		d := testStoreDir(t)
+		s, err := Open(ctx, d, testOptions(Options{SegmentSize: 512, EncryptionKey: key}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = s.Append(1, []Entry{ent(1, 1, []byte("enc"))}, nil, Durable)
+		_ = s.Close()
+		if _, err := Open(ctx, d, testOptions(Options{SegmentSize: 1024, EncryptionKey: wrongKey})); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("wrong key + wrong size Open = %v, want ErrInvalidKey", err)
+		}
+		if _, err := Inspect(ctx, d, Options{SegmentSize: 1024, EncryptionKey: wrongKey}); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("wrong key + wrong size Inspect = %v, want ErrInvalidKey", err)
+		}
+	})
+
+	t.Run("over-length-past-replayChunk-refuses-corrupt", func(t *testing.T) {
+		const bigSeg = replayChunk + 4096
+		for _, targetFinal := range []bool{false, true} {
+			d := testStoreDir(t)
+			s, err := Open(ctx, d, testOptions(Options{SegmentSize: bigSeg}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = s.Append(1, []Entry{ent(1, 1, make([]byte, int(bigSeg/2)))}, nil, Durable)
+			_ = s.Append(1, []Entry{ent(2, 1, make([]byte, int(bigSeg/2)+100))}, nil, Durable)
+			_ = s.Close()
+			sPaths, _ := filepath.Glob(filepath.Join(d, "*.seg"))
+			sort.Strings(sPaths)
+			victim := sPaths[0]
+			if targetFinal {
+				victim = sPaths[len(sPaths)-1]
+			}
+			f, err := os.OpenFile(victim, os.O_RDWR, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteAt([]byte{0}, bigSeg); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			_ = f.Close()
+			if _, err := Inspect(ctx, d, Options{SegmentSize: bigSeg * 2}); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("targetFinal=%v Inspect over-length = %v, want ErrCorrupt", targetFinal, err)
+			}
+			if _, err := Open(ctx, d, testOptions(Options{SegmentSize: bigSeg * 2})); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("targetFinal=%v Open over-length = %v, want ErrCorrupt", targetFinal, err)
+			}
+		}
+	})
+}
+
+func TestSegmentSizeCorruptionAndMismatchProperty(t *testing.T) {
+	ctx := context.Background()
+	rapid.Check(t, func(rt *rapid.T) {
+		segSz := rapid.SampledFrom([]int64{MinSegmentSize, 384, 512, 1024}).Draw(rt, "segSz")
+		dir := testStoreDir(t)
+		defer os.RemoveAll(dir)
+
+		st, err := Open(ctx, dir, testOptions(Options{SegmentSize: segSz}))
+		if err != nil {
+			rt.Fatal(err)
+		}
+		for i := uint64(1); i <= 6; i++ {
+			if err := st.Append(1, []Entry{ent(i, 1, make([]byte, 48))}, nil, Durable); err != nil {
+				rt.Fatal(err)
+			}
+		}
+		// Scrub while healthy must pass.
+		if _, err := st.Scrub(ctx); err != nil {
+			rt.Fatalf("healthy Scrub: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			rt.Fatal(err)
+		}
+
+		segs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+		sort.Strings(segs)
+		mode := rapid.IntRange(0, 5).Draw(rt, "mode")
+		victimIdx := rapid.IntRange(0, len(segs)-1).Draw(rt, "victim")
+		victim := segs[victimIdx]
+		raw, err := os.ReadFile(victim)
+		if err != nil {
+			rt.Fatal(err)
+		}
+
+		wantErr := ErrCorrupt
+		reqSz := segSz + 256 // deliberately mismatched request!
+		switch mode {
+		case 0: // Valid store, SegmentSize=0 inherits cleanly.
+			reqSz = 0
+			wantErr = ""
+		case 1: // Valid store, mismatched non-zero SegmentSize -> ErrSegmentSizeMismatch.
+			wantErr = ErrSegmentSizeMismatch
+		case 2: // Out-of-range segment_size (< MinSegmentSize or > MaxInt64) -> ErrCorrupt.
+			bad := rapid.SampledFrom([]uint64{0, 1, headerLen, uint64(MinSegmentSize - 1), uint64(math.MaxInt64) + 1, ^uint64(0)}).Draw(rt, "badRaw")
+			binary.LittleEndian.PutUint64(raw[segSizeOff:epochOff], bad)
+			if err := os.WriteFile(victim, raw, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		case 3: // Cross-segment conflicting valid segment_size -> ErrCorrupt.
+			if len(segs) < 2 {
+				return
+			}
+			binary.LittleEndian.PutUint64(raw[segSizeOff:epochOff], uint64(segSz*2))
+			if err := os.WriteFile(victim, raw, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		case 4: // Physical file length > declared segment_size -> ErrCorrupt.
+			raw = append(raw, 0)
+			if err := os.WriteFile(victim, raw, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		case 5: // Live Scrub catches mutated segment_size or over-length active/sealed file!
+			stLive, err := Open(ctx, dir, testOptions(Options{}))
+			if err != nil {
+				rt.Fatal(err)
+			}
+			defer func() { _ = stLive.Close() }()
+			liveSegs, _ := filepath.Glob(filepath.Join(dir, "*.seg"))
+			sort.Strings(liveSegs)
+			lv := liveSegs[rapid.IntRange(0, len(liveSegs)-1).Draw(rt, "liveVictim")]
+			lraw, _ := os.ReadFile(lv)
+			if rapid.Bool().Draw(rt, "extendLive") {
+				lraw = append(lraw, 0)
+			} else {
+				binary.LittleEndian.PutUint64(lraw[segSizeOff:epochOff], uint64(segSz*2))
+			}
+			if err := os.WriteFile(lv, lraw, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+			rep, serr := stLive.Scrub(ctx)
+			if !errors.Is(serr, ErrCorrupt) || len(rep.Findings) == 0 {
+				rt.Fatalf("live Scrub missed segment_size/length corruption: rep=%+v err=%v", rep, serr)
+			}
+			return
+		}
+
+		before := snapshotDirBytes(t, dir)
+		_, ierr := Inspect(ctx, dir, Options{SegmentSize: reqSz})
+		st2, oerr := Open(ctx, dir, testOptions(Options{SegmentSize: reqSz}))
+		if wantErr == "" {
+			if ierr != nil || oerr != nil {
+				if st2 != nil {
+					_ = st2.Close()
+				}
+				rt.Fatalf("inherit failed: ierr=%v oerr=%v", ierr, oerr)
+			}
+			if st2.seg.maxSize != segSz {
+				_ = st2.Close()
+				rt.Fatalf("inherited maxSize = %d, want %d", st2.seg.maxSize, segSz)
+			}
+			_ = st2.Close()
+			return
+		}
+		if st2 != nil {
+			_ = st2.Close()
+		}
+		if !errors.Is(ierr, wantErr) || !errors.Is(oerr, wantErr) {
+			rt.Fatalf("mode=%d: Inspect=%v Open=%v, want %v", mode, ierr, oerr, wantErr)
+		}
+		assertDirBytesUnchanged(t, dir, before)
 	})
 }

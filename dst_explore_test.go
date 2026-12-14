@@ -874,3 +874,79 @@ func TestDSTExploreMetricsAndFlushAgeSweep(t *testing.T) {
 	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 400}, sut)
 	sweepReport(t, seed, res, classes, []string{"snapshot-pre-rotation", "snapshot-post-rotation"})
 }
+
+// TestDSTExploreScrubReclaimRaceSweep explores concurrent Scrub(ctx) and
+// Remove(stream) prefix reclamation under DPOR: every schedule must either
+// verify the sealed segment before reclamation renames it away or skip the
+// retired segment cleanly without spurious fs.ErrNotExist errors or latches.
+func TestDSTExploreScrubReclaimRaceSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exploration sweep: off the -short path")
+	}
+	const seed = 23
+	classes := map[string]int{}
+	sut := func() error {
+		var failErr error
+		simulation.Host("db", func() {
+			simulation.Process("wal", func() {
+				opts := Options{
+					SegmentSize: MinSegmentSize,
+					PoolDepth:   2,
+					FS:          NoSyncFS(OSFS()),
+				}
+				st, err := Open(context.Background(), "/wal", opts)
+				if err != nil {
+					failErr = fmt.Errorf("open: %w", err)
+					return
+				}
+				for i := uint64(1); i <= 3; i++ {
+					if err := st.Append(7, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+						_ = st.Close()
+						failErr = fmt.Errorf("seed %d: %w", i, err)
+						return
+					}
+				}
+				var (
+					rep      ScrubReport
+					scrubErr error
+					remErr   error
+				)
+				start := make(chan struct{})
+				done := make(chan struct{}, 2)
+				go func() {
+					<-start
+					rep, scrubErr = st.Scrub(context.Background())
+					done <- struct{}{}
+				}()
+				go func() {
+					<-start
+					remErr = st.Remove(7)
+					done <- struct{}{}
+				}()
+				close(start)
+				<-done
+				<-done
+
+				poisoned := st.Poisoned()
+				closeErr := st.Close()
+				if scrubErr != nil || remErr != nil || closeErr != nil || poisoned {
+					failErr = fmt.Errorf("scrubErr=%v remErr=%v closeErr=%v poisoned=%v rep=%+v",
+						scrubErr, remErr, closeErr, poisoned, rep)
+					return
+				}
+				if len(rep.Findings) != 0 || len(rep.Errors) != 0 {
+					failErr = fmt.Errorf("unexpected scrub report on healthy/retired race: %+v", rep)
+					return
+				}
+				if rep.Segments >= 3 {
+					classes["scrubbed-before-reclaim"]++
+				} else {
+					classes["skipped-retired-segment"]++
+				}
+			})
+		})
+		return failErr
+	}
+	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 400}, sut)
+	sweepReport(t, seed, res, classes, []string{"scrubbed-before-reclaim", "skipped-retired-segment"})
+}
