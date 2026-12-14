@@ -26,14 +26,15 @@
 //
 // # Durability Classes and Sync Modes
 //
-// Every [Store.Append] and [Store.AppendAsync] selects a [Class]:
+// [Store.Append] selects a [Class], while [Store.AppendAsync] is always durable:
 //
-//   - [Durable] returns (or resolves its completion channel) only after the
-//     record is covered by a successful segment data flush.
-//   - [Lazy] is permitted on cell-only writes and rides unflushed until the
-//     next durable barrier or clean [Store.Close]. Across a crash, the
-//     recovered cell never regresses below the last acknowledged [Durable]
-//     cell write.
+//   - [Durable] returns (or, for [Store.AppendAsync], resolves its completion
+//     channel) only after the record is covered by a successful segment data
+//     flush (including a clean [Store.Close] draining accepted async appends).
+//   - [Lazy] is permitted on cell-only [Store.Append] writes and rides
+//     unflushed until the next durable barrier or clean [Store.Close]. Across
+//     a crash, the recovered cell never regresses below the last acknowledged
+//     [Durable] cell write.
 //
 // Two flush schedulers are available via [Options]:
 //

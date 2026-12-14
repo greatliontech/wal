@@ -237,11 +237,27 @@ func checkConformance(t *rapid.T, dir string, open openFn) {
 
 		switch rapid.IntRange(0, 13).Draw(t, "op") {
 		case 0, 1, 2, 3, 4: // entries, sometimes with a cell
-			if ms.sealed { // the fence refuses every Append shape
-				if err := st.Append(g, []Entry{ent(last+1, ms.epoch, nil)}, nil, Durable); !errors.Is(err, ErrSealed) {
+			if ms.sealed { // the fence refuses every Append and AppendAsync shape
+				if rapid.Bool().Draw(t, "asyncSealed") {
+					if seq, done, err := st.AppendAsync(g, []Entry{ent(last+1, ms.epoch, nil)}, nil); !errors.Is(err, ErrSealed) || seq != 0 || done != nil {
+						t.Fatalf("sealed stream accepted async entries: (%d, %v, %v)", seq, done, err)
+					}
+				} else if err := st.Append(g, []Entry{ent(last+1, ms.epoch, nil)}, nil, Durable); !errors.Is(err, ErrSealed) {
 					t.Fatalf("sealed stream accepted entries: %v", err)
 				}
 				continue
+			}
+			// Starting past last+1 (including > 1 on a fresh or just-Removed
+			// stream) must refuse with zero mutation.
+			if rapid.IntRange(0, 4).Draw(t, "gapProbe") == 0 {
+				gapIdx := last + 2
+				if rapid.Bool().Draw(t, "asyncGap") {
+					if seq, done, err := st.AppendAsync(g, []Entry{ent(gapIdx, ms.epoch, []byte("g"))}, cellOf(9, 9, 9)); err == nil || seq != 0 || done != nil {
+						t.Fatalf("gap AppendAsync(%d > %d+1) accepted: (%d, %v, %v)", gapIdx, last, seq, done, err)
+					}
+				} else if err := st.Append(g, []Entry{ent(gapIdx, ms.epoch, []byte("g"))}, cellOf(9, 9, 9), Durable); err == nil {
+					t.Fatalf("gap Append(%d > %d+1) accepted", gapIdx, last)
+				}
 			}
 			start := rapid.Uint64Range(first, last+1).Draw(t, "start")
 			if start <= last {
@@ -275,7 +291,21 @@ func checkConformance(t *rapid.T, dir string, open openFn) {
 					rapid.Uint64Range(0, 9).Draw(t, "leadEpoch"),
 				}}
 			}
-			if err := st.Append(g, ents, cell, Durable); err != nil {
+			if rapid.Bool().Draw(t, "useAsync") {
+				seq, done, err := st.AppendAsync(g, ents, cell)
+				if err != nil {
+					t.Fatalf("appendAsync: %v", err)
+				}
+				if seq == 0 || done == nil {
+					t.Fatalf("appendAsync returned (%d, %v), want (>0, non-nil)", seq, done)
+				}
+				if err := <-done; err != nil {
+					t.Fatalf("appendAsync done: %v", err)
+				}
+				if got := st.DurableSeq(); got < seq {
+					t.Fatalf("DurableSeq = %d after AppendAsync seq=%d, want >= %d", got, seq, seq)
+				}
+			} else if err := st.Append(g, ents, cell, Durable); err != nil {
 				t.Fatalf("append: %v", err)
 			}
 			ms.append(ents)
@@ -308,7 +338,18 @@ func checkConformance(t *rapid.T, dir string, open openFn) {
 				ms.cell.Words[3] == cell.Words[3] && ms.cell.Words[4] == cell.Words[4] {
 				class = Lazy
 			}
-			if err := st.Append(g, nil, cell, class); err != nil {
+			if class == Durable && rapid.Bool().Draw(t, "useAsyncCell") {
+				seq, done, err := st.AppendAsync(g, nil, cell)
+				if err != nil {
+					t.Fatalf("appendAsync cell: %v", err)
+				}
+				if err := <-done; err != nil {
+					t.Fatalf("appendAsync cell done: %v", err)
+				}
+				if got := st.DurableSeq(); got < seq {
+					t.Fatalf("DurableSeq = %d after cell seq=%d, want >= %d", got, seq, seq)
+				}
+			} else if err := st.Append(g, nil, cell, class); err != nil {
 				t.Fatalf("append cell: %v", err)
 			}
 			c := *cell

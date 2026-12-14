@@ -207,7 +207,7 @@ func benchAppendAsyncPipelined(b *testing.B, key []byte) {
 						}
 					}
 					entBuf[0].Index = uint64(i + 2)
-					_, done, err := st.AppendAsync(1, entBuf[:], nil, Durable)
+					_, done, err := st.AppendAsync(1, entBuf[:], nil)
 					if err != nil {
 						b.Fatal(err)
 					}

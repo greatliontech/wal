@@ -98,9 +98,12 @@ func (w *Store) Scrub(ctx context.Context) (ScrubReport, error) {
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
+	w.scrubRan.Store(true)
+	if err := s.readErr(); err != nil {
+		return rep, err
+	}
 	select {
 	case w.scrubSem <- struct{}{}:
-		w.scrubRan.Store(true)
 		defer func() { <-w.scrubSem }()
 	case <-ctx.Done():
 		if err := s.readErr(); err != nil {

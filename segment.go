@@ -229,12 +229,18 @@ type segments struct {
 		// perpetually runnable while the flusher slept its batching
 		// window — a busy-spin on real hardware (wall-clock timers still
 		// fire) and a livelock under a virtual clock.
-		work    *sync.Cond
-		synced  uint64
-		demand  uint64
-		syncing bool
-		closing bool
-		err     error
+		work   *sync.Cond
+		synced uint64
+		// ackedBeforeClose tracks the highest seq whose covering flush
+		// published before Close set closing=true. Calls caught by shutdown
+		// before their covering flush completes receive ErrClosed even when
+		// Close's final flush persists their bytes, whereas calls whose flush
+		// already published before shutdown began still ack nil.
+		ackedBeforeClose uint64
+		demand           uint64
+		syncing          bool
+		closing          bool
+		err              error
 		// poisoned mirrors err != nil for the read gate's lock-free
 		// fast path. WRITE ORDER IS LOAD-BEARING: the flag stores
 		// INSIDE the mu critical section that set err, so any
@@ -245,12 +251,12 @@ type segments struct {
 		// contract at atomic cost on the un-poisoned path.
 		poisoned atomic.Bool
 		// comps holds the async appends' outstanding completions,
-		// min-ordered by seq: a wave or seal fires everything the
-		// new watermark covers, in watermark order — per-stream
-		// completions therefore resolve in submission order (the
-		// watermark is monotone and same-stream submits are
-		// caller-serialized). Poison and close fire the whole heap
-		// (the original error / ErrClosed).
+		// min-ordered by seq: a wave, seal, or clean final Close flush
+		// fires everything the new watermark covers, in watermark order —
+		// per-stream completions therefore resolve in submission order
+		// (the watermark is monotone and same-stream submits are
+		// caller-serialized). Poison fires the whole heap with the
+		// original error.
 		comps compHeap
 		// compDriverOn marks the wave-mode completion driver started
 		// (lazily, at the first wave-mode registration): pipe mode's
@@ -1546,7 +1552,7 @@ func applyOp(s *segments, ix *index, cellsRS map[uint64]replayCell, meta *segMet
 		ix.noteFloor(op.stream, op.seed, op.recSeq, op.meta)
 		applyCoreTouch(meta, &s.stream(op.stream).cur, writeTouch{stream: op.stream, floorIdx: op.seed})
 	case 't': // tombstone: prior records are dead
-		ix.removeStream(op.stream)
+		ix.removeStream(op.stream, seq)
 		delete(cellsRS, op.stream)
 		st := s.stream(op.stream)
 		*st = streamState{}
@@ -2782,9 +2788,8 @@ func (s *segments) failCompsLocked(err error) {
 
 // registerCompletion returns a channel resolving when every write at
 // or below seq is durable (nil), the store poisons (the original
-// error), or the store closes over the outstanding wait (ErrClosed —
-// a caller lifecycle breach made loud, never silent). Already-covered seqs
-// resolve immediately.
+// error), or an out-of-contract submission straddled Close after
+// shutdown began (ErrClosed). Already-covered seqs resolve immediately.
 func (s *segments) registerCompletion(seq uint64) <-chan error {
 	ch := make(chan error, 1)
 	sy := &s.sy
@@ -2792,10 +2797,10 @@ func (s *segments) registerCompletion(seq uint64) <-chan error {
 	switch {
 	case sy.err != nil:
 		ch <- sy.err
+	case sy.ackedBeforeClose >= seq:
+		ch <- nil
 	case sy.closing:
 		ch <- ErrClosed
-	case sy.synced >= seq:
-		ch <- nil
 	default:
 		if seq > sy.demand {
 			sy.demand = seq
@@ -3382,10 +3387,13 @@ func (s *segments) publishFlush(target uint64, isWave bool) error {
 			s.lastBatch.Store(target - sy.synced)
 		}
 		sy.synced = target
+		if !sy.closing {
+			sy.ackedBeforeClose = target
+		}
 		s.syncedMirror.Store(target)
-		s.fireCompsLocked()
 		sy.cond.Broadcast()
 	}
+	s.fireCompsLocked()
 	return nil
 }
 
@@ -3458,7 +3466,7 @@ func (s *segments) sync(seq uint64) error {
 			sy.mu.Unlock()
 			return err
 		}
-		if sy.synced >= seq {
+		if sy.ackedBeforeClose >= seq {
 			sy.mu.Unlock()
 			return nil
 		}
@@ -3973,40 +3981,61 @@ func floorsSatisfied(m *segMeta, live map[uint64]*streamState) bool {
 	return true
 }
 
+func (s *segments) minInServiceSeq() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.sealed) > 0 {
+		return s.sealed[0].seq
+	}
+	if s.active != nil {
+		return s.active.seq
+	}
+	return s.seq
+}
+
 // reclaimBlockers reports len(s.sealed) and appends into dst[:0] the sorted
 // ascending IDs of all non-tombstoned streams whose non-superseded entries in
-// s.sealed[0] exceed their live floor. Streams pinning s.sealed[0] solely via
-// metadata pins (cell, floor, install, seal) are excluded.
-func (s *segments) reclaimBlockers(dst []uint64) ([]uint64, int, error) {
-	if err := s.readErr(); err != nil {
-		return nil, 0, err
-	}
-	s.mu.Lock()
-	if s.f == nil || s.closed.Load() {
-		s.mu.Unlock()
-		if err := s.poisonErr(); err != nil {
+// s.sealed[0] exceed their published floor in ix. Streams pinning s.sealed[0]
+// solely via metadata pins (cell, floor, install, seal) are excluded.
+func (s *segments) reclaimBlockers(dst []uint64, ix *index) ([]uint64, int, error) {
+	for {
+		if err := s.readErr(); err != nil {
 			return nil, 0, err
 		}
-		return nil, 0, ErrClosed
-	}
-	sealedN := len(s.sealed)
-	if sealedN == 0 {
+		s.mu.Lock()
+		if s.f == nil || s.closed.Load() {
+			s.mu.Unlock()
+			if err := s.poisonErr(); err != nil {
+				return nil, 0, err
+			}
+			return nil, 0, ErrClosed
+		}
+		sealedN := len(s.sealed)
+		if sealedN == 0 {
+			s.mu.Unlock()
+			return dst[:0], 0, nil
+		}
+		m := s.sealed[0]
 		s.mu.Unlock()
-		return dst[:0], 0, nil
-	}
-	m := s.sealed[0]
-	out := dst[:0]
-	for g, ss := range m.streams {
-		if ss.maxIdx == 0 {
+
+		out := ix.filterReclaimBlockers(m, dst[:0])
+
+		s.mu.Lock()
+		if s.f == nil || s.closed.Load() {
+			s.mu.Unlock()
+			if err := s.poisonErr(); err != nil {
+				return nil, 0, err
+			}
+			return nil, 0, ErrClosed
+		}
+		sameHead := len(s.sealed) == sealedN && s.sealed[0] == m
+		s.mu.Unlock()
+		if !sameHead {
 			continue
 		}
-		if streamEntriesBlockSegment(m.seq, ss, s.streams[g]) {
-			out = append(out, g)
-		}
+		sortUint64s(out, &s.sortScratch)
+		return out, sealedN, nil
 	}
-	s.mu.Unlock()
-	sortUint64s(out, &s.sortScratch)
-	return out, sealedN, nil
 }
 
 // syncFile and syncDir bracket every flush issued to the filesystem,
@@ -4122,18 +4151,18 @@ func (s *segments) statsInto(st *Stats) {
 	st.LiveBytes += s.liveBytes.Load()
 }
 
-func (s *segments) close() error {
+func (s *segments) beginClose() bool {
 	s.closed.Store(true)
 	s.sy.mu.Lock()
 	s.sy.closing = true
-	// Outstanding async completions at Close breach the caller lifecycle
-	// contract (no call in flight) — loud and safe, never silent:
-	// each resolves ErrClosed, no durability ack.
-	s.failCompsLocked(ErrClosed)
 	driver := s.sy.compDriverOn
 	s.sy.cond.Broadcast()
 	s.sy.work.Signal()
 	s.sy.mu.Unlock()
+	return driver
+}
+
+func (s *segments) close(driver bool) error {
 	if s.pipe {
 		<-s.flusherDone
 	}
@@ -4177,6 +4206,9 @@ func (s *segments) close() error {
 		return perr
 	}
 	if s.f == nil {
+		s.sy.mu.Lock()
+		s.failCompsLocked(ErrClosed)
+		s.sy.mu.Unlock()
 		if s.dirf != nil {
 			err := s.dirf.Close()
 			s.dirf = nil
@@ -4184,7 +4216,29 @@ func (s *segments) close() error {
 		}
 		return nil
 	}
+	finalTarget := s.writeSeq.Load()
 	err := s.syncFile(s.f)
+	if err != nil {
+		s.poison(err)
+		_ = s.f.Close()
+		s.setActiveFileLocked(nil)
+		if s.dirf != nil {
+			_ = s.dirf.Close()
+			s.dirf = nil
+		}
+		return s.poisonErr()
+	}
+	if finalTarget > s.syncedMirror.Load() {
+		if perr := s.publishFlush(finalTarget, false); perr != nil {
+			_ = s.f.Close()
+			s.setActiveFileLocked(nil)
+			if s.dirf != nil {
+				_ = s.dirf.Close()
+				s.dirf = nil
+			}
+			return perr
+		}
+	}
 	if cerr := s.f.Close(); err == nil {
 		err = cerr
 	}

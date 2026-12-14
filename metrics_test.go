@@ -703,7 +703,7 @@ func TestFlushWatermarkAndMetricsProperty(t *testing.T) {
 
 			var opErr error
 			if kind == 2 {
-				_, done, submitErr := st.AppendAsync(stream, ents, cell, class)
+				_, done, submitErr := st.AppendAsync(stream, ents, cell)
 				if submitErr != nil {
 					opErr = submitErr
 				} else {

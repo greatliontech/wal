@@ -387,7 +387,7 @@ func TestRecordTooLargeBoundaries(t *testing.T) {
 				if err := st.Append(1, []Entry{ent(2, 1, make([]byte, exactAppendPayload+1))}, useBadCell, Durable); !errors.Is(err, ErrRecordTooLarge) {
 					t.Fatalf("Append(+1B) = %v, want ErrRecordTooLarge", err)
 				}
-				if _, done, err := st.AppendAsync(1, []Entry{ent(2, 1, make([]byte, exactAppendPayload+1))}, useBadCell, Durable); !errors.Is(err, ErrRecordTooLarge) || done != nil {
+				if _, done, err := st.AppendAsync(1, []Entry{ent(2, 1, make([]byte, exactAppendPayload+1))}, useBadCell); !errors.Is(err, ErrRecordTooLarge) || done != nil {
 					t.Fatalf("AppendAsync(+1B) = (done=%v, err=%v), want (nil, ErrRecordTooLarge)", done, err)
 				}
 				if st.Poisoned() {
@@ -513,7 +513,7 @@ func TestMaxUint64IndexRejected(t *testing.T) {
 	}, nil, Durable); err == nil {
 		t.Fatal("Append([MaxUint64-1, MaxUint64]) succeeded, want rejection")
 	}
-	if _, done, err := st.AppendAsync(1, []Entry{{Index: math.MaxUint64, Epoch: 5}}, nil, Durable); err == nil || done != nil {
+	if _, done, err := st.AppendAsync(1, []Entry{{Index: math.MaxUint64, Epoch: 5}}, nil); err == nil || done != nil {
 		t.Fatalf("AppendAsync(MaxUint64) = (done=%v, err=%v), want rejection", done, err)
 	}
 

@@ -109,8 +109,8 @@ All blocking lifecycle and full-scan calls (`Open`, `Inspect`, `Store.ScanLive`,
 - **Implicit stream lifecycle:** Streams are named by `uint64` IDs (`0` included) and spring into existence on their first `Append`, `AppendAsync`, `Install`, or `Seal`. `Streams()` returns the sorted ascending list of all non-tombstoned stream IDs holding any live state.
 - **Entry indices and atomic rewinds:** Entries within a batch must carry contiguous ascending `Index` values in `[1, math.MaxUint64)`, starting at `i <= Last(stream) + 1`, and must carry at least one entry above the stream's floor (`entries[len(entries)-1].Index > floor`, or the append is rejected upfront with a validation error). Appending at `i <= Last(stream)` atomically rewinds the stream from `i` onward — displaced entries above `i - 1` are never served again, even across restarts.
 - **State cells and durability classes:** Each stream has one five-word register (`Cell{Words: [5]uint64{...}}`). Passing a non-nil `*Cell` to `Append` or `AppendAsync` persists the cell and entries together as one indivisible record:
-  - **`Durable`:** Required whenever `len(entries) > 0` (and valid for cell-only writes). `Append` waits for flush coverage. `AppendAsync` returns after submission; its `done` channel reports the flush result.
-  - **`Lazy`:** Permitted only for cell-only writes (`len(entries) == 0`). Rides in memory/page cache until the next durable flush or clean `Close()`. Across a crash, the recovered cell is the highest-revision surviving cell — at least the last acknowledged `Durable` cell write.
+  - **`Durable`:** Required whenever `len(entries) > 0` (and valid for cell-only writes). `Append` waits for flush coverage. `AppendAsync(stream, entries, cell)` is always durable (no `Class` parameter) and returns `(seq, done, nil)` after submission; its `done` channel reports the flush result (and `Close()` drains all accepted `AppendAsync` completions before returning).
+  - **`Lazy` (`Append` only):** Permitted only for cell-only `Append(stream, nil, &cell, wal.Lazy)` writes. Rides in memory/page cache until the next durable flush or clean `Close()`. Across a crash, the recovered cell is the highest-revision surviving cell — at least the last acknowledged `Durable` cell write.
 
 In durable mode, `DurableSeq() >= seq` confirms flush coverage for a `Durable` submission while the store is open and unpoisoned. A successful segment seal during rotation covers all writes in the old segment, including `Lazy` cells. If provisioning the next segment fails, use `done` for each submission's result: the failure poisons the store but cannot undo a completion that already succeeded.
 
@@ -131,7 +131,7 @@ In durable mode, `DurableSeq() >= seq` confirms flush coverage for a `Durable` s
 - **`SetFloor(stream, index, meta)`:** Raises the stream's compaction floor to `index` (`floor < index <= last`), retaining the epoch of the entry at `index` (so `Epoch(stream, floor)` stays defined) and storing `meta` verbatim for `FloorMeta(stream)`. Triggers prefix segment reclamation automatically.
 - **`Install(stream, index, epoch, meta)`:** Atomically raises `floor` to `index` (`1 <= index < math.MaxUint64`, legal past `last`) with the caller-supplied `epoch` and `meta`, leaving any entries strictly above `index` and the stream's `Cell` untouched. Ideal for consensus snapshot installation.
 - **`Seal(stream)`:** Durably fences a stream so all subsequent `Append`, `AppendAsync`, and `Install` calls return `ErrSealed` across restarts until `Remove(stream)` retires it. Sealing is idempotent and works preemptively on never-written stream IDs, while reads and `SetFloor` remain legal on sealed streams.
-- **`Remove(stream)`:** Writes a durable tombstone record, erases all live state for `stream`, and triggers segment reclamation. Subsequent writes to `stream` start a brand-new stream at any index (`First == 1`, `Last == 0`, no cell, unsealed).
+- **`Remove(stream)`:** Writes a durable tombstone record, resets `stream` to the never-written state (`First == 1`, `Last == 0`, no cell, no floor metadata, unsealed), and triggers segment reclamation. Recreating `stream` follows the same starting-index rule as a never-written stream (entry `1` first, or a higher index after establishing a floor with `Install`).
 - **`ReclaimBlockers(dst)`:** Returns `(streams, len(sealed), nil)` naming the sorted stream IDs whose uncompacted entries in the oldest sealed segment exceed their current floor — enabling multi-shard storage engines to flush only the specific shards holding back disk reclamation.
 
 ### Sync Modes and Configuration (`Options`)
@@ -191,7 +191,7 @@ Match sentinel errors with `errors.Is`:
 | `ErrInvalidKey` | Non-32-byte `Options.EncryptionKey`, encrypted/unencrypted mode mismatch, or wrong key on `Open` / `Inspect`. Never wraps `ErrCorrupt`. |
 | `ErrCorrupt` | Structural on-disk corruption (header/version/segment-size violation, AEAD authentication failure, invalid payload, non-final seal-point mismatch, provider hole, or non-canonical `.seg`/`.pool` filename) on `Open`, `Inspect`, cold `Entries`/`Epoch`, `ScanLive`, or `Scrub`. Cold-read and dead-segment `Scrub` findings do not poison, while load-bearing `Scrub` findings poison. |
 | `ErrLocked` | Another `Store` handle already holds the directory's exclusive advisory lock. |
-| `ErrClosed` | Operational read, write, `Scrub`, or straddled async wait on a `Store` after `Close()` has begun. |
+| `ErrClosed` | Operational read, write, `Scrub`, or concurrent straddling write wait on a `Store` after `Close()` has begun. |
 
 ## Architecture, Specifications, and Testing
 

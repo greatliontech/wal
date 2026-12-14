@@ -682,6 +682,7 @@ func (gr *ackedStream) last() uint64 {
 // the metadata entering the same fold as a floor record's.
 func (a *ackedState) applyInstall(g, index, epoch uint64, meta []byte) {
 	gr := a.stream(g)
+	gr.removed = false
 	if index <= gr.floor {
 		return
 	}
@@ -1886,4 +1887,443 @@ func TestConfinedFSRootAndNestedDirCrashDurability(t *testing.T) {
 			_ = badSt.Close()
 		})
 	}
+}
+
+type activeSyncCoverEvent struct {
+	seamIdx    int
+	coveredSeq uint64
+}
+
+type pipelinedCoverFS struct {
+	FS
+	cfs      *crashFS
+	writeSeq func() uint64
+	mu       sync.Mutex
+	files    []*pipelinedCoverFile
+	covers   []activeSyncCoverEvent
+}
+
+func (p *pipelinedCoverFS) Unwrap() FS { return p.FS }
+
+func (p *pipelinedCoverFS) Create(name string) (File, error) {
+	f, err := p.FS.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	cf := &pipelinedCoverFile{File: f, parent: p, name: name}
+	p.mu.Lock()
+	p.files = append(p.files, cf)
+	p.mu.Unlock()
+	return cf, nil
+}
+
+func (p *pipelinedCoverFS) OpenWrite(name string) (File, error) {
+	f, err := p.FS.OpenWrite(name)
+	if err != nil {
+		return nil, err
+	}
+	cf := &pipelinedCoverFile{File: f, parent: p, name: name}
+	p.mu.Lock()
+	p.files = append(p.files, cf)
+	p.mu.Unlock()
+	return cf, nil
+}
+
+func (p *pipelinedCoverFS) Rename(oldname, newname string) error {
+	if err := p.FS.Rename(oldname, newname); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	for _, cf := range p.files {
+		if cf.name == oldname {
+			cf.name = newname
+		}
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *pipelinedCoverFS) coveredAt(k int) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var cov uint64
+	for _, ev := range p.covers {
+		if ev.seamIdx <= k && ev.coveredSeq > cov {
+			cov = ev.coveredSeq
+		}
+	}
+	return cov
+}
+
+type pipelinedCoverFile struct {
+	File
+	parent *pipelinedCoverFS
+	name   string
+}
+
+func (f *pipelinedCoverFile) Datasync() error {
+	f.parent.mu.Lock()
+	isSeg := filepath.Ext(f.name) == ".seg"
+	f.parent.mu.Unlock()
+	var preSeq uint64
+	if isSeg && f.parent.writeSeq != nil {
+		preSeq = f.parent.writeSeq()
+	}
+	if err := f.File.Datasync(); err != nil {
+		return err
+	}
+	if isSeg && preSeq > 0 {
+		seamIdx := f.parent.cfs.opCount()
+		f.parent.mu.Lock()
+		f.parent.covers = append(f.parent.covers, activeSyncCoverEvent{
+			seamIdx:    seamIdx,
+			coveredSeq: preSeq,
+		})
+		f.parent.mu.Unlock()
+	}
+	return nil
+}
+
+type streamPrefixStep struct {
+	submitStart int
+	ackSeam     int
+	seq         uint64
+	state       *ackedState
+}
+
+// TestCrashSchedulesPipelinedAsyncPrefix verifies REQ-wal-acked-durable for
+// pipelined multi-in-flight AppendAsync workloads across rotations, rewinds,
+// cell revisions, lazy cell writes, SetFloor, Install, Remove + recreation,
+// Seal, page/prefix tears, and the flush-to-publication window:
+//   - every append covered by a completed flush barrier (even before its done
+//     channel is read or published) or observed via DurableSeq survives every
+//     crash point;
+//   - beyond the mandatory flush-covered floor, zero or more subsequent
+//     pipelined appends survive strictly as a whole-record ordered prefix per
+//     stream (never gapped like A, C without B, and never partial).
+func TestCrashSchedulesPipelinedAsyncPrefix(t *testing.T) {
+	streams := []uint64{1, 2, 3}
+	for _, arm := range []struct {
+		name string
+		opts Options
+	}{
+		{"wave", Options{SegmentSize: 1024}},
+		{"pipe+prewarm", Options{SegmentSize: 1024, Pipe: true, Prewarm: true}},
+		{"encrypted-wave", Options{SegmentSize: 1024, EncryptionKey: testEncKey(0x61)}},
+		{"encrypted-pipe+prewarm", Options{SegmentSize: 1024, Pipe: true, Prewarm: true, EncryptionKey: testEncKey(0x63)}},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			cfs := newCrashFS()
+			var st *Store
+			pfs := &pipelinedCoverFS{
+				FS:  cfs,
+				cfs: cfs,
+				writeSeq: func() uint64 {
+					if st == nil {
+						return 0
+					}
+					return st.seg.writeSeq.Load()
+				},
+			}
+			o := arm.opts
+			o.CacheBytes = -1
+			o.FS = pfs
+
+			var err error
+			st, err = Open(context.Background(), filepath.Join(os.TempDir(), "wal-pipe-crash"), o)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			perStream := map[uint64][]streamPrefixStep{}
+			cur := map[uint64]*ackedState{}
+			for _, g := range streams {
+				base := newAckedState()
+				cur[g] = base
+				perStream[g] = []streamPrefixStep{{submitStart: 0, ackSeam: 0, seq: 0, state: base.clone()}}
+			}
+
+			type waiter struct {
+				g       uint64
+				stepIdx int
+				done    <-chan error
+			}
+			var pending []waiter
+
+			// Hold flushes during pipelined bursts so 3-4 consecutive appends per
+			// stream share a single barrier and straddle volatile/torn crash points.
+			var holdMu sync.Mutex
+			var holdCh chan struct{}
+			st.seg.flushGate = func() {
+				holdMu.Lock()
+				ch := holdCh
+				holdMu.Unlock()
+				if ch != nil {
+					<-ch
+				}
+			}
+			beginBurst := func() {
+				holdMu.Lock()
+				if holdCh == nil {
+					holdCh = make(chan struct{})
+				}
+				holdMu.Unlock()
+			}
+			drainBurst := func() {
+				holdMu.Lock()
+				ch := holdCh
+				holdCh = nil
+				holdMu.Unlock()
+				if ch != nil {
+					close(ch)
+				}
+				for _, w := range pending {
+					if err := <-w.done; err != nil {
+						t.Fatalf("async waiter s%d step %d: %v", w.g, w.stepIdx, err)
+					}
+					ackAt := cfs.opCount()
+					step := &perStream[w.g][w.stepIdx]
+					if ackAt < step.ackSeam {
+						step.ackSeam = ackAt
+					}
+				}
+				pending = pending[:0]
+			}
+
+			submitAsync := func(g uint64, ents []Entry, cell *Cell) {
+				if wl, ok := appendWireLen(ents, cell != nil, st.seg.cipher != nil); ok {
+					st.seg.mu.Lock()
+					rem := st.seg.maxSize - st.seg.size
+					st.seg.mu.Unlock()
+					if wl > rem {
+						drainBurst()
+						beginBurst()
+					}
+				}
+				start := cfs.opCount()
+				seq, done, err := st.AppendAsync(g, ents, cell)
+				if err != nil {
+					t.Fatalf("AppendAsync s%d: %v", g, err)
+				}
+				nextState := cur[g].clone()
+				nextState.applyAppend(g, ents, cell, Durable)
+				cur[g] = nextState
+				idx := len(perStream[g])
+				perStream[g] = append(perStream[g], streamPrefixStep{
+					submitStart: start,
+					ackSeam:     math.MaxInt,
+					seq:         seq,
+					state:       nextState.clone(),
+				})
+				pending = append(pending, waiter{g: g, stepIdx: idx, done: done})
+			}
+			runSync := func(g uint64, isLazy bool, fn func() error, apply func(*ackedState)) {
+				start := cfs.opCount()
+				if err := fn(); err != nil {
+					t.Fatalf("sync op s%d: %v", g, err)
+				}
+				end := cfs.opCount()
+				nextState := cur[g].clone()
+				apply(nextState)
+				cur[g] = nextState
+				ackSeam := end
+				var seq uint64
+				if isLazy {
+					// Lazy cell writes carry no durability ack until a later barrier.
+					ackSeam = math.MaxInt
+					seq = math.MaxUint64
+				} else {
+					seq = st.seg.writeSeq.Load()
+				}
+				perStream[g] = append(perStream[g], streamPrefixStep{
+					submitStart: start,
+					ackSeam:     ackSeam,
+					seq:         seq,
+					state:       nextState.clone(),
+				})
+			}
+
+			// Burst 1: 4 pipelined appends per stream across rotations + lazy cell.
+			beginBurst()
+			for i := uint64(1); i <= 4; i++ {
+				for _, g := range streams {
+					submitAsync(g, []Entry{
+						ent(i, 1, bytes.Repeat([]byte{byte(g), byte(i)}, 28)),
+					}, cellOf(1, g, i))
+				}
+			}
+			runSync(1, true,
+				func() error {
+					if wl, ok := appendWireLen(nil, true, st.seg.cipher != nil); ok {
+						st.seg.mu.Lock()
+						rem := st.seg.maxSize - st.seg.size
+						st.seg.mu.Unlock()
+						if wl > rem {
+							drainBurst()
+							beginBurst()
+						}
+					}
+					return st.Append(1, nil, cellOf(1, 1, 99), Lazy)
+				},
+				func(a *ackedState) { a.applyAppend(1, nil, cellOf(1, 1, 99), Lazy) })
+			drainBurst()
+
+			// Burst 2: pipelined rewind + extension on stream 2, floor raise on
+			// stream 1, and Remove + Install-above-1 + pipelined appends on stream 3.
+			runSync(1, false,
+				func() error { return st.SetFloor(1, 2, []byte("f2")) },
+				func(a *ackedState) { a.applyFloor(1, 2, []byte("f2")) })
+			runSync(3, false,
+				func() error { return st.Remove(3) },
+				func(a *ackedState) { a.applyRemove(3) })
+			runSync(3, false,
+				func() error { return st.Install(3, 5, 3, []byte("inst5")) },
+				func(a *ackedState) { a.applyInstall(3, 5, 3, []byte("inst5")) })
+
+			beginBurst()
+			submitAsync(2, []Entry{ent(3, 2, []byte("rw3")), ent(4, 2, []byte("rw4"))}, cellOf(2, 2, 4))
+			submitAsync(2, []Entry{ent(5, 2, []byte("rw5"))}, nil)
+			submitAsync(2, []Entry{ent(6, 2, []byte("rw6"))}, cellOf(2, 2, 6))
+			submitAsync(1, []Entry{ent(5, 1, bytes.Repeat([]byte{0x51}, 36))}, cellOf(1, 1, 5))
+			submitAsync(1, []Entry{ent(6, 1, bytes.Repeat([]byte{0x61}, 36))}, nil)
+			submitAsync(3, []Entry{ent(6, 3, []byte("s3-6"))}, cellOf(3, 3, 6))
+			submitAsync(3, []Entry{ent(7, 3, []byte("s3-7"))}, cellOf(3, 3, 7))
+			drainBurst()
+
+			runSync(2, false,
+				func() error { return st.Seal(2) },
+				func(a *ackedState) { a.applySeal(2) })
+			st.seg.flushGate = nil
+			finalWriteSeq := st.seg.writeSeq.Load()
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+
+			total := len(cfs.events)
+			if gotCov := pfs.coveredAt(total); gotCov < finalWriteSeq {
+				t.Fatalf("pipelinedCoverFS tracked covSeq=%d at end of workload, want >= %d (prewarm rename tracking broken)", gotCov, finalWriteSeq)
+			}
+			observedMidBurstPrefix := false
+			for _, mode := range []struct {
+				name string
+				pick func(int) int
+				tear func(i, n int) int
+			}{
+				{"survive-all", func(n int) int { return n }, func(_, n int) int { return n }},
+				{"vanish-none", func(int) int { return 0 }, func(_, _ int) int { return 0 }},
+				{"torn-half", func(n int) int { return n / 2 }, func(i, n int) int { return (i*37 + 13) % (n + 1) }},
+				{"keep-prefix-tear-tail", func(n int) int { return n }, func(i, n int) int {
+					if i%2 == 0 {
+						return n
+					}
+					return n / 2
+				}},
+			} {
+				for k := 1; k <= total; k++ {
+					walDir := filepath.Join(testStoreDir(t), "wal")
+					if err := os.MkdirAll(walDir, 0o755); err != nil {
+						t.Fatalf("mkdir: %v", err)
+					}
+					if err := materializeCrash(walDir, cfs.events, k, mode.pick, mode.tear); err != nil {
+						t.Fatalf("materialize %s k=%d: %v", mode.name, k, err)
+					}
+					rec, err := Open(context.Background(), walDir, testOptions(Options{
+						SegmentSize:   arm.opts.SegmentSize,
+						CacheBytes:    -1,
+						EncryptionKey: arm.opts.EncryptionKey,
+					}))
+					if err != nil {
+						t.Fatalf("%s crash op %d: reopen refused: %v", mode.name, k, err)
+					}
+
+					covSeq := pfs.coveredAt(k)
+					for _, g := range streams {
+						steps := perStream[g]
+						minIdx := 0
+						maxIdx := 0
+						for idx, sp := range steps {
+							if sp.submitStart < k {
+								maxIdx = idx
+							}
+							if idx > 0 && (sp.ackSeam <= k || (sp.seq != math.MaxUint64 && sp.seq <= covSeq)) {
+								minIdx = idx
+							}
+						}
+						matched := -1
+						for idx := minIdx; idx <= maxIdx; idx++ {
+							if matchStreamReadOnly(rec, g, steps[idx].state) == nil {
+								matched = idx
+								break
+							}
+							// §4.3 split-cell candidate: pin-refresh may durably
+							// re-emit step idx+1's cell ahead of its entries.
+							if idx+1 <= maxIdx {
+								if split := splitCellCandidate(steps[idx].state, steps[idx+1].state, g); split != nil {
+									if matchStreamReadOnly(rec, g, split) == nil {
+										matched = idx
+										break
+									}
+								}
+							}
+						}
+						if matched < 0 {
+							errMin := matchStreamReadOnly(rec, g, steps[minIdx].state)
+							errMax := matchStreamReadOnly(rec, g, steps[maxIdx].state)
+							_ = rec.Close()
+							t.Fatalf("%s crash op %d stream %d (covSeq=%d): recovered state matches no ordered prefix in [%d..%d]:\n min(%d): %v\n max(%d): %v",
+								mode.name, k, g, covSeq, minIdx, maxIdx, minIdx, errMin, maxIdx, errMax)
+						}
+						if matched > minIdx && matched < maxIdx {
+							observedMidBurstPrefix = true
+						}
+					}
+					if err := rec.Close(); err != nil {
+						t.Fatalf("%s crash op %d close: %v", mode.name, k, err)
+					}
+					_ = os.RemoveAll(filepath.Dir(walDir))
+				}
+			}
+			if !observedMidBurstPrefix {
+				t.Fatal("pipelined crash sweep never exercised an intermediate surviving prefix strictly between minIdx and maxIdx")
+			}
+		})
+	}
+}
+
+// matchStreamReadOnly checks whether st's state for stream g equals cand
+// without issuing mutating probe appends on sealed streams.
+func matchStreamReadOnly(st *Store, g uint64, cand *ackedState) error {
+	sealed, err := st.Sealed(g)
+	if err != nil {
+		return fmt.Errorf("s%d Sealed: %v", g, err)
+	}
+	gr := cand.streams[g]
+	wantSealed := gr != nil && gr.sealed
+	if sealed != wantSealed {
+		return fmt.Errorf("s%d Sealed=%v want %v", g, sealed, wantSealed)
+	}
+	clone := cand.clone()
+	if cgr := clone.streams[g]; cgr != nil {
+		cgr.sealed = false
+	}
+	return clone.matches(st, []uint64{g})
+}
+
+func splitCellCandidate(base, next *ackedState, g uint64) *ackedState {
+	igr, ok := next.streams[g]
+	if !ok || !igr.hasCell {
+		return nil
+	}
+	cand := base.clone()
+	cgr := cand.stream(g)
+	cgr.cell.Words[0], cgr.cell.Words[1] = igr.cell.Words[0], igr.cell.Words[1]
+	cgr.hasCell = true
+	cgr.removed = false
+	if igr.cell.Words[2] > cgr.cell.Words[2] {
+		cgr.cell.Words[2] = igr.cell.Words[2]
+	}
+	if igr.cell.Words[2] < cgr.durW2 {
+		cgr.durW2 = igr.cell.Words[2]
+	}
+	return cand
 }

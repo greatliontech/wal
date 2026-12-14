@@ -64,11 +64,11 @@ func ExampleStore_AppendAsync() {
 
 	// Submit back-to-back async appends on the same stream without waiting
 	// for the first flush before submitting the second.
-	_, done1, err := st.AppendAsync(7, []wal.Entry{{Index: 1, Epoch: 1, Payload: []byte("m1")}}, nil, wal.Durable)
+	_, done1, err := st.AppendAsync(7, []wal.Entry{{Index: 1, Epoch: 1, Payload: []byte("m1")}}, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
-	seq2, done2, err := st.AppendAsync(7, []wal.Entry{{Index: 2, Epoch: 1, Payload: []byte("m2")}}, nil, wal.Durable)
+	seq2, done2, err := st.AppendAsync(7, []wal.Entry{{Index: 2, Epoch: 1, Payload: []byte("m2")}}, nil)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -43,7 +43,7 @@ func TestEntryCachePayloadIsolationUnderCallerMutation(t *testing.T) {
 	}
 
 	reusedAsync := []byte("bravo-payload-v2")
-	_, done, err := st.AppendAsync(1, []Entry{ent(2, 1, reusedAsync)}, nil, Durable)
+	_, done, err := st.AppendAsync(1, []Entry{ent(2, 1, reusedAsync)}, nil)
 	if err != nil {
 		t.Fatalf("appendAsync 2: %v", err)
 	}
@@ -440,7 +440,7 @@ func TestScrubActiveSegmentAndUnflushedUnpinSafety(t *testing.T) {
 			}
 			<-release
 		}
-		seqRev2, doneRev2, err := st.AppendAsync(1, nil, cellOf(10, 20, 2), Durable)
+		seqRev2, doneRev2, err := st.AppendAsync(1, nil, cellOf(10, 20, 2))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -548,7 +548,7 @@ func TestPoisonNeverAdvancesDurableSeqDuringInFlightWave(t *testing.T) {
 		<-release
 	}
 
-	seq2, done2, err := st.AppendAsync(1, []Entry{ent(2, 1, []byte("inflight"))}, nil, Durable)
+	seq2, done2, err := st.AppendAsync(1, []Entry{ent(2, 1, []byte("inflight"))}, nil)
 	if err != nil {
 		t.Fatalf("AppendAsync: %v", err)
 	}
@@ -945,8 +945,8 @@ func TestContextCancellationAndFastTeardownMatrix(t *testing.T) {
 	if err := stPipe.Append(1, []Entry{ent(1, 1, []byte("a"))}, nil, Durable); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _ = stPipe.AppendAsync(2, []Entry{ent(1, 1, []byte("b"))}, nil, Durable)
-	_, _, _ = stPipe.AppendAsync(3, []Entry{ent(1, 1, []byte("c"))}, nil, Durable)
+	_, _, _ = stPipe.AppendAsync(2, []Entry{ent(1, 1, []byte("b"))}, nil)
+	_, _, _ = stPipe.AppendAsync(3, []Entry{ent(1, 1, []byte("c"))}, nil)
 	t0 := time.Now()
 	if err := stPipe.Close(); err != nil {
 		t.Fatalf("stPipe.Close: %v", err)
@@ -973,7 +973,7 @@ func TestNilZeroStoreAndInputValidationMatrix(t *testing.T) {
 
 	for _, bad := range []*Store{nil, {}} {
 		mustPanicInit("Append", func() { _ = bad.Append(1, nil, nil, Durable) })
-		mustPanicInit("AppendAsync", func() { _, _, _ = bad.AppendAsync(1, nil, nil, Durable) })
+		mustPanicInit("AppendAsync", func() { _, _, _ = bad.AppendAsync(1, nil, nil) })
 		mustPanicInit("Install", func() { _ = bad.Install(1, 1, 1, nil) })
 		mustPanicInit("SetFloor", func() { _ = bad.SetFloor(1, 1, nil) })
 		mustPanicInit("Seal", func() { _ = bad.Seal(1) })
@@ -1038,8 +1038,8 @@ func TestNilZeroStoreAndInputValidationMatrix(t *testing.T) {
 	if err := stPlain.Append(1, []Entry{ent(1, 1, []byte("x"))}, cellOf(1, 2, 3), Class(99)); err == nil || stPlain.Poisoned() {
 		t.Fatalf("Append(Class(99)) = %v, poisoned=%v", err, stPlain.Poisoned())
 	}
-	if _, done, err := stPlain.AppendAsync(1, nil, cellOf(1, 2, 3), Class(255)); err == nil || done != nil || stPlain.Poisoned() {
-		t.Fatalf("AppendAsync(Class(255)) = (done=%v, err=%v, poisoned=%v)", done, err, stPlain.Poisoned())
+	if err := stPlain.Append(1, nil, cellOf(1, 2, 3), Class(255)); err == nil || stPlain.Poisoned() {
+		t.Fatalf("Append(Class(255)) = %v, poisoned=%v", err, stPlain.Poisoned())
 	}
 	if last, err := stPlain.Last(1); err != nil || last != 0 {
 		t.Fatalf("Last(1) after rejected Class = (%d, %v), want 0", last, err)

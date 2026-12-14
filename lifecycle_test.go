@@ -1,10 +1,12 @@
 package wal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -772,5 +774,176 @@ func TestSealPinRefreshUnblocksReclamation(t *testing.T) {
 	defer func() { _ = st2.Close() }()
 	if err := st2.Append(9, []Entry{ent(2, 1, nil)}, nil, Durable); !errors.Is(err, ErrSealed) {
 		t.Fatalf("fence lost after reclamation + reopen: %v", err)
+	}
+}
+
+// TestRemoveRestartRuleAndInstallAboveOne verifies REQ-wal-remove and
+// REQ-wal-append: a removed stream resets to never-written (First == 1,
+// Last == 0, no cell, floor metadata, or seal), rejects gap starts above 1
+// without mutating state (both before and after cell-only writes, reclamation,
+// and reopen), and supports recreating the stream either directly at index 1
+// or above 1 after establishing a floor with Install.
+func TestRemoveRestartRuleAndInstallAboveOne(t *testing.T) {
+	for _, startViaInstall := range []bool{false, true} {
+		name := "start-at-one"
+		if startViaInstall {
+			name = "start-above-one-via-install"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			opts := testOptions(Options{SegmentSize: 512})
+			st, err := Open(context.Background(), dir, opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer func() {
+				if st != nil {
+					_ = st.Close()
+				}
+			}()
+
+			for i := uint64(1); i <= 5; i++ {
+				if err := st.Append(4, []Entry{ent(i, 2, bytes.Repeat([]byte{byte(i)}, 48))}, cellOf(2, 1, i), Durable); err != nil {
+					t.Fatalf("seed %d: %v", i, err)
+				}
+			}
+			if err := st.SetFloor(4, 3, []byte("old-meta")); err != nil {
+				t.Fatalf("setfloor: %v", err)
+			}
+			if err := st.Seal(4); err != nil {
+				t.Fatalf("seal: %v", err)
+			}
+			if err := st.Remove(4); err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+
+			assertNeverWritten := func(phase string) {
+				t.Helper()
+				first, err := st.First(4)
+				if err != nil || first != 1 {
+					t.Fatalf("%s: First(4) = (%d, %v), want (1, nil)", phase, first, err)
+				}
+				last, err := st.Last(4)
+				if err != nil || last != 0 {
+					t.Fatalf("%s: Last(4) = (%d, %v), want (0, nil)", phase, last, err)
+				}
+				if c, ok, err := st.CellOf(4); err != nil || ok {
+					t.Fatalf("%s: CellOf(4) = (%+v, %v, %v), want absent", phase, c, ok, err)
+				}
+				if fm, ok, err := st.FloorMeta(4); err != nil || ok {
+					t.Fatalf("%s: FloorMeta(4) = (%q, %v, %v), want absent", phase, fm, ok, err)
+				}
+				if sealed, err := st.Sealed(4); err != nil || sealed {
+					t.Fatalf("%s: Sealed(4) = (%v, %v), want false", phase, sealed, err)
+				}
+				streams, err := st.Streams()
+				if err != nil || slices.Contains(streams, 4) {
+					t.Fatalf("%s: Streams() = (%v, %v), must exclude 4", phase, streams, err)
+				}
+			}
+
+			checkGapRejectedNoMutation := func(phase string) {
+				t.Helper()
+				for _, badIdx := range []uint64{2, 4, 7} {
+					if err := st.Append(4, []Entry{ent(badIdx, 1, []byte("gap"))}, cellOf(9, 9, 9), Durable); err == nil {
+						t.Fatalf("%s: Append at gap index %d succeeded after Remove", phase, badIdx)
+					}
+					if seq, done, err := st.AppendAsync(4, []Entry{ent(badIdx, 1, []byte("gap"))}, cellOf(9, 9, 9)); err == nil || seq != 0 || done != nil {
+						t.Fatalf("%s: AppendAsync at gap index %d = (%d, %v, %v), want rejection", phase, badIdx, seq, done, err)
+					}
+					assertNeverWritten(phase)
+				}
+			}
+
+			assertNeverWritten("live-after-remove")
+			checkGapRejectedNoMutation("live-after-remove")
+
+			// Churn stream 1 and compact so segment 1 (and the tombstone segment)
+			// reclaims, then reopen and confirm the identical starting-index rule.
+			for i := uint64(1); i <= 8; i++ {
+				if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{0xaa}, 64))}, nil, Durable); err != nil {
+					t.Fatalf("churn %d: %v", i, err)
+				}
+			}
+			if err := st.SetFloor(1, 7, nil); err != nil {
+				t.Fatalf("churn floor: %v", err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			st, err = Open(context.Background(), dir, opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			assertNeverWritten("reopened-after-reclaim")
+			checkGapRejectedNoMutation("reopened-after-reclaim")
+
+			// Cell-only writes (Lazy and Durable AppendAsync) are legal before the
+			// first entry and leave First == 1, Last == 0, so a gap entry > 1 still
+			// refuses without mutating the cell.
+			if err := st.Append(4, nil, cellOf(3, 1, 0), Lazy); err != nil {
+				t.Fatalf("pre-entry lazy cell: %v", err)
+			}
+			if _, done, err := st.AppendAsync(4, nil, cellOf(3, 2, 0)); err != nil {
+				t.Fatalf("pre-entry async cell: %v", err)
+			} else if cerr := <-done; cerr != nil {
+				t.Fatalf("pre-entry async cell done: %v", cerr)
+			}
+			if err := st.Append(4, []Entry{ent(7, 3, []byte("still-gap"))}, cellOf(9, 9, 9), Durable); err == nil {
+				t.Fatal("gap index 7 accepted after cell-only write")
+			}
+			if c, ok, err := st.CellOf(4); err != nil || !ok || c.Words[1] != 2 {
+				t.Fatalf("CellOf(4) after rejected gap = (%+v, %v, %v), want Words[1]=2", c, ok, err)
+			}
+
+			var wantFirst, wantLast uint64
+			if !startViaInstall {
+				if _, done, err := st.AppendAsync(4, []Entry{ent(1, 3, []byte("e1")), ent(2, 3, []byte("e2"))}, cellOf(3, 2, 2)); err != nil {
+					t.Fatalf("recreate at 1: %v", err)
+				} else if cerr := <-done; cerr != nil {
+					t.Fatalf("recreate at 1 done: %v", cerr)
+				}
+				wantFirst, wantLast = 1, 2
+			} else {
+				if err := st.Install(4, 6, 5, []byte("snap-6")); err != nil {
+					t.Fatalf("Install(6): %v", err)
+				}
+				// Gap at 8 (> last+1 = 7) and compacted at 6 (<= floor = 6) must refuse.
+				if err := st.Append(4, []Entry{ent(8, 5, []byte("gap-8"))}, nil, Durable); err == nil {
+					t.Fatal("gap index 8 accepted after Install(6)")
+				}
+				if err := st.Append(4, []Entry{ent(6, 5, []byte("at-floor"))}, nil, Durable); err == nil {
+					t.Fatal("at-floor index 6 accepted after Install(6)")
+				}
+				if _, done, err := st.AppendAsync(4, []Entry{ent(7, 5, []byte("e7"))}, cellOf(5, 2, 7)); err != nil {
+					t.Fatalf("append at 7 after Install(6): %v", err)
+				} else if cerr := <-done; cerr != nil {
+					t.Fatalf("append at 7 done: %v", cerr)
+				}
+				wantFirst, wantLast = 7, 7
+			}
+
+			if err := st.Close(); err != nil {
+				t.Fatalf("close recreated: %v", err)
+			}
+			st, err = Open(context.Background(), dir, opts)
+			if err != nil {
+				t.Fatalf("reopen recreated: %v", err)
+			}
+			if first, err := st.First(4); err != nil || first != wantFirst {
+				t.Fatalf("reopened First(4) = (%d, %v), want %d", first, err, wantFirst)
+			}
+			if last, err := st.Last(4); err != nil || last != wantLast {
+				t.Fatalf("reopened Last(4) = (%d, %v), want %d", last, err, wantLast)
+			}
+			if startViaInstall {
+				if ep, err := st.Epoch(4, 6); err != nil || ep != 5 {
+					t.Fatalf("reopened Epoch(4, 6) = (%d, %v), want 5", ep, err)
+				}
+				if fm, ok, err := st.FloorMeta(4); err != nil || !ok || string(fm) != "snap-6" {
+					t.Fatalf("reopened FloorMeta(4) = (%q, %v, %v), want snap-6", fm, ok, err)
+				}
+			}
+		})
 	}
 }

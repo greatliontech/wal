@@ -46,7 +46,11 @@ is dead.
 refuses appends (reads, floor raises, and removal stay legal) until a
 tombstone retires it.
 
-**acked** (term): an operation whose call returned success. Durability
+**acked** (term): an operation whose durability commitment has completed
+— a synchronous call returning success, or an accepted `AppendAsync`
+whose completion channel has resolved nil (even if unread) or whose
+returned flush seq has been covered by a successful flush barrier
+(`DurableSeq() >= seq` while `Poisoned()` is false). Durability
 guarantees attach to acked operations per their class (§4).
 
 **segment** (term): one physical log file: a fixed-size, preallocated
@@ -69,8 +73,9 @@ pinned end-to-end by `TestConformance` (every store behavior below,
 driven against a model oracle).
 
 **REQ-wal-append** (behavior): `Append(stream, entries, cell?, class)`
-MUST append zero or more entries and optionally write the state cell as
-one record, under these acceptance rules:
+and `AppendAsync(stream, entries, cell?)` MUST append zero or more
+entries and optionally write the state cell as one record, under these
+acceptance rules:
 
 - Entries are contiguous ascending in `[1, math.MaxUint64)`, start at
   an index `i ≤ last(stream)+1`, and do not lie wholly at or below the
@@ -78,10 +83,12 @@ one record, under these acceptance rules:
 - Appending at `i ≤ last` is a rewind: the entries from `i` onward are
   replaced, and the store serves the new entries, never the displaced
   ones, regardless of file order (REQ-wal-rewind-authority).
-- `class` is `durable` or `lazy`; only cell-only appends (no entries)
-  are accepted as `lazy` (REQ-wal-split-cell).
+- `Append` selects `class` (`durable` or `lazy`, with `lazy` accepted
+  only on cell-only writes carrying no entries, REQ-wal-split-cell),
+  whereas `AppendAsync` is always durable and carries no class parameter.
 
-**REQ-wal-durable-class** (behavior): a `durable` append MUST return
+**REQ-wal-durable-class** (behavior): a `durable` `Append` MUST return
+nil — and an accepted `AppendAsync` completion channel resolves nil —
 only after its record is flush-covered (REQ-wal-acked-durable).
 
 **REQ-wal-lazy-class** (behavior): a `lazy` append MAY ride unflushed
@@ -129,9 +136,12 @@ for `Append`/`AppendAsync`, or `29 + len(meta)` bytes for `SetFloor`
 and `Install`).
 
 **REQ-wal-remove** (behavior): `Remove(stream)` MUST write the
-tombstone flush-covered before acking, erase the stream's live state,
-and reclaim whatever the removal unblocked; a subsequent append to the
-same id begins a fresh stream at any starting index.
+tombstone flush-covered before acking, reset the stream to the
+never-written state (`First == 1`, `Last == 0`, no state cell, floor
+metadata, or seal), and reclaim whatever the removal unblocked;
+recreating the same id follows the identical starting-index rule as a
+never-written stream (the first entry starts at index `1` unless a
+higher floor is first established with `Install`).
 
 **REQ-wal-seal-op** (behavior): `Seal(stream)` MUST durably fence the
 stream: the seal record is flush-covered before Seal acks; reads,
@@ -176,18 +186,25 @@ or appends to other streams:
   `fn`'s error if `fn` returns non-nil.
 
 **REQ-wal-close** (behavior): `Close` MUST flush any not-yet-flushed
-records (a clean Close therefore makes lazy cell writes durable —
-except in the no-flush mode, REQ-wal-noflush-mode), then release the
-store; crash durability remains defined by acked classes, and only a
-clean close adds this final barrier. `Close` is idempotent. Once `Close`
-begins, every operational read (`First`, `Last`, `Epoch`, `Entries`,
-`CellOf`, `FloorMeta`, `Sealed`, `Streams`, `ScanLive`,
-`ReclaimBlockers`), write (`Append`, `AppendAsync`, `SetFloor`,
-`Install`, `Seal`, `Remove`), and `Scrub` reaching the store refuses
-loudly with `ErrClosed` (with any sticky poison latch taking precedence
-per REQ-wal-poison-latch) — a released store is a refusal state, never
-undefined behavior — while the observability surface (`Stats`, `Metrics`,
-`FlushSignal`, `FlushEMA`, `DurableSeq`, `Poisoned`) stays readable.
+records — draining all accepted `AppendAsync` completions in per-stream
+submission order by publishing final flush coverage to `DurableSeq` and
+their completion channels (without waiting for callers to read them),
+making lazy cell writes durable, and latching poison (resolving pending
+completions and `Close` with the original flush error without advancing
+`DurableSeq`) if the final flush fails (except in the no-flush mode,
+REQ-wal-noflush-mode, where device flushes are elided) — then release
+the store; crash durability before a clean close remains defined by
+acked classes, and on an already-poisoned store `Close` skips the final
+flush, releases handles, and returns the latched cause. `Close` is
+idempotent. Once `Close` begins, every operational read (`First`,
+`Last`, `Epoch`, `Entries`, `CellOf`, `FloorMeta`, `Sealed`, `Streams`,
+`ScanLive`, `ReclaimBlockers`), write (`Append`, `AppendAsync`,
+`SetFloor`, `Install`, `Seal`, `Remove`), and `Scrub` reaching the store
+refuses loudly with `ErrClosed` (with any sticky poison latch taking
+precedence per REQ-wal-poison-latch) — a released store is a refusal
+state, never undefined behavior — while the observability surface
+(`Stats`, `Metrics`, `FlushSignal`, `FlushEMA`, `DurableSeq`,
+`Poisoned`) stays readable.
 
 > `Stats` and `Metrics` are the observability surface (§9).
 
@@ -415,14 +432,23 @@ boundary is strict for open, sync, and close errors alike.
 ### 4.1 Acked-durable
 
 **REQ-wal-acked-durable** (invariant): after a crash, recovery MUST
-yield for every stream a state consistent with the acked history:
+yield for every stream a state consistent with the acked and
+flush-covered write history:
 
-- Every acked `durable` append (entries and state cell) is present.
-- An unacked or in-flight append is present in full or absent — never
-  partially (REQ-wal-record-atomic); "present" includes its rewind
-  effect.
-- Recovered entries are exactly a legal history point: the acked
-  entries, possibly extended by one in-flight append per stream.
+- Every acked durable append (a synchronous `durable` `Append` that
+  returned nil, or an accepted `AppendAsync` whose completion resolved
+  nil — even if unread — or whose flush seq was covered by a successful
+  flush barrier / `DurableSeq()` observation) is present (entries and
+  state cell).
+- Any unacked in-flight or pipelined append is present in full or absent
+  — never partially (REQ-wal-record-atomic); "present" includes its
+  rewind effect.
+- For each stream, recovered entries match replay of an ordered prefix
+  of its submitted write history through at least every acked or
+  flush-covered append, optionally extended by zero or more subsequent
+  accepted or in-flight appends in submission order without gaps (with
+  rewinds, floor raises, installations, seals, and removals applied in
+  order).
 
 **REQ-wal-record-atomic** (invariant): one Append call's state cell and
 entries MUST persist all-or-nothing: they are one record, indivisible
@@ -809,37 +835,32 @@ concurrency contract:
   interleaving; the write-serialization duty stays the caller's.
   Reads and pin-refresh's sanctioned cross-stream record writes are
   outside the trap.
-- The async append surface: AppendAsync's completion resolves
-  exactly once — nil at flush coverage, the poison latch's ORIGINAL
-  error if the store poisons (REQ-wal-poison-latch's async
-  surface), or `ErrClosed` when the store closes over the
-  outstanding wait (a caller breach under this contract's Close
-  clause — loud and safe, never silent). Completions resolve in
-  submission order per stream: the durable watermark is monotone,
-  so a resolved completion covers every earlier submit of its
-  stream (enforced by TestAsyncAppendCompletionOrder,
-  TestAsyncAppendAckAfterFlushOnly,
+- The async append surface: `AppendAsync(stream, entries, cell?)` is
+  always durable, returns a strictly positive store-wide monotone flush
+  seq on acceptance, and resolves its completion channel exactly once —
+  nil at flush coverage (including coverage by `Close`'s final flush
+  after an accepted return), the poison latch's ORIGINAL error if the
+  store poisons (REQ-wal-poison-latch's async surface, including a
+  failed final flush during `Close`), or `ErrClosed` only if an
+  out-of-contract `AppendAsync` call raced concurrently with `Close`
+  after shutdown began. Completions resolve in submission order per
+  stream: the durable watermark is monotone, so a resolved completion
+  covers every earlier submit of its stream (enforced by
+  TestAsyncAppendCompletionOrder, TestAsyncAppendAckAfterFlushOnly,
   TestAsyncAppendPoisonCompletesOutstanding,
-  TestAsyncAppendCloseFailsOutstanding). Flush progress for
-  outstanding completions is the store's duty in every sync mode
-  (REQ-wal-flush-progress; enforced by
-  TestAsyncAppendAloneMakesProgress). Alongside the channels the
-  store exposes the watermark itself: AppendAsync returns the
-  submit's store-wide monotone flush seq, and `DurableSeq` reports
-  lock-free the highest seq a SUCCESSFUL flush has covered — poison
-  and close never advance it. A watermark-based durability verdict
-  (`DurableSeq() >= seq`) is therefore equivalent to the channel's
-  nil verdict only while the sticky poison latch (`Poisoned`,
-  lock-free) is clear; a latched store's verdict — the ORIGINAL
-  error — reaches the caller through the channel alone. Close over
-  an outstanding wait (already a breach of this contract) also
-  breaks the equivalence: `ErrClosed` reaches the channel without
-  the latch, and a wave already in flight may still advance the
-  watermark — a watermark verdict read after Close has begun is
-  meaningless. `FlushEMA`
-  reports the observed flush-duration EMA (zero before the first
-  flush) for medium-adaptive callers; it is advisory, never a
-  correctness input.
+  TestAsyncAppendCloseDrainsAcceptedAndPoisonsOnFailedFinalFlush). Flush
+  progress for outstanding completions is the store's duty in every sync
+  mode (REQ-wal-flush-progress; enforced by
+  TestAsyncAppendAloneMakesProgress). Alongside the channels the store
+  exposes the watermark itself: `DurableSeq` reports lock-free the
+  highest seq a SUCCESSFUL flush has covered — poison and failed close
+  never advance it. A watermark-based durability verdict
+  (`DurableSeq() >= seq`) is therefore equivalent to the channel's nil
+  verdict while the sticky poison latch (`Poisoned`, lock-free) is
+  clear; a latched store's verdict — the ORIGINAL error — reaches the
+  caller through the channel and `Close`. `FlushEMA` reports the
+  observed flush-duration EMA (zero before the first flush) for
+  medium-adaptive callers; it is advisory, never a correctness input.
 - Different-stream operations: fully concurrent; this is the store's
   purpose. Batching of concurrent appends into shared flush barriers
   is transparent: durability classes hold regardless of which sync
@@ -856,16 +877,21 @@ concurrency contract:
   `ErrUnavailable`, never splicing entries across a rewind or stream
   recreation boundary (REQ-wal-rewind-authority), and never exposing
   an unpersisted `Cell` from a rejected or failed write.
-- `Close` is an operation under the same contract: no call may still
-  be in flight when it begins; behavior otherwise is undefined —
-  undefined, but loud and safe: the store never dereferences a
-  released file, a straddled append fails with `ErrClosed` and no
-  durability ack — a record already written before Close's final
-  flush remains durable, the loud failure withholding the ACK, never
-  the bytes (enforced by TestCloseStraddleSyncStageFailsLoud;
-  the write-stage refusal by TestWriteAfterCloseRefuses), and the
-  active fd is never closed under an in-flight flush (enforced by
-  TestCloseWaitsOutInFlightFlush).
+- `Close` is an operation under the same contract: callers finish
+  active operational method calls before calling `Close`, though
+  callers need not wait for or read `done` channels from already-accepted
+  `AppendAsync` returns (`Close` drains all accepted completions in
+  per-stream order through its in-flight and final flush barriers before
+  returning). Behavior when an operational method call is still actively
+  executing concurrently with `Close` is undefined — undefined, but loud
+  and safe: the store never dereferences a released file or zeroes
+  cipher keys under an active `Scrub`, a straddled append fails with
+  `ErrClosed` and no durability ack — a record already written before
+  `Close`'s final flush remains durable, the loud failure withholding
+  the ACK, never the bytes (enforced by
+  TestCloseStraddleSyncStageFailsLoud; the write-stage refusal by
+  TestWriteAfterCloseRefuses), and the active fd is never closed under
+  an in-flight flush (enforced by TestCloseWaitsOutInFlightFlush).
 
 **REQ-wal-flush-progress** (invariant): a pending durable operation
 MUST make progress to its barrier without waiting on future work:

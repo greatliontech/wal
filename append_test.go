@@ -47,7 +47,7 @@ func TestAsyncAppendAckAfterFlushOnly(t *testing.T) {
 				entered <- struct{}{}
 				<-gate
 			}
-			_, done, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable)
+			_, done, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil)
 			if err != nil {
 				t.Fatalf("submit: %v", err)
 			}
@@ -85,7 +85,7 @@ func TestAsyncAppendAloneMakesProgress(t *testing.T) {
 				t.Fatalf("open: %v", err)
 			}
 			defer st.Close()
-			_, done, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable)
+			_, done, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil)
 			if err != nil {
 				t.Fatalf("submit: %v", err)
 			}
@@ -119,12 +119,12 @@ func TestAsyncAppendCompletionCoversOnlyFlushed(t *testing.T) {
 		entered <- struct{}{}
 		<-gate
 	}
-	_, doneA, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable)
+	_, doneA, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil)
 	if err != nil {
 		t.Fatalf("submit A: %v", err)
 	}
 	<-entered // wave 1 parked; its captured target covers A only
-	_, doneB, err := st.AppendAsync(9, []Entry{ent(2, 1, []byte{2})}, nil, Durable)
+	_, doneB, err := st.AppendAsync(9, []Entry{ent(2, 1, []byte{2})}, nil)
 	if err != nil {
 		t.Fatalf("submit B: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestAsyncAppendCompletionOrder(t *testing.T) {
 	dones := map[uint64][]<-chan error{}
 	for i := 1; i <= perStream; i++ {
 		for _, s := range streams {
-			_, d, err := st.AppendAsync(s, []Entry{ent(uint64(i), 1, []byte{byte(i)})}, nil, Durable)
+			_, d, err := st.AppendAsync(s, []Entry{ent(uint64(i), 1, []byte{byte(i)})}, nil)
 			if err != nil {
 				t.Fatalf("submit stream %d idx %d: %v", s, i, err)
 			}
@@ -232,7 +232,7 @@ func TestAsyncAppendPoisonCompletesOutstanding(t *testing.T) {
 	}
 	var dones []<-chan error
 	for i := 1; i <= 4; i++ {
-		_, d, err := st.AppendAsync(9, []Entry{ent(uint64(i), 1, []byte{byte(i)})}, nil, Durable)
+		_, d, err := st.AppendAsync(9, []Entry{ent(uint64(i), 1, []byte{byte(i)})}, nil)
 		if err != nil {
 			t.Fatalf("submit %d: %v", i, err)
 		}
@@ -251,7 +251,7 @@ func TestAsyncAppendPoisonCompletesOutstanding(t *testing.T) {
 		}
 	}
 	// The latch holds: later submits refuse with the original error.
-	if _, _, err := st.AppendAsync(9, []Entry{ent(5, 1, []byte{5})}, nil, Durable); !errors.Is(err, boom) {
+	if _, _, err := st.AppendAsync(9, []Entry{ent(5, 1, []byte{5})}, nil); !errors.Is(err, boom) {
 		t.Fatalf("post-poison submit = %v, want the latched original error", err)
 	}
 }
@@ -277,18 +277,18 @@ func TestAsyncAppendCrossStreamPoisonCompletesOutstanding(t *testing.T) {
 		}
 		<-gate
 	}
-	_, doneA, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable)
+	_, doneA, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil)
 	if err != nil {
 		t.Fatalf("submit A: %v", err)
 	}
 	<-entered // wave in flight (covers A)
-	_, doneB, err := st.AppendAsync(9, []Entry{ent(2, 1, []byte{2})}, nil, Durable)
+	_, doneB, err := st.AppendAsync(9, []Entry{ent(2, 1, []byte{2})}, nil)
 	if err != nil {
 		t.Fatalf("submit B: %v", err)
 	}
 	boom := errors.New("write torn")
 	ffs.arm("writeat", func(string) error { return boom })
-	if _, _, err := st.AppendAsync(7, []Entry{ent(1, 1, []byte{7})}, nil, Durable); !errors.Is(err, boom) {
+	if _, _, err := st.AppendAsync(7, []Entry{ent(1, 1, []byte{7})}, nil); !errors.Is(err, boom) {
 		t.Fatalf("faulted submit = %v, want the injected error", err)
 	}
 	// The write-path poison must resolve BOTH outstanding
@@ -309,37 +309,496 @@ func TestAsyncAppendCrossStreamPoisonCompletesOutstanding(t *testing.T) {
 	close(gate)
 }
 
-// TestAsyncAppendCloseFailsOutstanding: Close over an outstanding
-// completion is a §7 caller breach — loud and safe, never silent:
-// the completion resolves ErrClosed, no durability ack.
-func TestAsyncAppendCloseFailsOutstanding(t *testing.T) {
-	st, err := Open(context.Background(), testStoreDir(t), testOptions(Options{SegmentSize: 4 << 10}))
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	gate := make(chan struct{})
-	entered := make(chan struct{}, 8)
-	st.seg.flushGate = func() {
-		entered <- struct{}{}
-		<-gate
-	}
-	_, done, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable)
-	if err != nil {
-		t.Fatalf("submit: %v", err)
-	}
-	<-entered
-	closed := make(chan error, 1)
-	go func() { closed <- st.Close() }()
-	select {
-	case e := <-done:
-		if !errors.Is(e, ErrClosed) {
-			t.Fatalf("outstanding completion resolved %v at Close, want ErrClosed", e)
+// TestAsyncAppendCloseDrainsAcceptedAndPoisonsOnFailedFinalFlush verifies
+// Close over accepted AppendAsync submissions (REQ-wal-close,
+// REQ-wal-concurrency, REQ-wal-poison-latch, REQ-wal-noflush-mode):
+//   - accepted AppendAsync completions (both in-flight wave and trailing
+//     partial wave, read or unread) drain in per-stream submission order with
+//     nil before Close returns, DurableSeq advances to the final writeSeq,
+//     lazy cell writes persist across reopen, and repeat Close is idempotent;
+//   - a failed final flush during Close (with pending accepted completions or
+//     lazy-only shutdown) latches poison, leaves DurableSeq unadvanced for the
+//     unflushed tail, resolves unresolved completions with the original error,
+//     and repeats that latched error on subsequent Close calls;
+//   - concurrent on-demand and periodic Scrub passes drain before cipher key
+//     zeroing during Close;
+//   - an out-of-contract AppendAsync straddling Close after shutdown began
+//     resolves ErrClosed without poisoning while preserving written bytes.
+func TestAsyncAppendCloseDrainsAcceptedAndPoisonsOnFailedFinalFlush(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		pipe bool
+	}{{"wave", false}, {"pipe", true}} {
+		for _, enc := range []struct {
+			name string
+			key  []byte
+		}{{"plain", nil}, {"encrypted", testEncKey(0x61)}} {
+			t.Run(mode.name+"/"+enc.name+"/clean-drain", func(t *testing.T) {
+				dir := testStoreDir(t)
+				opts := Options{
+					SegmentSize:   4 << 10,
+					Pipe:          mode.pipe,
+					EncryptionKey: enc.key,
+					FS:            newCrashFS(),
+				}
+				st, err := Open(context.Background(), dir, opts)
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				gate := make(chan struct{})
+				entered := make(chan struct{}, 1)
+				var once sync.Once
+				st.seg.flushGate = func() {
+					once.Do(func() {
+						entered <- struct{}{}
+						<-gate
+					})
+				}
+				seqA1, doneA1, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte("a1"))}, cellOf(9, 1, 1))
+				if err != nil {
+					t.Fatalf("submit A1: %v", err)
+				}
+				<-entered // wave 1 captured seqA1 only
+
+				seqA2, doneA2, err := st.AppendAsync(9, []Entry{ent(2, 1, []byte("a2"))}, nil)
+				if err != nil {
+					t.Fatalf("submit A2: %v", err)
+				}
+				seqB1, doneB1, err := st.AppendAsync(3, []Entry{ent(1, 2, []byte("b1"))}, cellOf(3, 2, 1))
+				if err != nil {
+					t.Fatalf("submit B1: %v", err)
+				}
+				seqA3, doneA3, err := st.AppendAsync(9, []Entry{ent(3, 1, []byte("a3"))}, cellOf(9, 1, 3))
+				if err != nil {
+					t.Fatalf("submit A3: %v", err)
+				}
+				if err := st.Append(5, nil, cellOf(5, 9, 99), Lazy); err != nil {
+					t.Fatalf("lazy cell: %v", err)
+				}
+				// Leave doneUnread completely unread to prove Close drains
+				// without waiting on channel consumers.
+				seqUnread, doneUnread, err := st.AppendAsync(7, []Entry{ent(1, 4, []byte("u1"))}, nil)
+				if err != nil {
+					t.Fatalf("submit unread: %v", err)
+				}
+				if !(seqA1 < seqA2 && seqA2 < seqB1 && seqB1 < seqA3 && seqA3 < seqUnread) {
+					t.Fatalf("non-monotone seqs: %d, %d, %d, %d, %d", seqA1, seqA2, seqB1, seqA3, seqUnread)
+				}
+
+				closed := make(chan error, 1)
+				go func() { closed <- st.Close() }()
+				waitClosingFlag(t, st)
+				close(gate)
+
+				if err := <-closed; err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				if st.Poisoned() {
+					t.Fatalf("clean Close poisoned store: %v", st.Metrics().PoisonCause)
+				}
+				if got := st.DurableSeq(); got < seqUnread {
+					t.Fatalf("DurableSeq after Close = %d, want >= %d", got, seqUnread)
+				}
+				for name, ch := range map[string]<-chan error{
+					"A1":     doneA1,
+					"A2":     doneA2,
+					"B1":     doneB1,
+					"A3":     doneA3,
+					"unread": doneUnread,
+				} {
+					if len(ch) != 1 {
+						t.Fatalf("completion %s not pre-populated before Close returned (len=%d)", name, len(ch))
+					}
+				}
+				for _, tc := range []struct {
+					name string
+					ch   <-chan error
+				}{{"A1", doneA1}, {"A2", doneA2}, {"A3", doneA3}, {"B1", doneB1}} {
+					if err := <-tc.ch; err != nil {
+						t.Fatalf("%s resolved %v, want nil", tc.name, err)
+					}
+				}
+				// Repeat Close is idempotent even with doneUnread still unread.
+				if err := st.Close(); err != nil {
+					t.Fatalf("second Close: %v", err)
+				}
+				if len(doneUnread) != 1 {
+					t.Fatalf("doneUnread len after second Close = %d, want 1", len(doneUnread))
+				}
+
+				st2, err := Open(context.Background(), dir, opts)
+				if err != nil {
+					t.Fatalf("reopen: %v", err)
+				}
+				defer func() { _ = st2.Close() }()
+				ents9, err := st2.Entries(9, 1, 4, 1<<20)
+				if err != nil || len(ents9) != 3 || string(ents9[2].Payload) != "a3" {
+					t.Fatalf("reopened stream 9 = (%+v, %v)", ents9, err)
+				}
+				if c9, ok, err := st2.CellOf(9); err != nil || !ok || c9.Words[2] != 3 {
+					t.Fatalf("reopened cell 9 = (%+v, %v, %v)", c9, ok, err)
+				}
+				if c5, ok, err := st2.CellOf(5); err != nil || !ok || c5.Words[2] != 99 {
+					t.Fatalf("reopened lazy cell 5 = (%+v, %v, %v)", c5, ok, err)
+				}
+				if last7, err := st2.Last(7); err != nil || last7 != 1 {
+					t.Fatalf("reopened stream 7 last = (%d, %v), want 1", last7, err)
+				}
+			})
+
+			t.Run(mode.name+"/"+enc.name+"/noflush-drain", func(t *testing.T) {
+				cfs := newCrashFS()
+				st, err := Open(context.Background(), "wal", Options{
+					SegmentSize:   4 << 10,
+					Pipe:          mode.pipe,
+					EncryptionKey: enc.key,
+					UnsafeNoFsync: true,
+					FS:            cfs,
+				})
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				gate := make(chan struct{})
+				entered := make(chan struct{}, 1)
+				var once sync.Once
+				st.seg.flushGate = func() {
+					once.Do(func() {
+						entered <- struct{}{}
+						<-gate
+					})
+				}
+				_, done1, err := st.AppendAsync(1, []Entry{ent(1, 1, []byte("n1"))}, nil)
+				if err != nil {
+					t.Fatalf("submit 1: %v", err)
+				}
+				<-entered
+				seq2, done2, err := st.AppendAsync(1, []Entry{ent(2, 1, []byte("n2"))}, nil)
+				if err != nil {
+					t.Fatalf("submit 2: %v", err)
+				}
+				closed := make(chan error, 1)
+				go func() { closed <- st.Close() }()
+				waitClosingFlag(t, st)
+				close(gate)
+				if err := <-closed; err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				if fl := st.Stats().Flushes; fl != 0 {
+					t.Fatalf("UnsafeNoFsync issued %d flushes, want 0", fl)
+				}
+				if got := st.DurableSeq(); got < seq2 {
+					t.Fatalf("DurableSeq = %d, want >= %d", got, seq2)
+				}
+				if err := <-done1; err != nil {
+					t.Fatalf("done1: %v", err)
+				}
+				if err := <-done2; err != nil {
+					t.Fatalf("done2: %v", err)
+				}
+			})
+
+			t.Run(mode.name+"/"+enc.name+"/failed-final-flush-pending", func(t *testing.T) {
+				ffs := newFaultFS()
+				ffs.FS = newCrashFS()
+				st, err := Open(context.Background(), "wal", Options{
+					SegmentSize:   4 << 10,
+					Pipe:          mode.pipe,
+					EncryptionKey: enc.key,
+					FS:            ffs,
+				})
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				gate := make(chan struct{})
+				entered := make(chan struct{}, 1)
+				var once sync.Once
+				st.seg.flushGate = func() {
+					once.Do(func() {
+						entered <- struct{}{}
+						<-gate
+					})
+				}
+				seq1, done1, err := st.AppendAsync(9, []Entry{ent(1, 1, []byte("p1"))}, nil)
+				if err != nil {
+					t.Fatalf("submit 1: %v", err)
+				}
+				<-entered
+				_, done2, err := st.AppendAsync(9, []Entry{ent(2, 1, []byte("p2"))}, nil)
+				if err != nil {
+					t.Fatalf("submit 2: %v", err)
+				}
+				_, done3, err := st.AppendAsync(4, []Entry{ent(1, 1, []byte("p3"))}, cellOf(4, 1, 1))
+				if err != nil {
+					t.Fatalf("submit 3: %v", err)
+				}
+
+				boom := errors.New("final datasync fault")
+				var syncs atomic.Int32
+				ffs.arm("datasync", func(string) error {
+					// Sync 1 is wave 1's flush (covers seq1); sync 2 is Close's
+					// final flush (covers seq2 and seq3).
+					if syncs.Add(1) >= 2 {
+						return boom
+					}
+					return nil
+				})
+
+				closed := make(chan error, 1)
+				go func() { closed <- st.Close() }()
+				waitClosingFlag(t, st)
+				close(gate)
+
+				if err := <-closed; !errors.Is(err, boom) {
+					t.Fatalf("Close = %v, want %v", err, boom)
+				}
+				if !st.Poisoned() || !errors.Is(st.Metrics().PoisonCause, boom) {
+					t.Fatalf("Poisoned=%v Cause=%v, want true and %v", st.Poisoned(), st.Metrics().PoisonCause, boom)
+				}
+				if got := st.DurableSeq(); got != seq1 {
+					t.Fatalf("DurableSeq = %d, want %d (failed final flush must not advance watermark)", got, seq1)
+				}
+				if err := <-done1; err != nil {
+					t.Fatalf("wave-1 covered done1 = %v, want nil", err)
+				}
+				for name, ch := range map[string]<-chan error{"done2": done2, "done3": done3} {
+					if err := <-ch; !errors.Is(err, boom) {
+						t.Fatalf("%s = %v, want %v", name, err, boom)
+					}
+				}
+				if err := st.Close(); !errors.Is(err, boom) {
+					t.Fatalf("repeat Close = %v, want latched %v", err, boom)
+				}
+			})
+
+			t.Run(mode.name+"/"+enc.name+"/failed-final-flush-lazy-only", func(t *testing.T) {
+				ffs := newFaultFS()
+				ffs.FS = newCrashFS()
+				st, err := Open(context.Background(), "wal", Options{
+					SegmentSize:   4 << 10,
+					Pipe:          mode.pipe,
+					EncryptionKey: enc.key,
+					FS:            ffs,
+				})
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				if err := st.Append(1, []Entry{ent(1, 1, []byte("ok"))}, nil, Durable); err != nil {
+					t.Fatalf("durable append: %v", err)
+				}
+				durBefore := st.DurableSeq()
+				if err := st.Append(1, nil, cellOf(1, 2, 3), Lazy); err != nil {
+					t.Fatalf("lazy append: %v", err)
+				}
+				boom := errors.New("lazy close datasync fault")
+				ffs.arm("datasync", func(string) error { return boom })
+				if err := st.Close(); !errors.Is(err, boom) {
+					t.Fatalf("Close = %v, want %v", err, boom)
+				}
+				if !st.Poisoned() || !errors.Is(st.Metrics().PoisonCause, boom) {
+					t.Fatalf("Poisoned=%v Cause=%v, want true and %v", st.Poisoned(), st.Metrics().PoisonCause, boom)
+				}
+				if got := st.DurableSeq(); got != durBefore {
+					t.Fatalf("DurableSeq = %d, want %d", got, durBefore)
+				}
+				if err := st.Close(); !errors.Is(err, boom) {
+					t.Fatalf("repeat Close = %v, want latched %v", err, boom)
+				}
+			})
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("outstanding completion never resolved at Close")
+
+		t.Run(mode.name+"/scrub-drains-before-cipher-zero", func(t *testing.T) {
+			st, err := Open(context.Background(), "wal", Options{
+				SegmentSize:   1024,
+				Pipe:          mode.pipe,
+				EncryptionKey: testEncKey(0x73),
+				ScrubEvery:    2 * time.Millisecond,
+				FS:            NoSyncFS(newCrashFS()),
+			})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			for i := uint64(1); i <= 12; i++ {
+				if err := st.Append(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 64))}, cellOf(1, 1, i), Durable); err != nil {
+					t.Fatalf("seed %d: %v", i, err)
+				}
+			}
+			var dones []<-chan error
+			for i := uint64(13); i <= 18; i++ {
+				_, d, err := st.AppendAsync(1, []Entry{ent(i, 1, bytes.Repeat([]byte{byte(i)}, 32))}, nil)
+				if err != nil {
+					t.Fatalf("async %d: %v", i, err)
+				}
+				dones = append(dones, d)
+			}
+			var stop atomic.Bool
+			var wg sync.WaitGroup
+			for w := 0; w < 3; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for !stop.Load() {
+						if _, serr := st.Scrub(context.Background()); serr != nil && !errors.Is(serr, ErrClosed) {
+							t.Errorf("concurrent Scrub error: %v", serr)
+							return
+						}
+					}
+				}()
+			}
+			runtime.Gosched()
+			if err := st.Close(); err != nil {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("Close: %v", err)
+			}
+			stop.Store(true)
+			wg.Wait()
+			for idx, d := range dones {
+				if err := <-d; err != nil {
+					t.Fatalf("async completion %d = %v, want nil", idx, err)
+				}
+			}
+		})
+
+		t.Run(mode.name+"/straddle-sync-stage-refuses", func(t *testing.T) {
+			dir := testStoreDir(t)
+			st, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10, Pipe: mode.pipe}))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			if err := st.Append(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			st.syncGate = func() {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+			var done <-chan error
+			var submitErr error
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, done, submitErr = st.AppendAsync(9, []Entry{ent(2, 1, []byte{2})}, nil)
+			}()
+			<-entered
+			if err := st.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			close(release)
+			wg.Wait()
+			if submitErr != nil {
+				t.Fatalf("submitErr = %v, want nil (write succeeded before Close)", submitErr)
+			}
+			if err := <-done; !errors.Is(err, ErrClosed) {
+				t.Fatalf("straddled AppendAsync done = %v, want ErrClosed", err)
+			}
+			if st.Poisoned() {
+				t.Fatal("straddled AppendAsync poisoned the store")
+			}
+			st2, err := Open(context.Background(), dir, testOptions(Options{SegmentSize: 4 << 10, Pipe: mode.pipe}))
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+			if last, err := st2.Last(9); err != nil || last != 2 {
+				t.Fatalf("reopen last = (%d, %v), want 2", last, err)
+			}
+		})
+
+		t.Run(mode.name+"/straddle-during-scrub-drain-refuses", func(t *testing.T) {
+			st, err := Open(context.Background(), "wal", Options{
+				SegmentSize: 1024,
+				Pipe:        mode.pipe,
+				FS:          NoSyncFS(newCrashFS()),
+			})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			if err := st.Append(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+
+			enteredSync := make(chan struct{})
+			releaseSync := make(chan struct{})
+			var once sync.Once
+			st.syncGate = func() {
+				once.Do(func() {
+					close(enteredSync)
+					<-releaseSync
+				})
+			}
+
+			var done <-chan error
+			var submitErr error
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, done, submitErr = st.AppendAsync(9, []Entry{ent(2, 1, []byte{2})}, nil)
+			}()
+			<-enteredSync
+
+			// Hold scrubSem as if an active Scrub pass is mid-read when Close()
+			// begins, so Close() parks on w.scrubSem BEFORE w.seg.close() runs.
+			st.scrubRan.Store(true)
+			st.scrubSem <- struct{}{}
+			closed := make(chan error, 1)
+			go func() { closed <- st.Close() }()
+			deadline := time.Now().Add(5 * time.Second)
+			for !st.seg.closed.Load() {
+				if time.Now().After(deadline) {
+					<-st.scrubSem
+					t.Fatal("timed out waiting for Close to set s.closed")
+				}
+				runtime.Gosched()
+			}
+			time.Sleep(time.Millisecond)
+
+			// Release the straddling AppendAsync while Close() is STILL parked on
+			// scrubSem: shutdown has already begun, so registerCompletion must
+			// already observe sy.closing == true and resolve done with ErrClosed
+			// rather than queueing onto sy.comps for Close's final flush to ack nil.
+			close(releaseSync)
+			wg.Wait()
+			<-st.scrubSem
+			closeErr := <-closed
+			if submitErr != nil {
+				t.Fatalf("submitErr = %v, want nil", submitErr)
+			}
+			if err := <-done; !errors.Is(err, ErrClosed) {
+				t.Fatalf("straddled AppendAsync during Scrub drain = %v, want ErrClosed", err)
+			}
+			if closeErr != nil {
+				t.Fatalf("Close: %v", closeErr)
+			}
+		})
 	}
-	close(gate)
-	<-closed
+}
+
+func waitClosingFlag(t *testing.T, st *Store) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for i := 0; ; i++ {
+		st.seg.sy.mu.Lock()
+		closing := st.seg.sy.closing
+		st.seg.sy.mu.Unlock()
+		if closing {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Close to set sy.closing")
+		}
+		if i < 256 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
 }
 
 // TestAsyncAppendCompletionsSurviveCrossStreamSeal: a Seal issued
@@ -370,7 +829,7 @@ func TestAsyncAppendCompletionsSurviveCrossStreamSeal(t *testing.T) {
 		}
 		<-gate
 	}
-	_, d1, err := st.AppendAsync(1, []Entry{ent(1, 1, []byte{1})}, nil, Durable)
+	_, d1, err := st.AppendAsync(1, []Entry{ent(1, 1, []byte{1})}, nil)
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
@@ -399,7 +858,7 @@ func TestAsyncAppendCompletionsSurviveCrossStreamSeal(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the seal never resolved after release")
 	}
-	_, d2, err := st.AppendAsync(1, []Entry{ent(2, 1, []byte{2})}, nil, Durable)
+	_, d2, err := st.AppendAsync(1, []Entry{ent(2, 1, []byte{2})}, nil)
 	if err != nil {
 		t.Fatalf("post-seal submit: %v", err)
 	}
@@ -490,68 +949,121 @@ func TestCloseStraddleSyncStageFailsLoud(t *testing.T) {
 }
 
 func TestCloseWaitsOutInFlightFlush(t *testing.T) {
-	dir := testStoreDir(t)
-	// A REAL-sync seam, deliberately: the breakage this fence prevents
-	// is a flush landing on a closed fd, and the suite's default
-	// NoSyncFS elides exactly that flush — under it a broken fence is
-	// unobservable. EBADF comes from fd validity, not the medium, so
-	// the tempdir is fine.
-	st, err := Open(context.Background(), dir, Options{SegmentSize: 4 << 10, FS: ConfinedFS(os.TempDir(), OSFS())})
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if err := st.Append(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
-		t.Fatalf("seed append: %v", err)
-	}
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	st.seg.flushGate = func() {
-		once.Do(func() {
-			close(entered)
-			<-release
+	for _, async := range []bool{false, true} {
+		name := "sync-straddle"
+		if async {
+			name = "accepted-async"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := testStoreDir(t)
+			// A REAL-sync seam, deliberately: the breakage this fence prevents
+			// is a flush landing on a closed fd, and the suite's default
+			// NoSyncFS elides exactly that flush — under it a broken fence is
+			// unobservable. EBADF comes from fd validity, not the medium, so
+			// the tempdir is fine.
+			st, err := Open(context.Background(), dir, Options{SegmentSize: 4 << 10, FS: ConfinedFS(os.TempDir(), OSFS())})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			if err := st.Append(9, []Entry{ent(1, 1, []byte{1})}, nil, Durable); err != nil {
+				t.Fatalf("seed append: %v", err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			st.seg.flushGate = func() {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+
+			var appendErr error
+			var asyncDone <-chan error
+			var asyncSeq uint64
+			var wg sync.WaitGroup
+			if async {
+				var serr error
+				asyncSeq, asyncDone, serr = st.AppendAsync(9, []Entry{ent(2, 1, []byte{2})}, nil)
+				if serr != nil {
+					t.Fatalf("AppendAsync: %v", serr)
+				}
+			} else {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					appendErr = st.Append(9, []Entry{ent(2, 1, []byte{2})}, nil, Durable)
+				}()
+			}
+			<-entered // the wave holds the captured fd, flush pending
+
+			closed := make(chan error, 1)
+			go func() { closed <- st.Close() }()
+
+			// Synchronize deterministically on Close entering shutdown (and for
+			// sync-straddle, reaching waitForFlushLocked under s.mu; for
+			// accepted-async, Close joins compDriverDone before taking s.mu).
+			waitClosingFlag(t, st)
+			if !async {
+				deadline := time.Now().Add(5 * time.Second)
+				for i := 0; ; i++ {
+					if !st.seg.mu.TryLock() {
+						break
+					}
+					st.seg.mu.Unlock()
+					if time.Now().After(deadline) {
+						t.Fatal("timed out waiting for Close to reach waitForFlushLocked under s.mu")
+					}
+					if i < 256 {
+						runtime.Gosched()
+					} else {
+						time.Sleep(100 * time.Microsecond)
+					}
+				}
+			}
+			select {
+			case err := <-closed:
+				close(release)
+				t.Fatalf("Close completed while flushRefs was held: %v", err)
+			default:
+			}
+
+			close(release)
+			if err := <-closed; err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			wg.Wait()
+			if st.Poisoned() {
+				t.Fatalf("fenced Close poisoned store: %v", st.Metrics().PoisonCause)
+			}
+			if async {
+				// Submission completed before Close began, so Close drains the
+				// accepted completion with nil and advances DurableSeq.
+				if err := <-asyncDone; err != nil {
+					t.Fatalf("accepted AppendAsync completion = %v, want nil", err)
+				}
+				if got := st.DurableSeq(); got < asyncSeq {
+					t.Fatalf("DurableSeq = %d, want >= %d", got, asyncSeq)
+				}
+			} else {
+				// Synchronous Append was still active when Close began (§7):
+				// its flush ran safely on a live fd, its bytes are durable, and
+				// the straddling call receives ErrClosed rather than a success ack.
+				if !errors.Is(appendErr, ErrClosed) {
+					t.Fatalf("straddling synchronous Append = %v, want ErrClosed", appendErr)
+				}
+			}
+
+			st2, err := Open(context.Background(), dir, Options{SegmentSize: 4 << 10, FS: ConfinedFS(os.TempDir(), OSFS())})
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = st2.Close() }()
+			last, err := st2.Last(9)
+			if err != nil || last != 2 {
+				t.Fatalf("reopen last = %d, %v; want 2", last, err)
+			}
 		})
-	}
-	var appendErr error
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		appendErr = st.Append(9, []Entry{ent(2, 1, []byte{2})}, nil, Durable)
-	}()
-	<-entered // the append's wave holds the captured fd, flush pending
-	closed := make(chan error, 1)
-	go func() { closed <- st.Close() }()
-	select {
-	case err := <-closed:
-		// Close ran to completion under a leader-held fd — the fence is
-		// broken. Release the leader so its flush convicts the breakage
-		// below (EBADF on the closed fd).
-		if err != nil {
-			t.Fatalf("close: %v", err)
-		}
-		close(release)
-	case <-time.After(100 * time.Millisecond):
-		// Close is parked behind the flushRefs fence (with the fence it
-		// CANNOT complete before release, so this arm is deterministic
-		// for correct code).
-		close(release)
-		if err := <-closed; err != nil {
-			t.Fatalf("close: %v", err)
-		}
-	}
-	wg.Wait()
-	if appendErr != nil {
-		t.Fatalf("append under a fenced close = %v, want clean ack (its flush ran on a live fd)", appendErr)
-	}
-	st2, err := Open(context.Background(), dir, Options{SegmentSize: 4 << 10, FS: ConfinedFS(os.TempDir(), OSFS())})
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	defer func() { _ = st2.Close() }()
-	last, err := st2.Last(9)
-	if err != nil || last != 2 {
-		t.Fatalf("reopen last = %d, %v; want 2", last, err)
 	}
 }
 
@@ -797,31 +1309,25 @@ func TestAppendAsyncEncryptedPipeProperty(t *testing.T) {
 				}}
 				cell = &c
 			}
-			class := Durable
-			if nEnts == 0 && rapid.Bool().Draw(rt, "lazy") {
-				class = Lazy
-			}
-			seq, done, err := st.AppendAsync(stream, ents, cell, class)
-			if err != nil {
-				rt.Fatalf("AppendAsync: %v", err)
+			lazy := nEnts == 0 && rapid.Bool().Draw(rt, "lazy")
+			if lazy {
+				if err := st.Append(stream, nil, cell, Lazy); err != nil {
+					rt.Fatalf("Append(Lazy): %v", err)
+				}
+			} else {
+				seq, done, err := st.AppendAsync(stream, ents, cell)
+				if err != nil {
+					rt.Fatalf("AppendAsync: %v", err)
+				}
+				if seq <= prevSeq {
+					rt.Fatalf("non-monotonic AppendAsync seq: %d <= %d", seq, prevSeq)
+				}
+				prevSeq = seq
+				waiters = append(waiters, pending{seq: seq, done: done})
 			}
 			want[stream] = append(cur, cloneEntries(ents)...)
 			if cell != nil {
 				cells[stream] = *cell
-			}
-			if class == Durable {
-				if seq <= prevSeq {
-					rt.Fatalf("non-monotonic Durable AppendAsync seq: %d <= %d", seq, prevSeq)
-				}
-				prevSeq = seq
-				waiters = append(waiters, pending{seq: seq, done: done})
-			} else {
-				if seq != 0 || done == nil {
-					rt.Fatalf("Lazy AppendAsync returned (seq=%d, done=%v), want (0, non-nil ready ch)", seq, done)
-				}
-				if lerr := <-done; lerr != nil {
-					rt.Fatalf("Lazy AppendAsync done err = %v, want nil", lerr)
-				}
 			}
 		}
 
@@ -1705,13 +2211,13 @@ func testRotationFlushOrder(t *testing.T, opts Options, failWave bool) {
 		return nil // a retry after the one reported fault appears healthy
 	})
 
-	seq, done, err := st.AppendAsync(1, []Entry{ent(1, 1, nil)}, nil, Durable)
+	seq, done, err := st.AppendAsync(1, []Entry{ent(1, 1, nil)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	awaitFlushOrder(t, "first Datasync", entered)
 	// B lands after A's capture, on the same file.
-	next, pending, err := st.AppendAsync(1, []Entry{ent(2, 1, nil)}, nil, Durable)
+	next, pending, err := st.AppendAsync(1, []Entry{ent(2, 1, nil)}, nil)
 	if err != nil || seq == 0 || next <= seq {
 		t.Fatalf("submit A seq=%d, B seq=%d err=%v; want increasing durable submissions", seq, next, err)
 	}
@@ -1821,7 +2327,7 @@ func testSealPublication(t *testing.T, pipe, pending bool, fault string) {
 	var done <-chan error
 	if pending {
 		st.syncGate = rotate // register seq 3 while the seal holds the file
-		seq, ch, err := st.AppendAsync(1, []Entry{ent(2, 1, nil)}, nil, Durable)
+		seq, ch, err := st.AppendAsync(1, []Entry{ent(2, 1, nil)}, nil)
 		if err != nil || seq != 3 || len(ch) != 0 {
 			t.Fatalf("pending submit: seq=%d ready=%v err=%v", seq, len(ch) != 0, err)
 		}
@@ -2068,7 +2574,7 @@ func TestRotationSealSkipsCoveredFlushElection(t *testing.T) {
 
 					w1Done := make(chan error, 1)
 					if async {
-						seq, ch, err := st.AppendAsync(1, nil, cellOf(0, 0, 2), Durable)
+						seq, ch, err := st.AppendAsync(1, nil, cellOf(0, 0, 2))
 						if err != nil || seq != 2 {
 							t.Fatalf("AppendAsync seq=%d err=%v, want 2, nil", seq, err)
 						}
@@ -2091,7 +2597,7 @@ func TestRotationSealSkipsCoveredFlushElection(t *testing.T) {
 
 					if successorDurable {
 						if async {
-							_, ch, err := st.AppendAsync(3, nil, cellOf(0, 0, 3), Durable)
+							_, ch, err := st.AppendAsync(3, nil, cellOf(0, 0, 3))
 							if err != nil {
 								t.Fatalf("successor AppendAsync: %v", err)
 							}
@@ -2166,7 +2672,7 @@ func TestRotationSealSkipsCoveredFlushElection(t *testing.T) {
 
 				w1Done := make(chan error, 1)
 				if async {
-					seq, ch, err := st.AppendAsync(1, nil, cellOf(0, 0, 2), Durable)
+					seq, ch, err := st.AppendAsync(1, nil, cellOf(0, 0, 2))
 					if err != nil || seq != 2 {
 						t.Fatalf("AppendAsync seq=%d err=%v, want 2, nil", seq, err)
 					}
@@ -2210,7 +2716,7 @@ func TestRotationSealSkipsCoveredFlushElection(t *testing.T) {
 
 				if successorDurable {
 					if async {
-						_, ch, err := st.AppendAsync(3, nil, cellOf(0, 0, 3), Durable)
+						_, ch, err := st.AppendAsync(3, nil, cellOf(0, 0, 3))
 						if err != nil {
 							t.Fatalf("successor AppendAsync: %v", err)
 						}

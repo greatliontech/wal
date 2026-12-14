@@ -1734,3 +1734,233 @@ func TestPoolEligibilityAndWatermarkProperty(t *testing.T) {
 		}
 	})
 }
+
+// TestReclaimBlockersLinearizableWithReads verifies that ReclaimBlockers
+// linearizes at the identical index publication point as First, Last, and
+// Streams across concurrent SetFloor, Install, and Remove transitions
+// (REQ-wal-reclaim-blockers, REQ-wal-reads, REQ-wal-concurrency).
+func TestReclaimBlockersLinearizableWithReads(t *testing.T) {
+	// 1. Concurrent hammer: once ReclaimBlockers omits stream 1 while segment 1
+	// remains sealed (sealedN >= 1), an immediately subsequent First(1) /
+	// Last(1) / Streams() read must already observe the floor advance or removal.
+	for _, op := range []string{"setfloor", "install", "remove"} {
+		t.Run("concurrent-"+op, func(t *testing.T) {
+			for round := 0; round < 32; round++ {
+				st, err := Open(context.Background(), "wal", Options{
+					SegmentSize:   512,
+					UnsafeNoFsync: true,
+					FS:            newCrashFS(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Segment 1 holds stream 1 entries 1..2 and stream 2 entry 1
+				// (80 + 3*127 = 461 <= 512); stream 2 entries 2..4 rotate into
+				// segment 2 and keep segment 1 sealed throughout stream 1's update.
+				for i := uint64(1); i <= 2; i++ {
+					if err := st.Append(1, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := uint64(1); i <= 4; i++ {
+					if err := st.Append(2, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+						t.Fatal(err)
+					}
+				}
+				initB, sealedN, err := st.ReclaimBlockers(nil)
+				if err != nil || sealedN < 1 || !slices.Contains(initB, 1) || !slices.Contains(initB, 2) {
+					_ = st.Close()
+					t.Fatalf("initial ReclaimBlockers = (%v, %d, %v), want [1, 2] with sealed>=1", initB, sealedN, err)
+				}
+
+				start := make(chan struct{})
+				var writerFinished atomic.Bool
+				writerDone := make(chan error, 1)
+				go func() {
+					<-start
+					var werr error
+					switch op {
+					case "setfloor":
+						werr = st.SetFloor(1, 2, []byte("m"))
+					case "install":
+						werr = st.Install(1, 5, 2, []byte("im"))
+					case "remove":
+						werr = st.Remove(1)
+					}
+					writerFinished.Store(true)
+					writerDone <- werr
+				}()
+
+				var readerWG sync.WaitGroup
+				for r := 0; r < 3; r++ {
+					readerWG.Add(1)
+					go func() {
+						defer readerWG.Done()
+						<-start
+						var scratch []uint64
+						for !writerFinished.Load() {
+							var bErr error
+							var n int
+							scratch, n, bErr = st.ReclaimBlockers(scratch)
+							if bErr != nil {
+								t.Errorf("ReclaimBlockers: %v", bErr)
+								return
+							}
+							if n >= 1 && !slices.Contains(scratch, 1) {
+								switch op {
+								case "setfloor":
+									first, ferr := st.First(1)
+									if ferr != nil || first != 3 {
+										t.Errorf("ReclaimBlockers omitted stream 1 before First(1) observed floor 2: First=(%d, %v)", first, ferr)
+										return
+									}
+								case "install":
+									first, ferr := st.First(1)
+									if ferr != nil || first != 6 {
+										t.Errorf("ReclaimBlockers omitted stream 1 before First(1) observed install 5: First=(%d, %v)", first, ferr)
+										return
+									}
+								case "remove":
+									last, lerr := st.Last(1)
+									streams, serr := st.Streams()
+									if lerr != nil || serr != nil || last != 0 || slices.Contains(streams, 1) {
+										t.Errorf("ReclaimBlockers omitted stream 1 before Remove published: Last=(%d,%v) Streams=(%v,%v)", last, lerr, streams, serr)
+										return
+									}
+								}
+							}
+							runtime.Gosched()
+						}
+					}()
+				}
+				close(start)
+				if werr := <-writerDone; werr != nil {
+					readerWG.Wait()
+					_ = st.Close()
+					t.Fatalf("writer %s: %v", op, werr)
+				}
+				readerWG.Wait()
+				_ = st.Close()
+			}
+		})
+	}
+
+	// 2. Recreated life inside the tombstone's own segment: ix.lastTombSeg[1] == 1
+	// must NOT exempt post-tombstone entries appended in segment 1 before rotation.
+	t.Run("same-segment-remove-recreate", func(t *testing.T) {
+		st, err := Open(context.Background(), "wal", Options{
+			SegmentSize:   1024,
+			UnsafeNoFsync: true,
+			FS:            newCrashFS(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.Append(1, []Entry{ent(1, 1, []byte("life1"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Remove(1); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(1, []Entry{ent(1, 2, []byte("life2"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		// Force rotation into segment 2 via stream 2 so segment 1 becomes sealed[0].
+		for i := uint64(1); i <= 6; i++ {
+			if err := st.Append(2, []Entry{ent(i, 1, make([]byte, 140))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+		blockers, sealedN, err := st.ReclaimBlockers(nil)
+		if err != nil || sealedN < 1 || !slices.Equal(blockers, []uint64{1, 2}) {
+			t.Fatalf("ReclaimBlockers after same-segment recreate = (%v, %d, %v), want ([1 2], >=1, nil)", blockers, sealedN, err)
+		}
+	})
+
+	// 3. Unpublished same-segment tombstone window: if a tombstone was written to
+	// segment 1 under s.mu (setting m.streams[1] = {tomb: true, maxIdx: 0}) and
+	// segment 1 rotated before ix.removeStream(1, 1) ran, ReclaimBlockers must
+	// still report stream 1 so it agrees with First(1)/Last(1)/Streams().
+	t.Run("unpublished-same-segment-tombstone", func(t *testing.T) {
+		st, err := Open(context.Background(), "wal", Options{
+			SegmentSize:   512,
+			UnsafeNoFsync: true,
+			FS:            newCrashFS(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.Append(1, []Entry{ent(1, 1, make([]byte, 80))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate the exact window after Remove's writeSized in segment 1 and
+		// before ix.removeStream(1, 1), followed by stream 2 rotating segment 1.
+		_, loc, err := st.seg.writeSized(controlWireLen(false), func(buf []byte) []byte {
+			return tombstonePayload(buf, 1)
+		}, writeTouch{stream: 1, tombstone: true})
+		if err != nil || loc.seg != 1 {
+			t.Fatalf("writeSized tombstone = (seg=%d, err=%v), want seg=1", loc.seg, err)
+		}
+		for i := uint64(1); i <= 4; i++ {
+			if err := st.Append(2, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+		blockers, sealedN, err := st.ReclaimBlockers(nil)
+		if err != nil || sealedN < 1 || !slices.Equal(blockers, []uint64{1, 2}) {
+			t.Fatalf("ReclaimBlockers before ix.removeStream = (%v, %d, %v), want ([1 2], >=1, nil)", blockers, sealedN, err)
+		}
+		st.ix.removeStream(1, loc.seg)
+		blockers, sealedN, err = st.ReclaimBlockers(nil)
+		if err != nil || sealedN < 1 || !slices.Equal(blockers, []uint64{2}) {
+			t.Fatalf("ReclaimBlockers after ix.removeStream = (%v, %d, %v), want ([2], >=1, nil)", blockers, sealedN, err)
+		}
+	})
+
+	// 4. Second unpublished tombstone in the same segment after an earlier
+	// Remove+recreate in segment 1 (where ix.lastTombSeg[1] == 1 from the first
+	// tombstone): ReclaimBlockers must still report stream 1 until the second
+	// ix.removeStream(1, 1) publishes.
+	t.Run("unpublished-second-same-segment-tombstone", func(t *testing.T) {
+		st, err := Open(context.Background(), "wal", Options{
+			SegmentSize:   1024,
+			UnsafeNoFsync: true,
+			FS:            newCrashFS(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.Append(1, []Entry{ent(1, 1, []byte("life1"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Remove(1); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Append(1, []Entry{ent(1, 2, []byte("life2"))}, nil, Durable); err != nil {
+			t.Fatal(err)
+		}
+		_, loc, err := st.seg.writeSized(controlWireLen(false), func(buf []byte) []byte {
+			return tombstonePayload(buf, 1)
+		}, writeTouch{stream: 1, tombstone: true})
+		if err != nil || loc.seg != 1 {
+			t.Fatalf("second writeSized tombstone = (seg=%d, err=%v), want seg=1", loc.seg, err)
+		}
+		for i := uint64(1); i <= 6; i++ {
+			if err := st.Append(2, []Entry{ent(i, 1, make([]byte, 140))}, nil, Durable); err != nil {
+				t.Fatal(err)
+			}
+		}
+		blockers, sealedN, err := st.ReclaimBlockers(nil)
+		if err != nil || sealedN < 1 || !slices.Equal(blockers, []uint64{1, 2}) {
+			t.Fatalf("ReclaimBlockers before second ix.removeStream = (%v, %d, %v), want ([1 2], >=1, nil)", blockers, sealedN, err)
+		}
+		st.ix.removeStream(1, loc.seg)
+		blockers, sealedN, err = st.ReclaimBlockers(nil)
+		if err != nil || sealedN < 1 || !slices.Equal(blockers, []uint64{2}) {
+			t.Fatalf("ReclaimBlockers after second ix.removeStream = (%v, %d, %v), want ([2], >=1, nil)", blockers, sealedN, err)
+		}
+	})
+}

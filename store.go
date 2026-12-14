@@ -43,11 +43,11 @@ type Store struct {
 	// op lifetimes.
 	streamOps sync.Map // stream -> *atomic.Bool
 
-	// syncGate is a test seam: called (when non-nil) between an
-	// Append's record write and its durability wave — the window in
-	// which a straddling Close can complete, which the sync-stage
-	// guard (leadOneWave's nil-file wave failure) hardens to a loud
-	// ErrClosed.
+	// syncGate is a test seam: called (when non-nil) between an Append or
+	// AppendAsync record write and its sync/completion registration — the
+	// window in which a straddling Close can begin, which sy.ackedBeforeClose
+	// and sy.closing harden to a loud ErrClosed even when Close's final flush
+	// persists the record's bytes.
 	syncGate func()
 
 	// submitGate is a test seam: called (when non-nil) at the head of
@@ -235,22 +235,18 @@ func (w *Store) Append(stream uint64, ents []Entry, cell *Cell, class Class) err
 	return w.seg.sync(seq)
 }
 
-// AppendAsync is Append's submit stage: at return the record is
-// written and indexed, and the stream's serialized region is
-// over — the flush wait is the store's own. The returned channel
-// resolves exactly once: nil when the record is flush-covered, the
-// poison latch's ORIGINAL error if the store poisons, or ErrClosed if
-// the store closes over the outstanding wait.
-func (w *Store) AppendAsync(stream uint64, ents []Entry, cell *Cell, class Class) (seq uint64, done <-chan error, err error) {
+// AppendAsync is Append's durable submit stage: at return the record is
+// written and indexed, and the stream's serialized region is over — the flush
+// wait is the store's own. AppendAsync is always durable; use Append(..., Lazy)
+// for lazy cell-only writes. The returned channel resolves exactly once: nil
+// when the record is flush-covered (including by Close's final flush after an
+// accepted return), the poison latch's ORIGINAL error if the store poisons, or
+// ErrClosed if an out-of-contract submission raced concurrently with Close.
+func (w *Store) AppendAsync(stream uint64, ents []Entry, cell *Cell) (seq uint64, done <-chan error, err error) {
 	w.checkInit()
-	seq, needsFlush, err := w.appendSubmit(stream, ents, cell, class)
+	seq, _, err = w.appendSubmit(stream, ents, cell, Durable)
 	if err != nil {
 		return 0, nil, err
-	}
-	if !needsFlush {
-		d := make(chan error, 1)
-		d <- nil
-		return 0, d, nil
 	}
 	if w.syncGate != nil {
 		w.syncGate()
@@ -268,8 +264,8 @@ func (w *Store) FlushEMA() int64 {
 
 // DurableSeq reports the store's durable flush watermark, lock-free:
 // every write whose AppendAsync seq is at or below it is
-// flush-covered. It advances only on flush SUCCESS — poison and
-// close never advance it.
+// flush-covered. It advances only on flush SUCCESS (waves, segment seals,
+// and a clean final Close flush) — poison and a failed close never advance it.
 func (w *Store) DurableSeq() uint64 {
 	w.checkInit()
 	return w.seg.syncedMirror.Load()
@@ -392,7 +388,10 @@ func (w *Store) reclaim() error {
 		w.pinReportPool.Put(rep)
 	}()
 	for attempt := 0; ; attempt++ {
-		_, err := w.seg.removeDeletable(rep)
+		reclaimed, err := w.seg.removeDeletable(rep)
+		if reclaimed > 0 {
+			w.ix.pruneTombSegs(w.seg.minInServiceSeq() - 1)
+		}
 		if err != nil {
 			return err
 		}
@@ -566,11 +565,11 @@ func (w *Store) Remove(stream uint64) error {
 		return ErrClosed
 	}
 	w.refreshMu.Lock()
-	seq, _, err := w.seg.writeSized(controlWireLen(w.seg.cipher != nil), func(buf []byte) []byte {
+	seq, loc, err := w.seg.writeSized(controlWireLen(w.seg.cipher != nil), func(buf []byte) []byte {
 		return tombstonePayload(buf, stream)
 	}, writeTouch{stream: stream, tombstone: true})
 	if err == nil {
-		w.ix.removeStream(stream)
+		w.ix.removeStream(stream, loc.seg)
 		retireToken = true
 	}
 	w.refreshMu.Unlock()
@@ -678,7 +677,7 @@ func (w *Store) ScanLive(ctx context.Context, fn func(stream uint64, ents []Entr
 // metadata pins are excluded.
 func (w *Store) ReclaimBlockers(dst []uint64) (streams []uint64, sealedSegments int, err error) {
 	w.checkInit()
-	return w.seg.reclaimBlockers(dst)
+	return w.seg.reclaimBlockers(dst, w.ix)
 }
 
 // Stats snapshots the coarse accounting surface.
@@ -689,23 +688,24 @@ func (w *Store) Stats() Stats {
 	return st
 }
 
-// Close flushes any not-yet-flushed records (a clean Close therefore
-// makes lazy cell writes durable — except under UnsafeNoFsync) and
-// releases the store. On a poisoned store Close does NOT flush — it
-// releases what it can and returns the latched cause.
+// Close flushes any not-yet-flushed records (draining accepted AppendAsync
+// completions in per-stream order via final flush coverage, and making lazy
+// cell writes durable — except under UnsafeNoFsync) and releases the store. On
+// a poisoned store Close does NOT flush — it releases what it can and returns
+// the latched cause; if Close's final flush fails, Close latches poison and
+// resolves pending completions with the original flush error.
 func (w *Store) Close() error {
 	w.checkInit()
+	driver := w.seg.beginClose()
 	if w.scrubCancel != nil {
-		w.seg.closed.Store(true)
 		w.scrubCancel()
 		<-w.scrubDone
 	}
-	err := w.seg.close()
 	if w.scrubRan.Load() {
 		w.scrubSem <- struct{}{}
 		w.scrubBuf = nil
 		w.scrubTargets = nil
 		<-w.scrubSem
 	}
-	return err
+	return w.seg.close(driver)
 }

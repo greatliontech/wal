@@ -950,3 +950,228 @@ func TestDSTExploreScrubReclaimRaceSweep(t *testing.T) {
 	res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 400}, sut)
 	sweepReport(t, seed, res, classes, []string{"scrubbed-before-reclaim", "skipped-retired-segment"})
 }
+
+// TestDSTExploreAsyncCloseDrainSweep explores an accepted AppendAsync
+// submission followed immediately (without awaiting its done channel) by Close,
+// racing the wave/pipe flush drivers against Close's shutdown and final-flush
+// drainage over real device flushes (REQ-wal-close, REQ-wal-concurrency).
+// Every schedule must resolve the accepted completion with nil before Close
+// returns, advance DurableSeq to cover it, and persist the record across
+// reopen — witnessing both pre-shutdown wave drainage and Close final-flush
+// drainage across DPOR schedules.
+func TestDSTExploreAsyncCloseDrainSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exploration sweep: off the -short path")
+	}
+	for _, mode := range []struct {
+		name string
+		pipe bool
+	}{{"wave", false}, {"pipe", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			const seed = 31
+			classes := map[string]int{}
+			sut := func() error {
+				var failErr error
+				simulation.Host("db", func() {
+					simulation.Process("wal", func() {
+						opts := Options{
+							SegmentSize: 4 << 10,
+							Pipe:        mode.pipe,
+						}
+						st, err := Open(context.Background(), "/wal", opts)
+						if err != nil {
+							failErr = fmt.Errorf("open: %w", err)
+							return
+						}
+						// Warm the async completion driver so wave and pipe modes
+						// both start with an idle driver parked on sy.work.
+						if _, d0, err := st.AppendAsync(1, []Entry{ent(1, 1, []byte("seed"))}, nil); err != nil {
+							_ = st.Close()
+							failErr = fmt.Errorf("seed async: %w", err)
+							return
+						} else if cerr := <-d0; cerr != nil {
+							_ = st.Close()
+							failErr = fmt.Errorf("seed async done: %w", cerr)
+							return
+						}
+
+						seq, done, err := st.AppendAsync(9, []Entry{ent(1, 2, []byte("s9"))}, cellOf(2, 9, 1))
+						if err != nil {
+							_ = st.Close()
+							failErr = fmt.Errorf("AppendAsync: %w", err)
+							return
+						}
+
+						closeErr := st.Close()
+						if closeErr != nil {
+							failErr = fmt.Errorf("close: %w", closeErr)
+							return
+						}
+						if st.Poisoned() {
+							failErr = errors.New("Close-drained store poisoned itself")
+							return
+						}
+						if got := st.DurableSeq(); got < seq {
+							failErr = fmt.Errorf("DurableSeq=%d < seq=%d", got, seq)
+							return
+						}
+						if len(done) != 1 {
+							failErr = fmt.Errorf("done not resolved before Close returned (len=%d)", len(done))
+							return
+						}
+						if cerr := <-done; cerr != nil {
+							failErr = fmt.Errorf("done resolved %v, want nil", cerr)
+							return
+						}
+
+						st.seg.sy.mu.Lock()
+						preClose := st.seg.sy.ackedBeforeClose
+						st.seg.sy.mu.Unlock()
+
+						st2, err := Open(context.Background(), "/wal", opts)
+						if err != nil {
+							failErr = fmt.Errorf("reopen: %w", err)
+							return
+						}
+						last9, lerr9 := st2.Last(9)
+						if cerr := st2.Close(); cerr != nil && failErr == nil {
+							failErr = fmt.Errorf("reopen close: %w", cerr)
+							return
+						}
+						if lerr9 != nil || last9 != 1 {
+							failErr = fmt.Errorf("reopen bounds s9=(%d,%v), want 1", last9, lerr9)
+							return
+						}
+
+						if preClose >= seq {
+							classes["drained-by-wave"]++
+						} else {
+							classes["drained-by-final-flush"]++
+						}
+					})
+				})
+				return failErr
+			}
+			res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 400}, sut)
+			sweepReport(t, seed, res, classes, []string{"drained-by-wave", "drained-by-final-flush"})
+		})
+	}
+}
+
+// TestDSTExploreReclaimBlockersFloorSweep explores concurrent SetFloor /
+// Remove against a reader probing ReclaimBlockers followed immediately by
+// First / Streams (REQ-wal-reclaim-blockers, REQ-wal-reads). Under DPOR,
+// ReclaimBlockers must never omit stream 1 while segment 1 remains sealed if
+// a subsequent First(1) or Streams() still observes the pre-update state.
+func TestDSTExploreReclaimBlockersFloorSweep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exploration sweep: off the -short path")
+	}
+	for _, op := range []string{"setfloor", "remove"} {
+		t.Run(op, func(t *testing.T) {
+			const seed = 37
+			classes := map[string]int{}
+			sut := func() error {
+				var failErr error
+				simulation.Host("db", func() {
+					simulation.Process("wal", func() {
+						st, err := Open(context.Background(), "/wal", Options{
+							SegmentSize: 512,
+							FS:          NoSyncFS(OSFS()),
+						})
+						if err != nil {
+							failErr = fmt.Errorf("open: %w", err)
+							return
+						}
+						for i := uint64(1); i <= 2; i++ {
+							if err := st.Append(1, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+								_ = st.Close()
+								failErr = fmt.Errorf("seed s1/%d: %w", i, err)
+								return
+							}
+						}
+						// Stream 2 forces rotation so segment 1 stays sealed even
+						// after stream 1's floor advances or stream 1 is removed.
+						for i := uint64(1); i <= 4; i++ {
+							if err := st.Append(2, []Entry{ent(i, 1, make([]byte, 80))}, nil, Durable); err != nil {
+								_ = st.Close()
+								failErr = fmt.Errorf("seed s2/%d: %w", i, err)
+								return
+							}
+						}
+
+						var (
+							writeErr    error
+							blockers    []uint64
+							sealedN     int
+							bErr        error
+							postFirst   uint64
+							postStreams []uint64
+						)
+						start := make(chan struct{})
+						wg := make(chan struct{}, 2)
+						go func() {
+							<-start
+							if op == "setfloor" {
+								writeErr = st.SetFloor(1, 2, []byte("f2"))
+							} else {
+								writeErr = st.Remove(1)
+							}
+							wg <- struct{}{}
+						}()
+						go func() {
+							<-start
+							blockers, sealedN, bErr = st.ReclaimBlockers(nil)
+							if op == "setfloor" {
+								postFirst, _ = st.First(1)
+							} else {
+								postStreams, _ = st.Streams()
+							}
+							wg <- struct{}{}
+						}()
+						close(start)
+						<-wg
+						<-wg
+
+						closeErr := st.Close()
+						if writeErr != nil || bErr != nil || closeErr != nil {
+							failErr = fmt.Errorf("writeErr=%v bErr=%v closeErr=%v", writeErr, bErr, closeErr)
+							return
+						}
+						if sealedN < 1 {
+							failErr = fmt.Errorf("expected segment 1 to remain sealed by stream 2, got sealedN=%d", sealedN)
+							return
+						}
+						has1 := false
+						for _, g := range blockers {
+							if g == 1 {
+								has1 = true
+								break
+							}
+						}
+						if has1 {
+							classes["observed-blocking"]++
+							return
+						}
+						if op == "setfloor" && postFirst != 3 {
+							failErr = fmt.Errorf("ReclaimBlockers omitted stream 1 before First(1) observed floor=2 (got First=%d)", postFirst)
+							return
+						}
+						if op == "remove" {
+							for _, g := range postStreams {
+								if g == 1 {
+									failErr = fmt.Errorf("ReclaimBlockers omitted stream 1 before Streams() omitted 1 (got %v)", postStreams)
+									return
+								}
+							}
+						}
+						classes["observed-cleared"]++
+					})
+				})
+				return failErr
+			}
+			res := simulation.ExploreWith(seed, simulation.ExploreOptions{Mode: simulation.DPOR, MaxSchedules: 800}, sut)
+			sweepReport(t, seed, res, classes, []string{"observed-blocking", "observed-cleared"})
+		})
+	}
+}

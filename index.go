@@ -83,10 +83,11 @@ type coldSpan struct {
 }
 
 type index struct {
-	mu      sync.RWMutex
-	nextGen uint64
-	streams map[uint64]*streamIdx
-	sealed  map[uint64]struct{}
+	mu          sync.RWMutex
+	nextGen     uint64
+	streams     map[uint64]*streamIdx
+	sealed      map[uint64]struct{}
+	lastTombSeg map[uint64]int
 
 	dir       string
 	fs        FS
@@ -143,11 +144,12 @@ type recLoc struct {
 
 func newIndex(dir string, cacheBytes int64, fs FS) *index {
 	ix := &index{
-		streams: map[uint64]*streamIdx{},
-		sealed:  map[uint64]struct{}{},
-		dir:     filepath.Clean(dir),
-		fs:      fs,
-		cache:   newEntryCache(cacheBytes),
+		streams:     map[uint64]*streamIdx{},
+		sealed:      map[uint64]struct{}{},
+		lastTombSeg: map[uint64]int{},
+		dir:         filepath.Clean(dir),
+		fs:          fs,
+		cache:       newEntryCache(cacheBytes),
 	}
 	ix.coldBufs.New = func() any {
 		// Sized for a catch-up batch plus the worst-case
@@ -574,16 +576,71 @@ func (ix *index) streamsList() []uint64 {
 	return out
 }
 
-func (ix *index) removeStream(stream uint64) {
+func (ix *index) removeStream(stream uint64, segSeq int) {
 	ix.mu.Lock()
 	delete(ix.streams, stream)
 	delete(ix.sealed, stream)
+	if segSeq > ix.lastTombSeg[stream] {
+		ix.lastTombSeg[stream] = segSeq
+	}
 	ix.nextGen++
 	ix.cache.drop(stream)
 	if ix.cl != nil {
 		ix.cl.remove(stream)
 	}
 	ix.mu.Unlock()
+}
+
+func (ix *index) pruneTombSegs(upToSeg int) {
+	if upToSeg <= 0 {
+		return
+	}
+	ix.mu.Lock()
+	for g, seg := range ix.lastTombSeg {
+		if seg <= upToSeg {
+			delete(ix.lastTombSeg, g)
+		}
+	}
+	ix.mu.Unlock()
+}
+
+// filterReclaimBlockers evaluates m's non-tombstoned entry blockers against
+// the published stream bounds under ix.mu.RLock() so ReclaimBlockers
+// linearizes at the identical point as First, Last, and Streams.
+func (ix *index) filterReclaimBlockers(m *segMeta, dst []uint64) []uint64 {
+	ix.mu.RLock()
+	out := dst[:0]
+	for g, ss := range m.streams {
+		if ix.lastTombSeg[g] > m.seq {
+			continue
+		}
+		maxIdx := ss.maxIdx
+		if maxIdx == 0 {
+			if !ss.tomb {
+				continue
+			}
+			// An in-flight Remove wrote a tombstone into m before m rotated,
+			// but has not yet published ix.removeStream(g, m.seq): derive g's
+			// live entry bound in m from the published provider ranges so
+			// ReclaimBlockers agrees with First/Last/Streams.
+			if st := ix.streams[g]; st != nil {
+				for _, pr := range st.prov {
+					if pr.seg == m.seq && pr.hi > maxIdx {
+						maxIdx = pr.hi
+					}
+				}
+			}
+			if maxIdx == 0 {
+				continue
+			}
+		}
+		st := ix.streams[g]
+		if st != nil && st.floor < min(maxIdx, st.last) {
+			out = append(out, g)
+		}
+	}
+	ix.mu.RUnlock()
+	return out
 }
 
 func (ix *index) bounds(stream uint64) (floor, floorEpoch, last uint64) {

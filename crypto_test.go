@@ -796,8 +796,8 @@ func TestEncryptedCipherZeroingLifecycle(t *testing.T) {
 		t.Fatalf("Open post-cipher failure = %v, want corruption refusal", err)
 	}
 
-	// 5. Straddling manual Scrub() racing Close() (§7 caller breach) serializes
-	// cleanly on scrubMu without data-racing on ciph.keyCheck zeroization.
+	// 5. Straddling manual Scrub() racing Close() (§7 caller breach) drains
+	// cleanly via (closed, scrubRan) and scrubSem before ciph.zero() runs.
 	for trial := 0; trial < 12; trial++ {
 		raceDir := testStoreDir(t)
 		copyDirContents(t, dir, raceDir)

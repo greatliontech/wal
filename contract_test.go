@@ -82,7 +82,7 @@ func TestSameStreamOverlapTrapsLoud(t *testing.T) {
 	adone := make(chan struct{})
 	go func() {
 		defer close(adone)
-		_, done, aerr = st.AppendAsync(9, []Entry{ent(3, 1, []byte{3})}, nil, Durable)
+		_, done, aerr = st.AppendAsync(9, []Entry{ent(3, 1, []byte{3})}, nil)
 	}()
 	<-sentered
 	// The submit's serialized region is over (the gate parks after

@@ -650,3 +650,348 @@ func TestDSTBubbleConfinedFSRootAndNestedCrashDurability(t *testing.T) {
 		}
 	}
 }
+
+type bubblePipeStep struct {
+	seq   uint64
+	done  <-chan error
+	acked bool
+	state *ackedState
+}
+
+type bubblePipeSnapshot struct {
+	steps []bubblePipeStep
+}
+
+type bubblePipeOracle struct {
+	snap atomic.Pointer[bubblePipeSnapshot]
+	done atomic.Bool
+}
+
+// TestDSTBubblePipelinedAsyncPrefixCrashSchedules exercises multi-stream
+// pipelined AppendAsync workers (up to 4 concurrent outstanding submissions per
+// stream, interleaved with rewinds, lazy cells, floor raises, removal +
+// Install-above-1 recreation, and Seal) under godst CrashHost schedules and
+// page tears, verifying REQ-wal-acked-durable ordered-prefix recovery covering
+// at least all resolved completions and observed DurableSeq watermarks.
+func TestDSTBubblePipelinedAsyncPrefixCrashSchedules(t *testing.T) {
+	if testing.Short() {
+		t.Skip("DST bubble crash sweep: off the -short path")
+	}
+	runOne := func(seed uint64, o Options, tear bool, delay time.Duration, expectLoss bool) error {
+		var oracles [bubbleStreams + 1]bubblePipeOracle
+		var maxDurSeq atomic.Uint64
+		var verifyErr error
+
+		simulation.RunWith(seed, simulation.Options{CrashTear: tear}, func() {
+			simulation.Host("db", func() {
+				go simulation.Process("wal", func() {
+					st, err := Open(context.Background(), "/wal", o)
+					if err != nil {
+						t.Errorf("open: %v", err)
+						return
+					}
+					for g := uint64(1); g <= bubbleStreams; g++ {
+						go func(g uint64) {
+							bo := &oracles[g]
+							cur := newAckedState()
+							steps := []bubblePipeStep{{acked: true, state: cur.clone()}}
+							publish := func() {
+								cp := make([]bubblePipeStep, len(steps))
+								copy(cp, steps)
+								bo.snap.Store(&bubblePipeSnapshot{steps: cp})
+								if d := st.DurableSeq(); !st.Poisoned() {
+									for {
+										prev := maxDurSeq.Load()
+										if d <= prev || maxDurSeq.CompareAndSwap(prev, d) {
+											break
+										}
+									}
+								}
+							}
+							publish()
+
+							var inflight []int
+							drainOldest := func(all bool) bool {
+								for len(inflight) > 0 && (all || len(inflight) >= 4) {
+									idx := inflight[0]
+									inflight = inflight[1:]
+									if err := <-steps[idx].done; err != nil {
+										t.Errorf("s%d async step %d: %v", g, idx, err)
+										bo.done.Store(true)
+										return false
+									}
+									steps[idx].acked = true
+									publish()
+								}
+								return true
+							}
+
+							next, epoch := uint64(0), uint64(1)
+							for i := 0; i < 28; i++ {
+								time.Sleep(time.Duration(40+rand.IntN(320)) * time.Microsecond)
+								// Opportunistically record already-resolved channels
+								// without blocking the pipeline.
+								for len(inflight) > 0 && len(steps[inflight[0]].done) > 0 {
+									idx := inflight[0]
+									inflight = inflight[1:]
+									if err := <-steps[idx].done; err != nil {
+										t.Errorf("s%d async step %d: %v", g, idx, err)
+										bo.done.Store(true)
+										return
+									}
+									steps[idx].acked = true
+									publish()
+								}
+
+								switch {
+								case g == 3 && i == 24:
+									if !drainOldest(true) {
+										return
+									}
+									cand := cur.clone()
+									cand.applySeal(g)
+									steps = append(steps, bubblePipeStep{state: cand.clone()})
+									publish()
+									if err := st.Seal(g); err != nil {
+										t.Errorf("s%d Seal: %v", g, err)
+										bo.done.Store(true)
+										return
+									}
+									cur = cand
+									steps[len(steps)-1].acked = true
+									publish()
+									bo.done.Store(true)
+									return
+
+								case g == 2 && i == 12:
+									if !drainOldest(true) {
+										return
+									}
+									cand := cur.clone()
+									cand.applyRemove(g)
+									steps = append(steps, bubblePipeStep{state: cand.clone()})
+									publish()
+									if err := st.Remove(g); err != nil {
+										t.Errorf("s%d Remove: %v", g, err)
+										bo.done.Store(true)
+										return
+									}
+									cur = cand
+									steps[len(steps)-1].acked = true
+									publish()
+
+									// Restart above 1 via Install(4).
+									epoch++
+									cand2 := cur.clone()
+									cand2.applyInstall(g, 4, epoch, []byte("inst4"))
+									steps = append(steps, bubblePipeStep{state: cand2.clone()})
+									publish()
+									if err := st.Install(g, 4, epoch, []byte("inst4")); err != nil {
+										t.Errorf("s%d Install: %v", g, err)
+										bo.done.Store(true)
+										return
+									}
+									cur = cand2
+									steps[len(steps)-1].acked = true
+									next = 4
+									publish()
+
+								case i%8 == 7 && next > cur.stream(g).floor+2:
+									if !drainOldest(true) {
+										return
+									}
+									fidx := next - 2
+									fm := []byte{0xD7, byte(g), byte(fidx)}
+									cand := cur.clone()
+									cand.applyFloor(g, fidx, fm)
+									steps = append(steps, bubblePipeStep{state: cand.clone()})
+									publish()
+									if err := st.SetFloor(g, fidx, fm); err != nil {
+										t.Errorf("s%d SetFloor: %v", g, err)
+										bo.done.Store(true)
+										return
+									}
+									cur = cand
+									steps[len(steps)-1].acked = true
+									publish()
+
+								case i%6 == 5:
+									cell := cellOf(epoch, g, next)
+									cand := cur.clone()
+									cand.applyAppend(g, nil, cell, Lazy)
+									steps = append(steps, bubblePipeStep{seq: ^uint64(0), state: cand.clone()})
+									publish()
+									if err := st.Append(g, nil, cell, Lazy); err != nil {
+										t.Errorf("s%d Lazy: %v", g, err)
+										bo.done.Store(true)
+										return
+									}
+									cur = cand
+									publish()
+
+								default:
+									if !drainOldest(false) {
+										return
+									}
+									var ents []Entry
+									var cell *Cell
+									if i%7 == 6 && next > cur.stream(g).floor+1 {
+										epoch++
+										ents = []Entry{
+											ent(next-1, epoch, []byte{0x91, byte(g), byte(i)}),
+											ent(next, epoch, []byte{0x92, byte(g), byte(i)}),
+										}
+										cell = cellOf(epoch, g, next-2)
+									} else {
+										next++
+										ents = []Entry{
+											ent(next, epoch, []byte{byte(g), byte(next), byte(epoch), byte(i)}),
+										}
+										cell = cellOf(epoch, g, next-1)
+									}
+									cand := cur.clone()
+									cand.applyAppend(g, ents, cell, Durable)
+									// Publish pre-submit candidate before AppendAsync
+									// in case CrashHost interrupts mid-submit.
+									stepIdx := len(steps)
+									steps = append(steps, bubblePipeStep{seq: ^uint64(0), state: cand.clone()})
+									publish()
+									seq, done, err := st.AppendAsync(g, ents, cell)
+									if err != nil {
+										t.Errorf("s%d AppendAsync: %v", g, err)
+										bo.done.Store(true)
+										return
+									}
+									cur = cand
+									steps[stepIdx].seq = seq
+									steps[stepIdx].done = done
+									inflight = append(inflight, stepIdx)
+									publish()
+								}
+							}
+							_ = drainOldest(true)
+							bo.done.Store(true)
+						}(g)
+					}
+					select {}
+				})
+				for range 30 {
+					runtime.Gosched()
+				}
+			})
+			simulation.SlowDisk("db", 250*time.Microsecond)
+
+			for {
+				if maxDurSeq.Load() >= 3 {
+					break
+				}
+				allDone := true
+				for g := uint64(1); g <= bubbleStreams; g++ {
+					allDone = allDone && oracles[g].done.Load()
+				}
+				if allDone {
+					break
+				}
+				time.Sleep(100 * time.Microsecond)
+			}
+			time.Sleep(delay)
+			simulation.CrashHost("db")
+
+			simulation.Host("db", func() {
+				simulation.Process("recover", func() {
+					rec, err := Open(context.Background(), "/wal", Options{
+						SegmentSize:   o.SegmentSize,
+						CacheBytes:    -1,
+						EncryptionKey: o.EncryptionKey,
+					})
+					if err != nil {
+						verifyErr = fmt.Errorf("reopen after crash: %w", err)
+						return
+					}
+					defer func() { _ = rec.Close() }()
+
+					obsDur := maxDurSeq.Load()
+					for g := uint64(1); g <= bubbleStreams; g++ {
+						snap := oracles[g].snap.Load()
+						if snap == nil || len(snap.steps) == 0 {
+							continue
+						}
+						minIdx := 0
+						for idx, sp := range snap.steps {
+							resolvedNil := sp.done != nil && len(sp.done) > 0
+							if sp.acked || resolvedNil || (sp.seq != 0 && sp.seq != ^uint64(0) && sp.seq <= obsDur) {
+								minIdx = idx
+							}
+						}
+						maxIdx := len(snap.steps) - 1
+						matched := false
+						for idx := minIdx; idx <= maxIdx; idx++ {
+							if matchStreamReadOnly(rec, g, snap.steps[idx].state) == nil {
+								matched = true
+								break
+							}
+							if idx+1 <= maxIdx {
+								if split := splitCellCandidate(snap.steps[idx].state, snap.steps[idx+1].state, g); split != nil {
+									if matchStreamReadOnly(rec, g, split) == nil {
+										matched = true
+										break
+									}
+								}
+							}
+						}
+						if !matched {
+							verifyErr = fmt.Errorf("s%d (obsDur=%d) matched no prefix in [%d..%d]: minErr=%v maxErr=%v",
+								g, obsDur, minIdx, maxIdx,
+								matchStreamReadOnly(rec, g, snap.steps[minIdx].state),
+								matchStreamReadOnly(rec, g, snap.steps[maxIdx].state))
+							return
+						}
+					}
+				})
+			})
+		})
+		if expectLoss {
+			return verifyErr
+		}
+		return verifyErr
+	}
+
+	for _, arm := range []struct {
+		name string
+		opts Options
+	}{
+		{"wave", Options{SegmentSize: 1024}},
+		{"pipe+prewarm", Options{SegmentSize: 1024, Pipe: true, Prewarm: true}},
+		{"encrypted-pipe+prewarm", Options{SegmentSize: 1024, Pipe: true, Prewarm: true, EncryptionKey: testEncKey(0x74)}},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			for seed := uint64(1); seed <= 3; seed++ {
+				for _, tear := range []bool{false, true} {
+					for _, delay := range []time.Duration{400 * time.Microsecond, 1500 * time.Microsecond, 3200 * time.Microsecond} {
+						if err := runOne(seed, arm.opts, tear, delay, false); err != nil {
+							t.Fatalf("seed=%d tear=%v delay=%v: %v", seed, tear, delay, err)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	// Paired causal negative control: eliding device flushes (UnsafeNoFsync)
+	// must violate the durable-prefix oracle on at least one crash point.
+	t.Run("sensitivity-unsafe-nofsync", func(t *testing.T) {
+		detected := false
+		for seed := uint64(1); seed <= 4 && !detected; seed++ {
+			for _, delay := range []time.Duration{600 * time.Microsecond, 1800 * time.Microsecond} {
+				err := runOne(seed, Options{SegmentSize: 1024, Pipe: true, UnsafeNoFsync: true}, false, delay, true)
+				if err != nil {
+					detected = true
+					break
+				}
+			}
+		}
+		if !detected {
+			t.Fatal("pipelined bubble oracle failed to detect UnsafeNoFsync loss across crash schedules")
+		}
+	})
+}
